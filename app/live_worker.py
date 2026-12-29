@@ -949,7 +949,8 @@ def run_live_once(
         # and the hour containing the fill.
         first_fill_at = stored.get("first_entry_filled_at")
         decision_bar = bar_ts_by_symbol.get(symbol)
-        if signal == "SELL" and first_fill_at and decision_bar:
+        if first_fill_at and decision_bar:
+            wait_reason = None
             try:
                 fill_dt = datetime.fromisoformat(str(first_fill_at).replace("Z", "+00:00"))
                 bar_dt = datetime.fromisoformat(str(decision_bar).replace("Z", "+00:00"))
@@ -958,19 +959,17 @@ def run_live_once(
                 if bar_dt.tzinfo is None:
                     bar_dt = bar_dt.replace(tzinfo=timezone.utc)
                 if bar_dt <= fill_dt:
-                    signal = None
-                    signal_reason = "First-entry trailing sell waits for a completed post-entry bar"
-                    probe = StrategyState(
-                        cash=before.cash, shares=before.shares,
-                        peak=before.peak, trough=before.trough,
-                    )
+                    wait_reason = "First-entry trailing sell waits for a completed post-entry bar"
             except ValueError:
-                signal = None
-                signal_reason = "First-entry trailing sell waits for a timestamped bar"
+                wait_reason = "First-entry trailing sell waits for a timestamped bar"
+            if wait_reason is not None:
                 probe = StrategyState(
                     cash=before.cash, shares=before.shares,
                     peak=before.peak, trough=before.trough,
                 )
+                if signal == "SELL":
+                    signal = None
+                    signal_reason = wait_reason
         if capital_action_ran and not flattening:
             # Do not combine ordinary peak/trough orders with allocation
             # orders that were submitted in this same worker cycle.

@@ -365,3 +365,57 @@ def test_allocation_topup_does_not_reset_existing_first_entry(tmp_path) -> None:
     assert row["first_entry_filled_at"] == original_fill
     assert row["first_entry_order_id"] == "original-order"
     assert row["peak"] == pytest.approx(101.0)
+
+
+def test_worker_does_not_update_first_entry_peak_from_pre_entry_bar(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    save_live_config(
+        paths.config_path,
+        LiveConfig(
+            mode=TradingMode.broker_paper,
+            symbols=["AAA"],
+            total_cash=1000.0,
+            assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
+            trading_enabled=True,
+        ),
+    )
+    paths.state_path.write_text(
+        json.dumps({
+            "assets": {
+                "AAA": {
+                    "cash": 0.0,
+                    "shares": 0.0,
+                    "peak": None,
+                    "trough": None,
+                    "last_price": 100.0,
+                }
+            },
+            "rebalance_troughs": {"AAA": 98.0},
+        }),
+        encoding="utf-8",
+    )
+    schedule_allocation(paths, amount=500.0, currency="USD")
+
+    class FillMetadataBroker(InMemoryBroker):
+        def place_market_order(self, symbol: str, side: str, quantity: float):
+            result = super().place_market_order(symbol, side, quantity)
+            if side == "BUY":
+                result.avg_price = 99.5
+                result.filled_at = "2026-09-23T13:37:11+00:00"
+            return result
+
+    broker = FillMetadataBroker(1000.0, last_prices={"AAA": 100.0})
+    run_live_once(
+        paths,
+        broker,
+        RiskController(paths.risk_path),
+        AuditLog(paths.audit_log_path),
+        datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        {"AAA": 100.0},
+        {"AAA": "2026-09-23T13:00:00+00:00"},
+    )
+
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    row = state["assets"]["AAA"]
+    assert row["first_entry_filled_at"] == "2026-09-23T13:37:11+00:00"
+    assert row["peak"] == pytest.approx(99.5)
