@@ -63,3 +63,45 @@ def test_decision_history_displays_and_filters_eastern_calendar_day(tmp_path) ->
         start_date=date(2026, 1, 5),
         end_date=date(2026, 1, 5),
     ) == []
+
+
+def test_capital_plan_history_rows_explain_waiting_symbols(tmp_path) -> None:
+    from app.live.capital_plan_audit import capital_plan_summary
+
+    path = tmp_path / "accounts" / "U123" / "live" / "audit" / "events.jsonl"
+    log = AuditLog(path)
+    log.append(
+        "capital_plan_result",
+        capital_plan_summary({
+            "status": "partial",
+            "budget_usd": 1000.0,
+            "symbols": ["SN", "CRWD"],
+            "orders": [],
+            "skipped": [
+                {"symbol": "SN", "reason": "bounce_gate"},
+                {"symbol": "CRWD", "reason": "bounce_gate"},
+            ],
+        }),
+    )
+
+    rows = load_decision_history(tmp_path, account_id="U123")
+
+    assert rows[0]["Stock"] == "SN, CRWD"
+    assert rows[0]["Source"] == "Capital Plan"
+    assert rows[0]["Sleeve"] == "Portfolio"
+    assert "waiting for a price bounce: SN, CRWD" in rows[0]["Reason"]
+    assert "Budget: $1,000.00 USD" in rows[0]["Reason"]
+    assert len(load_decision_history(tmp_path, account_id="U123", symbol="crwd")) == 1
+
+
+def test_legacy_capital_plan_history_rows_are_labeled_without_inventing_detail(tmp_path) -> None:
+    path = tmp_path / "accounts" / "U123" / "live" / "audit" / "events.jsonl"
+    log = AuditLog(path)
+    log.append("capital_plan_result", {"status": "partial", "budget_usd": 100.0, "error": None})
+
+    rows = load_decision_history(tmp_path, account_id="U123")
+
+    assert rows[0]["Stock"] == "Portfolio"
+    assert rows[0]["Source"] == "Capital Plan"
+    assert rows[0]["Sleeve"] == "Portfolio"
+    assert "no per-symbol detail was recorded" in rows[0]["Reason"]

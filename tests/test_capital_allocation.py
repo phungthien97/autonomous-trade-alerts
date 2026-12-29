@@ -419,3 +419,52 @@ def test_worker_does_not_update_first_entry_peak_from_pre_entry_bar(tmp_path) ->
     row = state["assets"]["AAA"]
     assert row["first_entry_filled_at"] == "2026-09-23T13:37:11+00:00"
     assert row["peak"] == pytest.approx(99.5)
+
+
+def test_worker_writes_plain_capital_plan_audit_details(tmp_path, monkeypatch) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=500.0, currency="USD")
+    plan = load_capital_plan(paths.capital_plan_path)
+    assert plan is not None
+    plan.status = PARTIAL
+    save_capital_plan(paths.capital_plan_path, plan)
+    paths.state_path.write_text(
+        '{"assets": {"AAA": {"cash": 0, "shares": 0, "peak": null, "trough": null, "last_price": 100}}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "app.live_worker.execute_scheduled_allocation",
+        lambda *_args, **_kwargs: {
+            "status": PARTIAL,
+            "budget_usd": 500.0,
+            "symbols": ["AAA", "BBB"],
+            "orders": [],
+            "skipped": [
+                {"symbol": "AAA", "reason": "bounce_gate"},
+                {"symbol": "BBB", "reason": "bounce_gate"},
+            ],
+        },
+    )
+    broker = InMemoryBroker(0.0, positions={}, last_prices={"AAA": 100.0})
+
+    run_live_once(
+        paths,
+        broker,
+        RiskController(paths.risk_path),
+        AuditLog(paths.audit_log_path),
+        datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        {"AAA": 100.0},
+        {"AAA": "bar"},
+    )
+
+    event = next(
+        row for row in AuditLog(paths.audit_log_path).read_all()
+        if row["event_type"] == "capital_plan_result"
+    )
+    payload = event["payload"]
+    assert payload["symbols"] == ["AAA", "BBB"]
+    assert payload["waiting_detail"] == "waiting for a price bounce: AAA, BBB"
+    assert payload["reason"] == (
+        "Capital allocation is still in progress; waiting for a price bounce: AAA, BBB. "
+        "Budget: $500.00 USD."
+    )

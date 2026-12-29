@@ -23,6 +23,7 @@ from app.fees import default_ibkr_us_stock_schedule, estimate_equity_order_fees
 from app.broker.gateway import BrokerGateway
 from app.live.config import bootstrap_live_state, load_live_config, save_live_config
 from app.live.capital_plan import DEFERRED, PARTIAL, PENDING, load_capital_plan
+from app.live.capital_plan_audit import capital_plan_summary
 from app.live.control import execute_scheduled_allocation
 from app.live.executor import execute_intent, flush_pending_queue
 from app.notifier import clear_alert_cooldown, notify_live_event
@@ -633,14 +634,7 @@ def run_live_once(
             and (allocation_status != PARTIAL or (allocation or {}).get("orders"))
         )
         actions.append(f"allocation:{(allocation or {}).get('status', 'unknown')}")
-        audit.append(
-            "capital_plan_result",
-            {
-                "status": (allocation or {}).get("status"),
-                "budget_usd": (allocation or {}).get("budget_usd"),
-                "error": (allocation or {}).get("error"),
-            },
-        )
+        audit.append("capital_plan_result", capital_plan_summary(allocation or {}))
         report = reconcile(
             LocalSleeveState(
                 cash=float(broker.get_account_snapshot().cash_usd),

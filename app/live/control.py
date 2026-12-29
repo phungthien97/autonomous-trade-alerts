@@ -878,7 +878,7 @@ def execute_scheduled_allocation(
             plan.status = COMPLETED
             plan.note = "Allocation applied using fresh broker positions and prices."
         save_capital_plan(chosen.capital_plan_path, plan)
-        return {"status": plan.status, "budget_usd": budget_usd, **result}
+        return {"status": plan.status, "budget_usd": budget_usd, "symbols": list(symbols), **result}
     except Exception as exc:
         # Keep it available for a later user review; no hidden retry means no
         # surprise order days after the user scheduled it.
