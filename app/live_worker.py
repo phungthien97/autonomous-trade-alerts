@@ -625,7 +625,7 @@ def run_live_once(
                     "queue_dropped",
                     {"symbol": row.symbol, "side": row.side, "bar_ts": row.bar_ts, "reason": "capital_plan"},
                 )
-        allocation = execute_scheduled_allocation(broker, paths=paths, now=now_utc)
+        allocation = execute_scheduled_allocation(broker, paths=paths, now=now_utc, state=raw)
         allocation_status = (allocation or {}).get("status")
         capital_action_ran = bool(
             allocation is not None
@@ -1545,7 +1545,7 @@ def run_live_once(
                 peak=None,
                 trough=price if saved.trough is None else saved.trough,
             )
-        assets[symbol] = {
+        stored.update({
             "cash": saved.cash,
             "shares": max(0.0, float(saved.shares)),
             "peak": saved.peak,
@@ -1559,7 +1559,8 @@ def run_live_once(
             "base_target_shares": int(stored.get("base_target_shares") or 0),
             "required_sell_qty": float(stored.get("required_sell_qty") or 0.0),
             "required_sell_order_id": stored.get("required_sell_order_id"),
-        }
+        })
+        assets[symbol] = stored
         history = closes_by_symbol.get(symbol) or []
         sell_threshold = (
             float(peak_before) * (1.0 - float(asset.sell_drop_pct) / 100.0)

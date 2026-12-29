@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 
 import pytest
@@ -183,6 +184,56 @@ def test_after_hours_plan_is_saved_without_submitting_orders(tmp_path) -> None:
     plan = load_capital_plan(paths.capital_plan_path)
     assert plan is not None and plan.status == PENDING
     assert broker.orders == []
+
+
+def test_worker_preserves_allocation_state_written_during_cycle(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    save_live_config(
+        paths.config_path,
+        LiveConfig(
+            mode=TradingMode.broker_paper,
+            symbols=["AAA"],
+            total_cash=1000.0,
+            assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
+            trading_enabled=True,
+        ),
+    )
+    paths.state_path.write_text(
+        json.dumps({
+            "assets": {
+                "AAA": {
+                    "cash": 0.0,
+                    "shares": 0.0,
+                    "peak": None,
+                    "trough": None,
+                    "last_price": 100.0,
+                }
+            },
+            "rebalance_troughs": {"AAA": 98.0},
+        }),
+        encoding="utf-8",
+    )
+    schedule_allocation(paths, amount=500.0, currency="USD")
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+
+    run_live_once(
+        paths,
+        broker,
+        RiskController(paths.risk_path),
+        AuditLog(paths.audit_log_path),
+        datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        {"AAA": 100.0},
+        {"AAA": "2026-09-23T13:00:00+00:00"},
+    )
+
+    assert broker.get_positions().get("AAA", 0.0) > 0.0
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    row = state["assets"]["AAA"]
+    assert row["first_entry_filled_at"]
+    assert row["first_entry_order_id"]
+    assert row["peak"] == pytest.approx(100.0)
+    assert state["rebalance_troughs"]["AAA"] == pytest.approx(98.0)
+    assert row["rebalance_trough"] == pytest.approx(98.0)
 
 
 def test_partial_allocation_allows_protective_strategy_sell(tmp_path, monkeypatch) -> None:

@@ -44,6 +44,26 @@ def _paths(paths: LivePaths | None) -> LivePaths:
     return paths or LivePaths()
 
 
+def _state_for_update(paths: LivePaths, state: dict[str, Any] | None = None) -> dict[str, Any]:
+    if state is not None:
+        raw = state
+    elif paths.state_path.exists():
+        loaded = json.loads(paths.state_path.read_text(encoding="utf-8"))
+        raw = loaded if isinstance(loaded, dict) else {}
+    else:
+        raw = {"assets": {}}
+    if not isinstance(raw.get("assets"), dict):
+        raw["assets"] = {}
+    return raw
+
+
+def _write_state(paths: LivePaths, state: Mapping[str, Any]) -> None:
+    paths.state_path.parent.mkdir(parents=True, exist_ok=True)
+    temp = paths.state_path.with_suffix(paths.state_path.suffix + ".tmp")
+    temp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    temp.replace(paths.state_path)
+
+
 def live_status(paths: LivePaths | None = None) -> dict:
     chosen = _paths(paths)
     status = {
@@ -109,7 +129,12 @@ def set_daily_order_cap(paths: LivePaths | None = None, cap: int = 5) -> int:
     return value
 
 
-def set_trading_budget_usd(paths: LivePaths | None = None, budget_usd: float = 0.0) -> float:
+def set_trading_budget_usd(
+    paths: LivePaths | None = None,
+    budget_usd: float = 0.0,
+    *,
+    state: dict[str, Any] | None = None,
+) -> float:
     """Persist trading budget (USD wallet). Does not place orders."""
     chosen = _paths(paths)
     chosen.state_dir.mkdir(parents=True, exist_ok=True)
@@ -128,10 +153,10 @@ def set_trading_budget_usd(paths: LivePaths | None = None, budget_usd: float = 0
             "decision": "Trading budget changed", "reason": "User changed the account budget.",
         })
     # Echo onto state for dashboard without waiting for a worker cycle.
-    if chosen.state_path.exists():
-        raw = json.loads(chosen.state_path.read_text(encoding="utf-8"))
+    if state is not None or chosen.state_path.exists():
+        raw = _state_for_update(chosen, state)
         raw["trading_budget_usd"] = value
-        chosen.state_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+        _write_state(chosen, raw)
     return value
 
 
@@ -284,9 +309,11 @@ def _bounce_ok_map(
     paths: LivePaths,
     symbols: Sequence[str],
     prices: Mapping[str, float],
+    *,
+    state: dict[str, Any] | None = None,
 ) -> dict[str, bool]:
     """Gate retained-stock top-ups from a fresh persisted trough, not an SMA."""
-    raw = json.loads(paths.state_path.read_text(encoding="utf-8")) if paths.state_path.exists() else {}
+    raw = _state_for_update(paths, state)
     assets = raw.setdefault("assets", {})
     troughs = raw.setdefault("rebalance_troughs", {})
     cfg = load_live_config(paths.config_path) if paths.config_path.exists() else None
@@ -308,10 +335,7 @@ def _bounce_ok_map(
             out[key] = px >= float(troughs[key]) * (1.0 + threshold)
         if key in assets:
             assets[key]["rebalance_trough"] = troughs[key]
-    paths.state_path.parent.mkdir(parents=True, exist_ok=True)
-    temp = paths.state_path.with_suffix(paths.state_path.suffix + ".tmp")
-    temp.write_text(json.dumps(raw, indent=2), encoding="utf-8")
-    temp.replace(paths.state_path)
+    _write_state(paths, raw)
     return out
 
 
@@ -493,18 +517,13 @@ def _sync_state_after_rebalance(
     bought: Sequence[str],
     sold: Sequence[str],
     buy_fills: Mapping[str, Mapping[str, Any]] | None = None,
+    state: dict[str, Any] | None = None,
 ) -> None:
     """Align sleeve shares/peak/trough/flags with broker after dashboard rebalance."""
     positions = {str(k).upper(): float(v) for k, v in broker.get_positions().items()}
     touched = {str(s).upper() for s in list(bought) + list(sold)}
-    if paths.state_path.exists():
-        raw = json.loads(paths.state_path.read_text(encoding="utf-8"))
-    else:
-        raw = {"assets": {}}
+    raw = _state_for_update(paths, state)
     assets = raw.setdefault("assets", {})
-    if not isinstance(assets, dict):
-        assets = {}
-        raw["assets"] = assets
     raw["trading_budget_usd"] = float(budget_usd)
 
     for sym in touched:
@@ -538,8 +557,7 @@ def _sync_state_after_rebalance(
         if sym in assets:
             assets[sym]["shares"] = max(0.0, float(sh))
 
-    paths.state_path.parent.mkdir(parents=True, exist_ok=True)
-    paths.state_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    _write_state(paths, raw)
 
     picker_paths = PickerPaths(project_root=paths.project_root)
     active = load_active(picker_paths.active_selection_path)
@@ -562,6 +580,7 @@ def execute_rebalance_to_equal(
     pause_worker: bool = True,
     now: datetime | None = None,
     sell_targets: Mapping[str, float] | None = None,
+    state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Equal-sleeve rebalance: SELL overweight, BUY underweight after a bounce.
 
@@ -582,7 +601,7 @@ def execute_rebalance_to_equal(
         worker_paused = True
 
     try:
-        set_trading_budget_usd(chosen, float(budget_usd))
+        set_trading_budget_usd(chosen, float(budget_usd), state=state)
         positions = {
             str(k).upper(): float(v) for k, v in (broker.get_positions() or {}).items()
         }
@@ -590,8 +609,8 @@ def execute_rebalance_to_equal(
         price_syms = list(dict.fromkeys([*syms, *sorted(exit_syms)]))
         prices = _broker_prices(broker, price_syms)
         # State last_price fallback.
-        if chosen.state_path.exists():
-            raw = json.loads(chosen.state_path.read_text(encoding="utf-8"))
+        if state is not None or chosen.state_path.exists():
+            raw = _state_for_update(chosen, state)
             for sym, row in (raw.get("assets") or {}).items():
                 key = str(sym).upper()
                 if key in prices:
@@ -603,7 +622,7 @@ def execute_rebalance_to_equal(
                 if px > 0:
                     prices[key] = px
 
-        bounce_ok = _bounce_ok_map(chosen, syms, prices)
+        bounce_ok = _bounce_ok_map(chosen, syms, prices, state=state)
         snap = broker.get_account_snapshot()
         spendable = float(getattr(snap, "spendable_usd", 0.0) or 0.0)
         exit_only_inv = _exit_only_invested_usd(chosen, positions, prices)
@@ -732,6 +751,7 @@ def execute_rebalance_to_equal(
             bought=bought_syms,
             sold=sold_syms,
             buy_fills=buy_fill_state,
+            state=state,
         )
         # Refresh summary with actual buy legs submitted.
         final_orders = list(plan.sells) + list(plan_buys.buys)
@@ -769,6 +789,7 @@ def execute_scheduled_allocation(
     *,
     paths: LivePaths | None = None,
     now: datetime | None = None,
+    state: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Execute one queued allocation request from inside the live worker.
 
@@ -818,6 +839,7 @@ def execute_scheduled_allocation(
                 paths=chosen,
                 pause_worker=False,
                 now=now,
+                state=state,
             )
         else:
             result = execute_rebalance_to_equal(
@@ -829,6 +851,7 @@ def execute_scheduled_allocation(
                 pause_worker=False,
                 now=now,
                 sell_targets=plan.sell_targets,
+                state=state,
             )
         skipped = list(result.get("skipped") or [])
         retryable = [row for row in skipped if row.get("reason") in {"bounce_gate", "cash_clamp"}]
@@ -870,6 +893,7 @@ def execute_reduce_to_budget(
     paths: LivePaths | None = None,
     pause_worker: bool = True,
     now: datetime | None = None,
+    state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Market-sell bot-book longs down to ``budget_usd`` invested.
 
@@ -899,8 +923,8 @@ def execute_reduce_to_budget(
         positions = scoped_bot_positions(chosen, raw_positions)
         prices = _broker_prices(broker, list(dict.fromkeys([*book, *positions])))
         # State last_price fallback for marks.
-        if chosen.state_path.exists():
-            raw = json.loads(chosen.state_path.read_text(encoding="utf-8"))
+        if state is not None or chosen.state_path.exists():
+            raw = _state_for_update(chosen, state)
             for sym, row in (raw.get("assets") or {}).items():
                 key = str(sym).upper()
                 if key in prices:
@@ -954,8 +978,8 @@ def execute_reduce_to_budget(
             ib.sleep(3)
 
         summary["executed"] = True
-        if chosen.state_path.exists():
-            raw = json.loads(chosen.state_path.read_text(encoding="utf-8"))
+        if state is not None or chosen.state_path.exists():
+            raw = _state_for_update(chosen, state)
             raw["trading_budget_usd"] = float(budget_usd)
             live_pos = {
                 str(k).upper(): float(v)
@@ -966,7 +990,7 @@ def execute_reduce_to_budget(
                 for sym in book:
                     if sym in assets:
                         assets[sym]["shares"] = max(0.0, float(live_pos.get(sym, 0.0) or 0.0))
-            chosen.state_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+            _write_state(chosen, raw)
         return summary
     finally:
         if worker_paused:
