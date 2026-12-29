@@ -2751,9 +2751,9 @@ def render_live_tab(
         position_stamp = status.get("positions_synced_at_utc")
         age_minutes = status.get("positions_snapshot_age_minutes")
         if position_stamp and age_minutes is not None and age_minutes <= 15:
-            st.caption(f"Broker position snapshot: {position_stamp} UTC")
+            st.caption(f"Broker position snapshot: {_fmt_eastern(str(position_stamp))}")
         elif position_stamp:
-            st.warning(f"Broker position snapshot is stale ({age_minutes:.0f} minutes old; {position_stamp} UTC).")
+            st.warning(f"Broker position snapshot is stale ({age_minutes:.0f} minutes old; {_fmt_eastern(str(position_stamp))}).")
         else:
             st.warning("No broker position snapshot time is available; displayed shares may be stale.")
         cap = int(status.get("daily_order_cap") or 5)

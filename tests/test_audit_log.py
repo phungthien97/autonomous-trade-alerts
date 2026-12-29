@@ -37,3 +37,29 @@ def test_account_history_filters_and_two_year_retention(tmp_path) -> None:
         handle.write('{"ts":"' + old.isoformat() + '","event_type":"old","payload":{}}\n')
     assert log.prune() == 1
     assert [row["event_type"] for row in log.read_all()] == ["fill"]
+
+
+def test_decision_history_displays_and_filters_eastern_calendar_day(tmp_path) -> None:
+    path = tmp_path / "accounts" / "U123" / "live" / "audit" / "events.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '{"ts":"2026-01-05T01:30:00+00:00","event_type":"fill","payload":{"symbol":"AAPL"}}\n',
+        encoding="utf-8",
+    )
+
+    rows = load_decision_history(
+        tmp_path,
+        account_id="U123",
+        start_date=date(2026, 1, 4),
+        end_date=date(2026, 1, 4),
+    )
+
+    assert len(rows) == 1
+    assert rows[0]["Time (Eastern)"] == "2026-01-04 08:30:00 PM EST"
+    assert "Time (UTC)" not in rows[0]
+    assert load_decision_history(
+        tmp_path,
+        account_id="U123",
+        start_date=date(2026, 1, 5),
+        end_date=date(2026, 1, 5),
+    ) == []

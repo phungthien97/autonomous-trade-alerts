@@ -2,10 +2,24 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 from app.audit.log import AuditLog
+
+EASTERN = ZoneInfo("America/New_York")
+
+
+def _eastern_parts(stamp: str) -> tuple[str, date | None]:
+    try:
+        moment = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return str(stamp), None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=ZoneInfo("UTC"))
+    local = moment.astimezone(EASTERN)
+    return local.strftime("%Y-%m-%d %I:%M:%S %p %Z"), local.date()
 
 
 def load_decision_history(
@@ -40,14 +54,10 @@ def load_decision_history(
         for raw in audit.read_all():
             payload = raw.get("payload") if isinstance(raw.get("payload"), dict) else {}
             stamp = str(raw.get("ts", ""))
-            day_text = stamp[:10]
-            try:
-                day = date.fromisoformat(day_text)
-            except ValueError:
-                day = None
+            stamp_display, day = _eastern_parts(stamp)
             event = str(raw.get("event_type", "event"))
             row = {
-                "Time (UTC)": stamp,
+                "Time (Eastern)": stamp_display,
                 "Account": raw.get("account_id") or account or "Legacy",
                 "Stock": payload.get("symbol", payload.get("stock", "")),
                 "Source": payload.get("source", "Unknown"),
@@ -60,6 +70,7 @@ def load_decision_history(
                 "Reason": payload.get("reason", payload.get("message", "")),
                 "_event": event,
                 "_day": day,
+                "_ts": stamp,
             }
             if start_date and (day is None or day < start_date):
                 continue
@@ -72,4 +83,4 @@ def load_decision_history(
             if source and str(row["Source"]).lower() != source.lower():
                 continue
             rows.append(row)
-    return sorted(rows, key=lambda row: row["Time (UTC)"], reverse=True)
+    return sorted(rows, key=lambda row: row["_ts"], reverse=True)
