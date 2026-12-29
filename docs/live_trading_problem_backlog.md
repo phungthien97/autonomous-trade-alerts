@@ -243,42 +243,121 @@ Priority meanings:
 
 ---
 
-- [ ] **4. P1 — Rebalance trough tracking is unreliable and not versioned by plan**
+- [ ] **4. P1 — Allocation bounce logic must distinguish first entries from held-position top-ups**
 
-  **Problem statement.** Allocation bounce gates depend on persisted
-  `rebalance_troughs`. The worker-overwrite portion was fixed in problem 2,
-  but the troughs still do not appear to be versioned, reset, or cleared per
-  capital-plan ID, so stale trough state can leak across independent plans.
+  **Problem statement.** Allocation bounce gates previously used one unversioned
+  `rebalance_troughs` mechanism for every symbol. That did not implement the
+  documented hybrid rule: a flat/new symbol should use the lowest of the last 20
+  completed regular-market hourly closes, while a top-up of an already-held
+  position should start a fresh trough for the new allocation episode. Plain
+  symbol-keyed troughs could also leak across independent capital plans.
 
-  **Evidence.**
+  **Evidence before the fix.**
 
-  - Before problem 2 was fixed, live top-level SN trough remained `249.46`
-    while the allocation price used in the same period was lower at `249.24`,
-    and asset-level `rebalance_trough` was `None` for all active symbols.
-  - After problem 2, troughs do ratchet and persist across worker cycles.
-  - The trough keys are still plain symbols such as `SN`; they are not
-    namespaced by the active capital-plan ID.
+  - `_bounce_ok_map()` seeded missing troughs at the current price, ratcheted
+    them downward forever, and did not know whether the symbol was flat or
+    already held.
+  - Trough keys were plain symbols such as `SN`; they were not versioned by the
+    active capital-plan ID and had no timestamp or price-source metadata.
+  - Real hourly-data analysis across 117 December allocation-start times showed
+    that a truly continuous low passed immediately 100% of the time in the
+    sample, making the bounce gate almost meaningless. A fresh low for every
+    plan avoided stale lows but often chased prices upward. A rolling 20-hour
+    low was the documented compromise for first entries.
+  - Example from the current plan start: PANW reference price was about 505.79,
+    while its rolling 20-hour low was 493.07 and its rolling bounce threshold
+    was about 498.00. The old fresh-trough behavior required about 510.85 and
+    eventually filled at 511.70 before the price fell back toward 506.62.
+  - Existing design docs already prescribed the hybrid rule in
+    `docs/picker_implementation_promptbook.md` lines 182-190 and
+    `docs/trading_decision_review_todo.md` lines 89-91.
 
-  **Why this matters.** A bounce gate is meaningful only if the trough is a
-  true persisted low for the current allocation episode. If troughs reset
-  upward or leak from old plans, the bot can buy without a genuine bounce or
-  wait for the wrong threshold.
+  **Chosen design.**
 
-  **Fix direction.**
+  - Flat/new allocation entries use the rolling lowest close of the latest 20
+    completed regular-market hourly bars. If fewer than 20 closes exist, the
+    entry fails closed and remains retryable.
+  - Already-held underweight positions use a fresh persisted top-up trough.
+    They do not use the 20-hour first-entry seed.
+  - Top-up troughs are versioned by capital-plan ID in
+    `rebalance_trough_meta`, with `started_at`, `updated_at`, and
+    `price_source`. A different plan ID cannot inherit the prior episode's low.
+  - Flat symbols do not keep or consult stale top-up troughs. Ordinary trailing
+    sell peaks/troughs are a separate mechanism and are not reset by this fix.
+  - Dashboard rebalance previews evaluate the same hybrid gate without mutating
+    persistent trough state.
 
-  - Namespace troughs by capital-plan ID or otherwise reset them when a new
-    plan is scheduled.
-  - Clear or archive them when a plan completes, is cancelled, or is superseded.
-  - Persist updates atomically as part of the fixed state transaction from
-    problem 2.
-  - Record the price source and timestamp used for each trough update.
+  **Implementation and regression coverage — 2026-12-29.**
 
-  **Acceptance criteria.**
+  - Commit `909d372` — `Use hybrid bounce gates for capital allocation`.
+  - `execute_scheduled_allocation()` now passes the active plan ID and completed
+    hourly-close series into the allocation execution path.
+  - Capital-plan audit text now distinguishes first-entry waiting, missing
+    hourly history, and held-position top-up waiting.
+  - Regression tests cover:
+    - immediate flat-entry eligibility from a qualifying rolling 20-hour low;
+    - insufficient hourly history failing closed as a retryable partial plan;
+    - waiting when price is not above the rolling-low bounce threshold;
+    - stale top-up troughs being ignored and removed for flat symbols;
+    - held positions starting a fresh top-up trough even when the rolling
+      first-entry gate would already pass;
+    - trough ratcheting and down-then-up triggering within the same plan;
+    - a new allocation plan resetting a held-position trough;
+    - broker-fetched close history;
+    - trough persistence through a worker cycle/save;
+    - preview evaluation without state mutation.
+  - Full local test suite: **457 passed**.
 
-  - Troughs ratchet downward and never reset upward within the same plan.
-  - A new plan starts with fresh trough state.
-  - Completed/cancelled plans cannot influence later plans.
-  - Regression tests cover price down-then-up sequences across worker restarts.
+  **Paper deployment and verification so far.**
+
+  - Deployed the committed `app/live/control.py`, `app/live/budget.py`,
+    `app/live/capital_plan_audit.py`, and `app/live_worker.py` to the Paper VPS
+    on 2026-12-29 around 21:52 UTC. Pre-deployment backup:
+    `/home/ubuntu/autonomous-trade-backups/hybrid-allocation-20261229T215122Z`.
+  - Before deployment, remote copies of those four files matched the parent
+    commit modulo line endings, so the targeted rollout did not overwrite
+    unrelated remote hotfixes.
+  - Remote production-code smoke tests passed for both flat first entries and
+    held-position fresh troughs. A remote memory-broker worker-integration
+    regression also passed: a flat symbol bought through the worker with a
+    qualifying 20-hour seed, while a held symbol persisted a fresh plan-scoped
+    top-up trough.
+  - Production state was deliberately migrated rather than resetting the
+    current plan blindly: FTNT trough 206.49 and PANW trough 505.79 were
+    adopted as belonging to current plan `56a751f35867438da120ad20617293e7`;
+    stale flat-symbol troughs for SN, CRWD, and ACN were cleared. The migration
+    records `price_source: legacy_current_plan_migration` and preserves the
+    plan creation time as `started_at`.
+  - Exact production-data evaluation after deployment, using real IBKR
+    positions/prices/history and persist-disabled state, produced:
+    - SN: first-entry gate allowed; price 247.14, rolling low 241.81.
+    - CRWD: first-entry gate allowed; price 263.13, rolling low 255.03.
+    - ACN: first-entry gate allowed; price 230.69, rolling low 223.65.
+    - FTNT: held top-up still waiting; price 208.02, adopted trough 206.49.
+    - PANW: held top-up still waiting; price 507.74, adopted trough 505.79.
+  - Two complete post-deployment Paper worker cycles were observed at
+    approximately 21:54 and 21:59 UTC. Both were after-hours/no-order cycles
+    (`rth_ok: false`), completed successfully, and had no traceback/error lines.
+    The migrated FTNT/PANW top-up trough metadata survived both worker saves,
+    and flat SN/CRWD/ACN remained free of stale allocation trough fields.
+  - `live-worker.timer`, `streamlit-dashboard`, `ibgateway`, and `xvfb` were
+    active after deployment; the dashboard was restarted and returned HTTP 200.
+
+  **Remaining acceptance step.**
+
+  The deployment happened after the US regular session closed, so no real
+  capital-plan order-path cycle could occur. Before checking this item off,
+  supervise at least one regular-hours Paper cycle and confirm that:
+
+  - flat symbols use the rolling 20-hour first-entry result in the real capital
+    plan path;
+  - FTNT/PANW top-ups remain gated by the plan-scoped troughs and only buy after
+    the configured bounce;
+  - resulting audit/history rows use the new first-entry/top-up explanations;
+  - trough metadata and first-entry state survive the following worker save.
+
+  This targeted hot deployment still leaves the broader deployment-provenance
+  problem tracked in item 6.
 
 ---
 
