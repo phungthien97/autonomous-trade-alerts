@@ -342,6 +342,26 @@ Priority meanings:
     and flat SN/CRWD/ACN remained free of stale allocation trough fields.
   - `live-worker.timer`, `streamlit-dashboard`, `ibgateway`, and `xvfb` were
     active after deployment; the dashboard was restarted and returned HTTP 200.
+  - Commit `6bf2531` — `Show capital allocation gates in positions table`.
+    The worker now stores a read-only `capital_allocation_gate_preview`, and the
+    positions table renders the actual active capital-plan gate instead of the
+    paused ordinary re-entry trigger. Strategy low/high columns remain labeled
+    separately as trailing-strategy memory.
+  - Deployed the dashboard/worker observability files to the Paper VPS on
+    2026-12-29 around 22:28 UTC. Pre-deployment backup:
+    `/home/ubuntu/autonomous-trade-backups/capital-gate-dashboard-20261229T222811Z`.
+    Remote SHA-256 hashes matched the committed local files and Python compile
+    checks passed.
+  - Two additional complete post-deployment after-hours worker cycles were
+    observed at approximately 22:29 and 22:34 UTC. Both completed without
+    traceback. The state preview was refreshed on the second cycle with
+    SN/CRWD/ACN first entries allowed, FTNT/PANW top-ups still waiting for
+    `bounce_gate`, and only FTNT/PANW retaining plan-scoped trough metadata.
+  - Production dashboard dataflow was exercised directly on the VPS. In CAD it
+    produced capital-gate rows such as SN `Capital entry: ready now (trigger >=
+    351.87 CAD)`, FTNT `Capital top-up: waiting for >= 300.47 CAD`, and PANW
+    `Capital top-up: waiting for >= 735.99 CAD`; the dashboard service returned
+    HTTP 200.
 
   **Remaining acceptance step.**
 
