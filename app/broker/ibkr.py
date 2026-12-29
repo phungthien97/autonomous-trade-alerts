@@ -294,9 +294,12 @@ class IbkrBroker:
                 commission += float(value)
                 commission_seen = True
                 currency = getattr(report, "currency", currency)
+        completed_at = datetime.now(timezone.utc)
+        first_execution = _first_execution_time(trade, reference=completed_at) if filled > 0 else None
+        filled_at = (first_execution or completed_at).isoformat() if filled > 0 else None
         return OrderResult(order_id, mapped, filled, avg, remaining,
                            commission if commission_seen else None, currency,
-                           cancellation_reason)
+                           cancellation_reason, filled_at=filled_at)
 
     def cancel_order(self, order_id: str, account_id: str | None = None) -> None:
         account_id = self._account(account_id)
@@ -519,6 +522,26 @@ _TERMINAL_ORDER_STATUSES = frozenset(
         "rejected",
     }
 )
+
+
+def _first_execution_time(trade, *, reference: datetime, max_skew_sec: float = 600.0) -> datetime | None:
+    times: list[datetime] = []
+    for fill in list(getattr(trade, "fills", []) or []):
+        execution = getattr(fill, "execution", None)
+        value = getattr(execution, "time", None)
+        if not isinstance(value, datetime):
+            continue
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        times.append(value.astimezone(timezone.utc))
+    if not times:
+        return None
+    first = min(times)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=timezone.utc)
+    if abs((first - reference.astimezone(timezone.utc)).total_seconds()) > float(max_skew_sec):
+        return None
+    return first
 
 
 def _order_snapshot(trade) -> tuple[object, str, float, float, float]:

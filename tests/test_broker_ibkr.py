@@ -396,3 +396,29 @@ def test_ibkr_latest_price_cancels_market_data(monkeypatch):
     monkeypatch.setattr("app.broker.ibkr._stock_contract", lambda symbol: SimpleNamespace(symbol=symbol))
     assert IbkrBroker(ib=fake).get_last_price("VOO") == 123.45
     assert len(cancelled) == 1
+
+
+def test_place_market_order_returns_first_execution_fill_time(monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    fake = _FakeIB()
+    original = fake.placeOrder
+    fill_time = datetime.now(timezone.utc) - timedelta(seconds=2)
+
+    def with_execution(contract, order):
+        trade = original(contract, order)
+        trade.fills = [SimpleNamespace(
+            execution=SimpleNamespace(time=fill_time),
+            commissionReport=SimpleNamespace(commission=0.42, currency="USD"),
+        )]
+        return trade
+
+    fake.placeOrder = with_execution
+    monkeypatch.setattr("app.broker.ibkr._market_order", lambda symbol, side, quantity: (
+        SimpleNamespace(symbol=symbol), SimpleNamespace(action=side, totalQuantity=quantity)
+    ))
+
+    result = IbkrBroker(ib=fake).place_market_order("AAPL", "BUY", 1)
+
+    assert result.status == "filled"
+    assert result.filled_at == fill_time.isoformat()

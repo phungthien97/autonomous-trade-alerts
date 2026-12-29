@@ -160,3 +160,83 @@ def test_dry_run_cli_does_not_submit(tmp_path, monkeypatch, capsys) -> None:
     )
     assert broker.get_positions() == {}
     assert "place" not in capsys.readouterr().out
+
+
+def test_first_entry_trailing_sell_waits_for_post_entry_bar_then_can_sell(tmp_path) -> None:
+    paths = _ready(tmp_path, TradingMode.broker_paper)
+    paths.state_path.write_text(
+        json.dumps({
+            "assets": {
+                "AAA": {
+                    "cash": 0.0,
+                    "shares": 10.0,
+                    "peak": 100.0,
+                    "trough": None,
+                    "last_price": 100.0,
+                    "first_entry_filled_at": "2026-09-23T14:30:00+00:00",
+                    "first_entry_order_id": "entry-1",
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    broker = InMemoryBroker(0.0, positions={"AAA": 10.0}, last_prices={"AAA": 100.0})
+    risk = RiskController(paths.risk_path)
+    audit = AuditLog(paths.audit_log_path)
+
+    overlapping = run_live_once(
+        paths,
+        broker,
+        risk,
+        audit,
+        datetime(2026, 9, 23, 15, 0, tzinfo=timezone.utc),
+        {"AAA": 97.0},
+        {"AAA": "2026-09-23T14:00:00+00:00"},
+    )
+    overlapping_decision = next(row for row in overlapping["decisions"] if row["symbol"] == "AAA")
+    assert overlapping_decision["signal"] is None
+    assert overlapping_decision["signal_reason"] == "First-entry trailing sell waits for a completed post-entry bar"
+    assert broker.get_positions()["AAA"] == 10.0
+
+    post_entry = run_live_once(
+        paths,
+        broker,
+        risk,
+        audit,
+        datetime(2026, 9, 23, 16, 0, tzinfo=timezone.utc),
+        {"AAA": 97.0},
+        {"AAA": "2026-09-23T15:00:00+00:00"},
+    )
+    post_entry_decision = next(row for row in post_entry["decisions"] if row["symbol"] == "AAA")
+    assert post_entry_decision["signal"] == "SELL"
+    assert broker.get_positions().get("AAA", 0.0) == 0.0
+
+
+def test_worker_first_entry_uses_broker_fill_timestamp(tmp_path) -> None:
+    class TimestampedBroker(InMemoryBroker):
+        def place_market_order(self, symbol: str, side: str, quantity: float):
+            result = super().place_market_order(symbol, side, quantity)
+            if side == "BUY":
+                result.filled_at = "2026-09-23T14:05:00+00:00"
+            return result
+
+    paths = _ready(tmp_path, TradingMode.broker_paper)
+    broker = TimestampedBroker(1000.0, last_prices={"AAA": 100.0})
+    risk = RiskController(paths.risk_path)
+    audit = AuditLog(paths.audit_log_path)
+    run_live_once(
+        paths, broker, risk, audit,
+        datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        {"AAA": 100.0}, {"AAA": "2026-09-23T13:00:00+00:00"},
+    )
+    run_live_once(
+        paths, broker, risk, audit,
+        datetime(2026, 9, 23, 15, 0, tzinfo=timezone.utc),
+        {"AAA": 102.0}, {"AAA": "2026-09-23T14:00:00+00:00"},
+    )
+
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    row = state["assets"]["AAA"]
+    assert broker.get_positions()["AAA"] > 0
+    assert row["first_entry_filled_at"] == "2026-09-23T14:05:00+00:00"
+    assert row["peak"] == 102.0

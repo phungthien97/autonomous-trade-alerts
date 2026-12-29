@@ -49,6 +49,7 @@ def record_broker_order(
             "filled_qty": float(getattr(result, "filled_qty", 0.0)),
             "avg_price": float(getattr(result, "avg_price", 0.0)),
             "remaining_qty": float(getattr(result, "remaining_qty", 0.0)),
+            "filled_at": getattr(result, "filled_at", None),
             "commission": getattr(result, "commission", None),
             "commission_currency": getattr(result, "commission_currency", None),
         })

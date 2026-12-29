@@ -19,6 +19,7 @@ class ExecuteResult:
     filled_qty: float = 0.0
     avg_price: float = 0.0
     commission: float | None = None
+    filled_at: str | None = None
 
 
 def execute_intent(
@@ -112,6 +113,7 @@ def execute_intent(
             {**common, "filled_qty": result.filled_qty, "avg_price": result.avg_price,
              "remaining_qty": result.remaining_qty, "commission": result.commission,
              "commission_currency": result.commission_currency,
+             "filled_at": getattr(result, "filled_at", None),
              "estimated_fees": float(live_intent.estimated_fees)},
         )
         if result.remaining_qty > 0:
@@ -121,6 +123,7 @@ def execute_intent(
         audit.append("fill", {
             **common, "filled_qty": result.filled_qty, "avg_price": result.avg_price,
             "commission": result.commission, "commission_currency": result.commission_currency,
+            "filled_at": getattr(result, "filled_at", None),
             "estimated_fees": float(live_intent.estimated_fees),
         })
     elif result.status == "cancelled":
@@ -144,7 +147,8 @@ def execute_intent(
     if result.status in {"filled", "partial", "dry_run"}:
         idempotency.mark_done(key, {"order_id": result.order_id, "status": result.status})
     return ExecuteResult(result.status, result.order_id, float(result.filled_qty),
-                         float(result.avg_price), result.commission)
+                         float(result.avg_price), result.commission,
+                         filled_at=getattr(result, "filled_at", None))
 
 
 def flush_pending_queue(

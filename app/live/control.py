@@ -15,6 +15,7 @@ from app.live.budget import (
     plan_reduce_to_budget,
 )
 from app.audit.log import AuditLog
+from app.broker.base import order_fill_timestamp
 from app.audit.fills import record_broker_order
 from app.fees import default_ibkr_us_stock_schedule, estimate_equity_order_fees
 from app.live.config import load_live_config, save_live_config
@@ -536,19 +537,21 @@ def _sync_state_after_rebalance(
         if sh <= 1e-9:
             row["peak"] = None
             row["exit_pending"] = False
+            row["first_entry_filled_at"] = None
+            row["first_entry_order_id"] = None
             # Keep trough for re-entry tracking if present.
         else:
             row["exit_pending"] = False
             fill = (buy_fills or {}).get(sym)
             if fill and float(fill.get("filled_qty", 0.0) or 0.0) > 0:
+                avg = float(fill.get("avg_price", 0.0) or px)
                 if bool(fill.get("from_flat")):
-                    avg = float(fill.get("avg_price", 0.0) or px)
                     row["peak"] = avg if avg > 0 else row.get("peak")
                     row["trough"] = None
                     row["first_entry_filled_at"] = str(fill.get("filled_at"))
                     row["first_entry_order_id"] = str(fill.get("order_id") or "")
-                elif row.get("peak") is None and px > 0:
-                    row["peak"] = px
+                elif row.get("peak") is None:
+                    row["peak"] = avg if avg > 0 else px if px > 0 else row.get("peak")
             # Partial sell: keep peak for trail.
         assets[sym] = row
 
@@ -734,7 +737,7 @@ def execute_rebalance_to_equal(
                     "filled_qty": filled_qty,
                     "avg_price": float(getattr(result, "avg_price", 0.0) or o.price),
                     "order_id": getattr(result, "order_id", None),
-                    "filled_at": datetime.now(timezone.utc).isoformat(),
+                    "filled_at": order_fill_timestamp(result, fallback=now),
                     "from_flat": float(live_pos.get(str(o.symbol).upper(), 0.0) or 0.0) <= 1e-9,
                 }
             if ib is not None and hasattr(ib, "sleep"):

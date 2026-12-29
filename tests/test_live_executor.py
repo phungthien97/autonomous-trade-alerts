@@ -173,3 +173,26 @@ def test_sell_capped_to_broker_long(tmp_path) -> None:
     )
     assert result.status == "filled"
     assert broker.get_positions().get("AMGN", 0.0) == 0.0
+
+
+def test_execute_result_and_audit_preserve_broker_fill_timestamp(tmp_path) -> None:
+    class TimestampedBroker(InMemoryBroker):
+        def place_market_order(self, symbol: str, side: str, quantity: float):
+            result = super().place_market_order(symbol, side, quantity)
+            result.filled_at = "2026-09-23T13:37:11+00:00"
+            return result
+
+    audit = AuditLog(tmp_path / "a.jsonl")
+    result = execute_intent(
+        _intent(),
+        TimestampedBroker(1000.0, last_prices={"AAPL": 100.0}),
+        IdempotencyStore(tmp_path / "id.json"),
+        audit,
+        TradingMode.live,
+        True,
+        PendingIntentStore(tmp_path / "q.json"),
+    )
+
+    assert result.filled_at == "2026-09-23T13:37:11+00:00"
+    fill = next(row for row in audit.read_all() if row["event_type"] == "fill")
+    assert fill["payload"]["filled_at"] == "2026-09-23T13:37:11+00:00"

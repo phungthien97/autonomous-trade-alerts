@@ -17,6 +17,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from app.audit.log import AuditLog
+from app.broker.base import order_fill_timestamp
 from app.broker.memory import InMemoryBroker
 from app.fees import default_ibkr_us_stock_schedule, estimate_equity_order_fees
 from app.broker.gateway import BrokerGateway
@@ -894,6 +895,8 @@ def run_live_once(
             stored["exit_pending"] = False
             stored["shares"] = 0.0
             stored["peak"] = None
+            stored["first_entry_filled_at"] = None
+            stored["first_entry_order_id"] = None
         # While an exit is in flight, ignore strategy buys and only finish the sell.
         strategy_shares = max(0.0, broker_shares)
         before = StrategyState(
@@ -1509,7 +1512,7 @@ def run_live_once(
                 fill_price = float(getattr(result, "avg_price", 0.0) or price)
                 saved.peak = fill_price
                 saved.trough = None
-                stored["first_entry_filled_at"] = now_utc.isoformat()
+                stored["first_entry_filled_at"] = order_fill_timestamp(result, fallback=now_utc)
                 stored["first_entry_order_id"] = str(getattr(result, "order_id", "") or "")
             if active is not None and signal == "BUY" and saved.shares > 1e-9:
                 if clear_entry_pending(active, symbol):

@@ -276,3 +276,92 @@ def test_partial_allocation_allows_protective_strategy_sell(tmp_path, monkeypatc
     decision = next(row for row in out["decisions"] if row["symbol"] == "AAA")
     assert decision["signal"] == "SELL"
     assert broker.get_positions().get("AAA", 0.0) == 0.0
+
+
+def test_allocation_flat_fill_uses_broker_fill_metadata_not_reference(tmp_path) -> None:
+    from app.live.control import execute_rebalance_to_equal
+
+    paths = _paths(tmp_path)
+    paths.state_path.write_text(
+        json.dumps({
+            "assets": {
+                "AAA": {
+                    "cash": 0.0,
+                    "shares": 0.0,
+                    "peak": None,
+                    "trough": None,
+                    "last_price": 100.0,
+                }
+            },
+            "rebalance_troughs": {"AAA": 98.0},
+        }),
+        encoding="utf-8",
+    )
+
+    class FillMetadataBroker(InMemoryBroker):
+        def place_market_order(self, symbol: str, side: str, quantity: float):
+            result = super().place_market_order(symbol, side, quantity)
+            if side == "BUY":
+                result.avg_price = 99.5
+                result.filled_at = "2026-09-23T13:37:11+00:00"
+            return result
+
+    broker = FillMetadataBroker(1000.0, last_prices={"AAA": 100.0})
+    execute_rebalance_to_equal(
+        broker,
+        symbols=["AAA"],
+        budget_usd=500.0,
+        dry_run=False,
+        paths=paths,
+        pause_worker=False,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+    )
+
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    row = state["assets"]["AAA"]
+    assert broker.get_positions()["AAA"] > 0
+    assert row["first_entry_filled_at"] == "2026-09-23T13:37:11+00:00"
+    assert row["first_entry_order_id"] == broker.orders[-1].order_id
+    assert row["peak"] == pytest.approx(99.5)
+
+
+def test_allocation_topup_does_not_reset_existing_first_entry(tmp_path) -> None:
+    from app.live.control import execute_rebalance_to_equal
+
+    paths = _paths(tmp_path)
+    original_fill = "2026-09-23T13:10:00+00:00"
+    paths.state_path.write_text(
+        json.dumps({
+            "assets": {
+                "AAA": {
+                    "cash": 0.0,
+                    "shares": 1.0,
+                    "peak": 101.0,
+                    "trough": None,
+                    "last_price": 100.0,
+                    "first_entry_filled_at": original_fill,
+                    "first_entry_order_id": "original-order",
+                }
+            },
+            "rebalance_troughs": {"AAA": 98.0},
+        }),
+        encoding="utf-8",
+    )
+    broker = InMemoryBroker(1000.0, positions={"AAA": 1.0}, last_prices={"AAA": 100.0})
+
+    execute_rebalance_to_equal(
+        broker,
+        symbols=["AAA"],
+        budget_usd=500.0,
+        dry_run=False,
+        paths=paths,
+        pause_worker=False,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+    )
+
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    row = state["assets"]["AAA"]
+    assert broker.get_positions()["AAA"] > 1.0
+    assert row["first_entry_filled_at"] == original_fill
+    assert row["first_entry_order_id"] == "original-order"
+    assert row["peak"] == pytest.approx(101.0)
