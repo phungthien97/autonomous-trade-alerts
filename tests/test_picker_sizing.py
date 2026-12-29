@@ -98,3 +98,10 @@ def test_allocate_priority_sleeves_may_return_fewer_than_max() -> None:
     # Only A fits; leftover $100 parks on that sleeve so book still sums to $500.
     assert abs(out[0].cash - 500.0) < 0.02
     assert out[0].shares == 1
+
+
+def test_one_passing_symbol_gets_full_budget_for_its_base_position() -> None:
+    out = allocate_priority_sleeves(["ONLY"], {"ONLY": 100.0}, 1000.0, max_n=5)
+    assert len(out) == 1
+    assert out[0].shares == 10
+    assert out[0].cash == 1000.0

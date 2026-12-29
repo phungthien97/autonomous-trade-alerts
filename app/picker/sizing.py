@@ -111,6 +111,7 @@ def allocate_priority_sleeves(
     if max_n < 0:
         raise ValueError("max_n must be >= 0")
     pool = max(0.0, float(total_cash))
+    slot_count = min(max_n, len(ranked_symbols))
     out: list[SleeveAllocation] = []
     for symbol in ranked_symbols:
         if len(out) >= max_n:
@@ -122,7 +123,7 @@ def allocate_priority_sleeves(
             px = float(prices[sym])
         except (KeyError, TypeError, ValueError):
             continue
-        slots_left = max_n - len(out)
+        slots_left = slot_count - len(out)
         slot_target = pool / float(slots_left) if slots_left else 0.0
         got = whole_share_allocation(price=px, slot_target=slot_target, remaining_cash=pool)
         if got is None:

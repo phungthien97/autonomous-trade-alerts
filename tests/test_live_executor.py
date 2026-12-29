@@ -41,6 +41,21 @@ def test_live_mode_changes_positions(tmp_path) -> None:
     assert broker.get_positions()["AAPL"] == 1.0
 
 
+def test_fill_history_has_expected_price_source_and_sleeve(tmp_path) -> None:
+    intent = OrderIntent("AAPL", "BUY", 1.0, 0.4, "bar-1", "bounce",
+                         expected_price=100.0, source="Manual", sleeve="Base")
+    audit = AuditLog(tmp_path / "accounts" / "U1" / "live" / "audit" / "events.jsonl")
+    execute_intent(intent, InMemoryBroker(1000.0, last_prices={"AAPL": 101.0}),
+                   IdempotencyStore(tmp_path / "id.json"), audit, TradingMode.live, True,
+                   PendingIntentStore(tmp_path / "q.json"))
+    fill = next(row for row in audit.read_all() if row["event_type"] == "fill")
+    assert fill["account_id"] == "U1"
+    assert fill["payload"]["expected_price"] == 100.0
+    assert fill["payload"]["avg_price"] == 101.0
+    assert fill["payload"]["source"] == "Manual"
+    assert fill["payload"]["sleeve"] == "Base"
+
+
 def test_outside_rth_queues(tmp_path) -> None:
     broker = InMemoryBroker(1000.0, last_prices={"AAPL": 100.0})
     queue = PendingIntentStore(tmp_path / "q.json")

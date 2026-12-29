@@ -1,27 +1,15 @@
-# Docs index
+﻿# Documentation index
 
-## Active (live trading)
+## Current guides
 
-| Doc | Role |
-|-----|------|
-| [bot_architecture.md](bot_architecture.md) | How the bot decides and how the pieces fit (diagrams) |
-| [live_trading_investigation.md](live_trading_investigation.md) | Locked product decisions (picker §12, remote viewer §13, fees, risk) |
-| [live_trading_blueprint.md](live_trading_blueprint.md) | Historical TDD / implementer prompt series (Parts I–III) |
-| [live_trading_todo.md](live_trading_todo.md) | Ops checklist and next actions |
+- [Picker improvement plan](picker_improvements_plan.md): current product rules and examples.
+- [Implementation checklist](todo.md): ordered work status.
+- [Dec 7 trading root cause and fix plan](dec7_trading_root_cause_fix_plan.md): findings, recommended trading rule, remediation phases, and acceptance criteria.
+- [Architecture](architecture.md): current application flow.
+- [Release checklist](release_checklist.md): paper validation and clean Live setup requirements.
+- [Development and testing](development_testing.md): local environment and test commands.
+- [IB Gateway deployment](../deploy/ibgateway/README.md): host, Gateway, worker, and dashboard services.
 
-Do **not** merge these three — they serve different jobs (spec / prompts / checklist).
+## Historical material
 
-## Ops / deploy
-
-- OVH Gateway + workers + Streamlit: [`deploy/ibgateway/README.md`](../deploy/ibgateway/README.md)
-- Project overview: [`README.md`](../README.md)
-
-## Archived
-
-| Path | Contents |
-|------|----------|
-| [`archive/docs/`](../archive/docs/) | Completed paper V2 blueprint + todo |
-| [`archive/analysis/`](../archive/analysis/) | V1/V2 newsletters and timeline charts |
-| [`archive/research/`](../archive/research/) | ZSP.TO walk-forward CSV outputs |
-| [`archive/one_offs/`](../archive/one_offs/) | OVH helpers, walkforward script, sleeve one-offs |
-| [`archive/ibgateway_probes/`](../archive/ibgateway_probes/) | Retired Gateway probe scripts |
+[`archieved/`](archieved/) contains older architecture diagrams, investigation notes, promptbooks, and operational checklists. Treat those documents as records of earlier decisions; they are not the current source of truth.

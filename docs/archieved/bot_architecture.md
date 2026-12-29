@@ -141,8 +141,8 @@ Guard: `app/broker/gateway.py` (`BrokerGateway`).
 
 **Long-term contract (live, `use_account_cash`):**
 
-- **Trading budget (USD wallet)** on the dashboard caps how much of the IBKR account the bot may deploy. Deposits do **not** auto-enlarge the book; raise the budget manually.
-- **Save budget** (type `REBALANCE`): equalizes each active non-`exit_only` sleeve to `budget / N` after hard-rotate flatten (during flatten, buys are blocked anyway). Buys respect **SMA20**; US RTH only; briefly stops `live-worker` during orders; never borrow. Universe = active/config only. Cash-out without equalizing: **Reduce** (bot book only).
+- **Bot allocation** is the total amount the bot should keep invested. Set it in the dashboard's current currency (CAD or USD); the saved currency and amount remain the source of truth.
+- **Schedule allocation** stores that intent at any time. On the next US regular session, the worker reads fresh IBKR positions, prices, and FX, then equalizes active non-`exit_only` sleeves to `allocation / N`. Buys respect **SMA20** and never borrow. A hard picker rotation finishes its sell-down first.
 - Buy pool (signal-driven entries between rebalances) = unused wallet minus USD **reserved** to top underweight longs up to deployable/`N`, then split among flats (also capped at deployable/`N`). Missing FX → spendable 0 → block buys.
 - **Equal among remaining flats** on that pool (+ **1-share stretch** if equal slot &lt; price but pool can afford 1 share).
 - After a BUY is live, `n_long` reserves the sleeve so same-cycle peers stay even on the refreshed pool.
@@ -164,13 +164,13 @@ flowchart LR
   Borrow -->|no| Intent[OrderIntent]
 ```
 
-Helpers: `app/live/budget.py` (`plan_rebalance_to_equal`, reduce), `resolve_equal_buy_cash_cap` in `app/picker/sizing.py`. Controls: `set_trading_budget_usd` / `execute_rebalance_to_equal` / `execute_reduce_to_budget`.
+Helpers: `app/live/budget.py` (`plan_rebalance_to_equal`, reduce), `resolve_equal_buy_cash_cap` in `app/picker/sizing.py`. The dashboard uses `schedule_allocation`; the worker performs `execute_scheduled_allocation` during US RTH.
 
-### Capital ops (deposit / cash-out)
+### Capital allocation
 
-- **Deposit / equalize:** money sits at IBKR → set **trading budget** → type `REBALANCE` → **Save budget** during RTH (equal sleeves; SMA20-gated buys).
-- **Cash-out (no equal buys):** lower budget → Preview/Execute **Reduce** (type `REDUCE`) → withdraw freed cash in IBKR → leave budget low.
-- **Urgent:** Disable trading → budget 0 → Execute reduce (flatten) during RTH → withdraw. Bank credit is still IBKR/bank timing.
+- **Add or remove bot capital:** set the desired total invested amount and schedule it. The same operation buys or sells as needed to keep the active bot holdings equal.
+- **Outside market hours:** it safely waits for the next US regular session and re-plans from live data then; it does not submit after-hours orders.
+- **Zero allocation:** exits the managed bot book. Withdraw any released cash in IBKR yourself. If a plan cannot be completed, it is marked for review and does not silently retry.
 
 ---
 

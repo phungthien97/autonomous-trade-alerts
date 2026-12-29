@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from app.audit.log import AuditLog
 from app.broker import InMemoryBroker
 from app.live.config import LiveConfig, SymbolParams, load_live_config, save_live_config
+from app.live.control import schedule_allocation
 from app.live.modes import TradingMode
 from app.live_worker import run_live_once
 from app.paths import LivePaths, PickerPaths
@@ -41,6 +42,11 @@ def test_hard_rotate_flattens_then_idles(tmp_path, monkeypatch) -> None:
             use_account_cash=True,
         ),
     )
+    schedule_allocation(paths, amount=10_000.0, currency="USD")
+    monkeypatch.setattr(
+        "app.live_worker.execute_scheduled_allocation",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("allocation must wait for rotation")),
+    )
     picker = PickerPaths(project_root=tmp_path)
     save_active(
         picker.active_selection_path,
@@ -49,7 +55,7 @@ def test_hard_rotate_flattens_then_idles(tmp_path, monkeypatch) -> None:
             run_id="r",
             rotation_phase=ROTATION_FLATTENING,
             symbols=[
-                ActiveSymbol("NEW", 0.01, 0.5, awaiting_first_buy=True),
+                ActiveSymbol("NEW", 0.01, 0.5, entry_pending=True),
                 ActiveSymbol("OLD", 0.01, 0.5, exit_only=True),
             ],
         ),
@@ -98,7 +104,7 @@ def test_hard_rotate_flattens_then_idles(tmp_path, monkeypatch) -> None:
     new_dec = next(d for d in out["decisions"] if d["symbol"] == "NEW")
     assert old_dec["signal"] == "SELL"
     assert "Hard rotate" in (old_dec["signal_reason"] or "")
-    assert new_dec["signal"] is None
+    assert new_dec["signal"] == "BUY"
     assert new_dec.get("gate") in {None, "hard_rotate_flattening"} or "flat" in (
         new_dec.get("signal_reason") or ""
     ).lower()
@@ -111,3 +117,7 @@ def test_hard_rotate_flattens_then_idles(tmp_path, monkeypatch) -> None:
     cfg = load_live_config(paths.config_path)
     assert "OLD" not in [str(s).upper() for s in cfg.symbols]
     assert "NEW" in [str(s).upper() for s in cfg.symbols]
+    from app.live.capital_plan import load_capital_plan
+
+    plan = load_capital_plan(paths.capital_plan_path)
+    assert plan is not None and plan.status == "scheduled"

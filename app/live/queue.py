@@ -16,6 +16,11 @@ class PendingIntent:
     reason: str
     quantity: float = 0.0
     estimated_fees: float = 0.0
+    expected_price: float | None = None
+    source: str | None = None
+    sleeve: str | None = None
+    buy_setting: float | None = None
+    sell_setting: float | None = None
 
 
 class PendingIntentStore:
@@ -39,6 +44,10 @@ class PendingIntentStore:
                     reason=str(row.get("reason") or ""),
                     quantity=float(row.get("quantity") or 0.0),
                     estimated_fees=float(row.get("estimated_fees") or 0.0),
+                    expected_price=float(row["expected_price"]) if row.get("expected_price") is not None else None,
+                    source=row.get("source"), sleeve=row.get("sleeve"),
+                    buy_setting=float(row["buy_setting"]) if row.get("buy_setting") is not None else None,
+                    sell_setting=float(row["sell_setting"]) if row.get("sell_setting") is not None else None,
                 )
             )
         return out
@@ -71,3 +80,12 @@ class PendingIntentStore:
 
     def clear(self) -> None:
         self._save([])
+
+    def drop_side(self, side: str) -> list[PendingIntent]:
+        """Remove queued intents for one side and return what was removed."""
+        wanted = str(side).upper()
+        intents = self._load()
+        kept = [row for row in intents if row.side.upper() != wanted]
+        dropped = [row for row in intents if row.side.upper() == wanted]
+        self._save(kept)
+        return dropped

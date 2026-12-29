@@ -1,0 +1,42 @@
+import json
+
+import pytest
+
+from app.deployment import configured_deployment, prepare_deployment_root
+
+
+def test_paper_and_live_cannot_reuse_the_same_state_root(tmp_path):
+    assert prepare_deployment_root(tmp_path, "broker_paper", env={"BOT_DEPLOYMENT": "paper"}) == "paper"
+    assert configured_deployment(tmp_path) == "paper"
+    with pytest.raises(RuntimeError, match="belongs to the Paper deployment"):
+        prepare_deployment_root(tmp_path, "live", env={"BOT_DEPLOYMENT": "live", "BOT_STATE_ROOT": str(tmp_path)})
+
+
+def test_live_requires_an_explicit_clean_separate_root(tmp_path):
+    with pytest.raises(RuntimeError, match="dedicated BOT_STATE_ROOT"):
+        prepare_deployment_root(tmp_path, "live", env={"BOT_DEPLOYMENT": "live"})
+    assert prepare_deployment_root(tmp_path, "live", env={"BOT_DEPLOYMENT": "live", "BOT_STATE_ROOT": str(tmp_path)}) == "live"
+    assert json.loads((tmp_path / ".bot-deployment.json").read_text())["deployment"] == "live"
+
+
+def test_live_rejects_existing_account_or_paper_state(tmp_path):
+    (tmp_path / "accounts").mkdir()
+    with pytest.raises(RuntimeError, match="not empty"):
+        prepare_deployment_root(tmp_path, "live", env={"BOT_DEPLOYMENT": "live", "BOT_STATE_ROOT": str(tmp_path)})
+
+
+def test_environment_and_worker_mode_must_match(tmp_path):
+    with pytest.raises(RuntimeError, match="marked paper"):
+        prepare_deployment_root(tmp_path, "live_dry_run", env={"BOT_DEPLOYMENT": "paper", "BOT_STATE_ROOT": str(tmp_path)})
+
+
+def test_paper_worker_cli_stamps_deployment_root_before_price_fetch(tmp_path, monkeypatch):
+    from app import live_worker
+
+    monkeypatch.setattr(live_worker, "ROOT", tmp_path)
+    monkeypatch.setenv("BOT_DEPLOYMENT", "paper")
+    monkeypatch.setenv("BOT_STATE_ROOT", str(tmp_path))
+    monkeypatch.setattr(live_worker, "_latest_prices", lambda *_args, **_kwargs: ({}, {}, {}, "test"))
+
+    assert live_worker.main(["--mode", "broker_paper", "--broker", "memory"]) == 1
+    assert configured_deployment(tmp_path) == "paper"

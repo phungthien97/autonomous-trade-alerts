@@ -1,0 +1,12 @@
+[Unit]
+Description=Send the Monday all-account picker report
+After=network.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/opt/autonomous-trade-alerts
+EnvironmentFile=-/opt/autonomous-trade-alerts/.env
+Environment=BOT_DEPLOYMENT=paper
+Environment=BOT_STATE_ROOT=/opt/autonomous-trade-alerts
+ExecStart=/opt/autonomous-trade-alerts/.venv/bin/python -m app.picker_monday_report

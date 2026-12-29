@@ -69,7 +69,11 @@ def symbols_from_active_selection(project_root: Path) -> list[str]:
 
 
 def _default_payload(project_root: Path | None = None) -> dict:
-    root = project_root if project_root is not None else Path(__file__).resolve().parents[2]
+    if project_root is None:
+        from app.paths import ROOT
+        root = ROOT
+    else:
+        root = project_root
     symbols = symbols_from_active_selection(root)
     cfg = LiveConfig(symbols=symbols)
     return {

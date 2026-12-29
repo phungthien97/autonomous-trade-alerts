@@ -2,11 +2,13 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from app.accounts import AccountRegistry, BotAccount
 from app.remote.status import (
     last_cycle_age_minutes,
     load_live_status,
     load_paper_status,
     load_picker_status,
+    load_bot_accounts_status,
     next_picker_rank_at,
 )
 
@@ -60,6 +62,22 @@ def test_load_live_status(tmp_path: Path) -> None:
     assert status["cash_usd"] == 2000.0
     assert {p["symbol"] for p in status["positions"]} == {"AAPL", "MSFT"}
     assert status["last_cycle"]["price_source"] == "ibkr_rth_hourly"
+
+
+def test_load_live_status_reads_account_registry_from_project_root(tmp_path: Path) -> None:
+    from app.paths import LivePaths
+
+    account_id = "DUR123"
+    live = LivePaths(project_root=tmp_path, account_id=account_id)
+    live.state_dir.mkdir(parents=True)
+    AccountRegistry(tmp_path / "bot_accounts.json").save(
+        {account_id: BotAccount(account_id, budget_usd=1000, setup_status="ready")}
+    )
+
+    status = load_live_status(live.state_dir, project_root=tmp_path)
+
+    assert status["bot_accounts"]["configured"] is True
+    assert [row["account_id"] for row in status["bot_accounts"]["accounts"]] == [account_id]
 
 
 def test_load_paper_status(tmp_path: Path) -> None:
@@ -128,7 +146,7 @@ def test_load_picker_status_ranking_meta(tmp_path: Path) -> None:
     )
     status = load_picker_status(picker)
     assert status["active"][0]["symbol"] == "AAPL"
-    assert status["active"][0]["awaiting_first_buy"] is True
+    assert status["active"][0]["entry_pending"] is True
     assert status["pending_present"] is True
     assert status["pending_symbols"] == ["MSFT"]
     assert status["latest_run"]["run_id"] == "20261018_002339"
@@ -148,3 +166,49 @@ def test_last_cycle_age_minutes() -> None:
     now = datetime(2026, 10, 17, 20, 10, tzinfo=timezone.utc)
     age = last_cycle_age_minutes({"at_utc": "2026-10-17T20:00:00+00:00"}, now=now)
     assert age == 10.0
+
+
+def test_bot_account_status_includes_manual_settings_and_combined_result(tmp_path: Path):
+    AccountRegistry(tmp_path / "bot_accounts.json").save({
+        "A1": BotAccount("A1", "TFSA Bot", 1000, "manual", "ready")
+    })
+    picker = tmp_path / "accounts" / "A1" / "picker"
+    picker.mkdir(parents=True)
+    (picker / "manual_list.json").write_text(json.dumps({
+        "simulation_status": "ready",
+        "symbols": [{"symbol": "VOO", "priority": 1, "buy_rise": .025, "sell_drop": .04}],
+    }), encoding="utf-8")
+    (picker / "manual_simulation.json").write_text(json.dumps({
+        "ready": True, "reason": "ready", "combined": {"return_pct": -.03},
+    }), encoding="utf-8")
+    status = load_bot_accounts_status(tmp_path)
+    account = status["accounts"][0]
+    assert account["manual_symbols"] == ["VOO"]
+    assert account["manual_combined_return"] == -.03
+    assert account["manual_settings"][0]["buy_rise"] == .025
+
+
+def test_bot_account_status_uses_live_budget_and_shows_pending_allocation(tmp_path: Path):
+    account_id = "A123"
+    AccountRegistry(tmp_path / "bot_accounts.json").save({
+        account_id: BotAccount(account_id, budget_usd=500, setup_status="ready")
+    })
+    live = tmp_path / "accounts" / account_id / "live"
+    live.mkdir(parents=True)
+    (live / "config.json").write_text(
+        json.dumps({"trading_budget_usd": 1200}), encoding="utf-8"
+    )
+    (live / "capital_plan.json").write_text(
+        json.dumps({"amount": 900_000, "currency": "CAD", "status": "scheduled"}),
+        encoding="utf-8",
+    )
+
+    account = load_bot_accounts_status(tmp_path)["accounts"][0]
+
+    assert account["budget_usd"] == 1200
+    assert account["pending_allocation"] == {
+        "amount": 900_000.0,
+        "currency": "CAD",
+        "status": "scheduled",
+        "note": None,
+    }

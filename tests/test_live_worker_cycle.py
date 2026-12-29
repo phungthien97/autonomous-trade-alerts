@@ -1,4 +1,6 @@
 from datetime import datetime, timezone
+from dataclasses import replace
+import json
 
 from app.audit.log import AuditLog
 from app.broker import InMemoryBroker
@@ -32,13 +34,99 @@ def test_buy_then_sell_memory(tmp_path, monkeypatch) -> None:
     t1 = datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc)
     t2 = datetime(2026, 9, 23, 15, 0, tzinfo=timezone.utc)
     t3 = datetime(2026, 9, 23, 18, 0, tzinfo=timezone.utc)
-    run_live_once(paths, broker, risk, audit, t1, {"AAA": 100.0}, {"AAA": "bar-1"})
-    run_live_once(paths, broker, risk, audit, t2, {"AAA": 102.0}, {"AAA": "bar-2"})
+    run_live_once(paths, broker, risk, audit, t1, {"AAA": 100.0}, {"AAA": "2026-09-23T13:00:00+00:00"})
+    run_live_once(paths, broker, risk, audit, t2, {"AAA": 102.0}, {"AAA": "2026-09-23T14:00:00+00:00"})
     assert broker.get_positions().get("AAA", 0) > 0
 
+    # The persisted share counts include the completed BUY. Their checkpoint
+    # must therefore be at or after the fill audit timestamp, so the next
+    # cycle does not add that same fill to the saved position a second time.
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert state["assets"]["AAA"]["first_entry_filled_at"]
+    assert state["assets"]["AAA"]["first_entry_order_id"]
+    fills = [row for row in audit.read_all() if row.get("event_type") == "fill"]
+    assert fills
+    last_fill_at = datetime.fromisoformat(fills[-1]["ts"])
+    checkpoint_at = datetime.fromisoformat(state["positions_synced_at_utc"])
+    assert checkpoint_at >= last_fill_at
+
     t3 = datetime(2026, 9, 23, 18, 0, tzinfo=timezone.utc)
-    run_live_once(paths, broker, risk, audit, t3, {"AAA": 99.0}, {"AAA": "bar-3"})
+    result = run_live_once(paths, broker, risk, audit, t3, {"AAA": 99.0}, {"AAA": "2026-09-23T17:00:00+00:00"})
+    assert result.get("position_drift") is None
+    assert risk.trading_enabled is True
     assert broker.get_positions().get("AAA", 0) == 0
+
+
+def test_worker_persists_timestamp_for_valid_usd_cad_quote(tmp_path):
+    import json
+
+    paths = _ready(tmp_path, TradingMode.live_dry_run)
+    class FxBroker(InMemoryBroker):
+        def get_account_snapshot(self):
+            snapshot = super().get_account_snapshot()
+            return replace(
+                snapshot, account_currency="CAD", usd_cad_rate=1.37,
+                fx_rates={"USD": 1.37, "CAD": 1.0},
+            )
+
+    broker = FxBroker(1000.0, last_prices={"AAA": 100.0})
+    now = datetime(2026, 12, 7, 15, 0, tzinfo=timezone.utc)
+    run_live_once(
+        paths, broker, RiskController(paths.risk_path), AuditLog(paths.audit_log_path),
+        now, {"AAA": 100.0}, {"AAA": "bar-fx"},
+    )
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert state["usd_cad_rate"] == 1.37
+    assert state["fx_rate_at_utc"] == now.isoformat()
+
+
+def test_unexplained_broker_position_change_still_pauses_trading(tmp_path):
+    paths = _ready(tmp_path, TradingMode.live_dry_run)
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+    risk = RiskController(paths.risk_path)
+    audit = AuditLog(paths.audit_log_path)
+    now = datetime.now(timezone.utc)
+    run_live_once(paths, broker, risk, audit, now, {"AAA": 100.0}, {"AAA": "bar-1"})
+
+    # Simulate a position change made outside the bot after the saved snapshot.
+    broker.positions["AAA"] = 2.0
+    result = run_live_once(
+        paths, broker, risk, audit, now, {"AAA": 100.0}, {"AAA": "bar-2"}
+    )
+
+    assert result["skipped"] == "unexplained_position_drift"
+    assert result["position_drift"][0]["symbol"] == "AAA"
+    assert result["position_drift"][0]["broker_shares"] == 2.0
+    assert risk.trading_enabled is False
+
+
+def test_open_order_keeps_saved_shares_and_checkpoint_together(tmp_path):
+    class BrokerWithOpenOrders(InMemoryBroker):
+        def __init__(self):
+            super().__init__(1000.0, last_prices={"AAA": 100.0})
+            self.open_orders = []
+
+        def get_open_orders(self):
+            return list(self.open_orders)
+
+    paths = _ready(tmp_path, TradingMode.live_dry_run)
+    broker = BrokerWithOpenOrders()
+    risk = RiskController(paths.risk_path)
+    audit = AuditLog(paths.audit_log_path)
+    now = datetime.now(timezone.utc)
+    run_live_once(paths, broker, risk, audit, now, {"AAA": 100.0}, {"AAA": "bar-1"})
+    saved_before = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    broker.open_orders = [{"order_id": "pending-1"}]
+
+    result = run_live_once(
+        paths, broker, risk, audit, now, {"AAA": 100.0}, {"AAA": "bar-2"}
+    )
+    saved_after = json.loads(paths.state_path.read_text(encoding="utf-8"))
+
+    assert result["skipped"] == "open_orders_pending"
+    assert saved_after["positions_synced_at_utc"] == saved_before["positions_synced_at_utc"]
+    assert saved_after["assets"]["AAA"]["shares"] == saved_before["assets"]["AAA"]["shares"]
+    assert paths.outage_path.exists()
 
 
 def test_live_cli_requires_confirm(monkeypatch) -> None:

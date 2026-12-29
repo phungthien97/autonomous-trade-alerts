@@ -16,6 +16,9 @@ from app.live.sizing import sell_share_quantity
 class ExecuteResult:
     status: str
     order_id: str | None = None
+    filled_qty: float = 0.0
+    avg_price: float = 0.0
+    commission: float | None = None
 
 
 def execute_intent(
@@ -41,6 +44,8 @@ def execute_intent(
                 reason=intent.reason,
                 quantity=float(intent.quantity),
                 estimated_fees=float(intent.estimated_fees),
+                expected_price=intent.expected_price, source=intent.source, sleeve=intent.sleeve,
+                buy_setting=intent.buy_setting, sell_setting=intent.sell_setting,
             )
         )
         # Dedupe: do not spam audit every 5m for the same parked intent.
@@ -87,18 +92,40 @@ def execute_intent(
             )
 
     result = broker.place_market_order(live_intent.symbol, live_intent.side, live_intent.quantity)
-    audit.append("order_submitted", {"order_id": result.order_id, "status": result.status})
+    common = {
+        "order_id": result.order_id, "status": result.status,
+        "symbol": live_intent.symbol, "side": live_intent.side,
+        "quantity": float(live_intent.quantity), "expected_price": live_intent.expected_price,
+        "reason": live_intent.reason,
+        "source": live_intent.source,
+        "sleeve": live_intent.sleeve,
+        "buy_setting": live_intent.buy_setting,
+        "sell_setting": live_intent.sell_setting,
+        "cancellation_reason": getattr(result, "cancellation_reason", None),
+        "sizing_budget_usd": getattr(live_intent, "sizing_budget_usd", None),
+        "sizing_context": getattr(live_intent, "sizing_context", None),
+    }
+    audit.append("order_submitted", common)
     if result.status == "partial":
         audit.append(
             "partial",
-            {"order_id": result.order_id, "filled_qty": result.filled_qty, "remaining_qty": result.remaining_qty},
+            {**common, "filled_qty": result.filled_qty, "avg_price": result.avg_price,
+             "remaining_qty": result.remaining_qty, "commission": result.commission,
+             "commission_currency": result.commission_currency,
+             "estimated_fees": float(live_intent.estimated_fees)},
         )
         if result.remaining_qty > 0:
             broker.cancel_order(result.order_id)
-            audit.append("cancel", {"order_id": result.order_id})
+            audit.append("cancel", {**common, "order_id": result.order_id})
     elif result.status == "filled":
-        audit.append("fill", {"order_id": result.order_id, "filled_qty": result.filled_qty, "avg_price": result.avg_price})
-    elif result.status in {"cancelled", "rejected"}:
+        audit.append("fill", {
+            **common, "filled_qty": result.filled_qty, "avg_price": result.avg_price,
+            "commission": result.commission, "commission_currency": result.commission_currency,
+            "estimated_fees": float(live_intent.estimated_fees),
+        })
+    elif result.status == "cancelled":
+        audit.append("cancel", common)
+    elif result.status == "rejected":
         audit.append(
             "order_failed",
             {
@@ -106,13 +133,18 @@ def execute_intent(
                 "status": result.status,
                 "symbol": live_intent.symbol,
                 "side": live_intent.side,
+                "expected_price": live_intent.expected_price,
+                "source": live_intent.source,
+                "sleeve": live_intent.sleeve,
+                "reason": live_intent.reason,
             },
         )
     # Only pin the bar once shares actually moved (or dry-run). Marking
     # ``submitted``/``cancelled`` blocked same-bar retries while NCLH stayed long.
     if result.status in {"filled", "partial", "dry_run"}:
         idempotency.mark_done(key, {"order_id": result.order_id, "status": result.status})
-    return ExecuteResult(result.status, result.order_id)
+    return ExecuteResult(result.status, result.order_id, float(result.filled_qty),
+                         float(result.avg_price), result.commission)
 
 
 def flush_pending_queue(
@@ -127,7 +159,7 @@ def flush_pending_queue(
     """Execute parked intents now that US RTH is open.
 
     ``allow_side(intent)`` returns None to proceed, or a skip reason string
-    (e.g. ``exit_only``, ``sma20_gate``, ``zero_qty``). Soft-rotate / SMA gates
+    (e.g. ``exit_only``, ``entry_history_pending``, ``zero_qty``). Soft-rotate / bounce gates
     belong to the caller. Queue is cleared up front so a failed place cannot
     re-enqueue the same rows in a weird loop.
     """
@@ -160,6 +192,8 @@ def flush_pending_queue(
             estimated_fees=float(row.estimated_fees or 0.0),
             bar_ts=row.bar_ts,
             reason=row.reason or "queued",
+            expected_price=row.expected_price, source=row.source, sleeve=row.sleeve,
+            buy_setting=row.buy_setting, sell_setting=row.sell_setting,
         )
         result = execute_intent(intent, broker, idempotency, audit, mode, True, queue)
         results.append(

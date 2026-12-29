@@ -192,7 +192,7 @@ def test_live_money_snapshot_ignores_orphan_sleeves() -> None:
     assert snap["bot_return_pct"] == 0.0
     assert snap["orphan_dropped"] == 2
     assert len(snap["holdings"]) == 5
-    assert "waiting SMA gate" in snap["status_line"]
+    assert "waiting for entry bounce" in snap["status_line"]
     assert snap["holdings"][0]["sleeve_cash"] == 600.0
     assert snap["holdings"][0]["stock_value"] == 0.0
 
@@ -223,7 +223,7 @@ def test_book_status_line_flat() -> None:
         [{"symbol": "P", "shares": 0.0}],
         picker_active=[{"symbol": "P", "awaiting_first_buy": True}],
     )
-    assert "flat" in line and "SMA" in line
+    assert "flat" in line and "bounce" in line
 
 
 def test_account_mode_ignores_stale_long_sleeve_cash() -> None:
@@ -287,6 +287,29 @@ def test_equal_target_usd_on_holdings() -> None:
     by = {r["symbol"]: r for r in rows}
     assert by["A"]["equal_target_usd"] == pytest.approx(100_000.0)
     assert by["B"]["equal_target_usd"] == pytest.approx(100_000.0)
+
+
+def test_pending_allocation_overrides_saved_equal_target_and_marks_rows() -> None:
+    from app.remote.money import position_rows
+
+    rows = position_rows(
+        [
+            {"symbol": "A", "shares": 10.0, "last_price": 50.0},
+            {"symbol": "B", "shares": 0.0, "last_price": 100.0},
+        ],
+        use_account_cash=True,
+        available_cash=0.0,
+        trading_budget_usd=200_000.0,
+        allocation_target_usd=280_000.0,
+        allocation_pending=True,
+        picker_active=[{"symbol": "A"}, {"symbol": "B"}],
+    )
+
+    by = {row["symbol"]: row for row in rows}
+    assert by["A"]["equal_target_usd"] == pytest.approx(140_000.0)
+    assert by["B"]["equal_target_usd"] == pytest.approx(140_000.0)
+    assert by["A"]["allocation_pending"] is True
+    assert by["B"]["allocation_pending"] is True
 
 
 def test_account_mode_day_pnl_from_account_nav(tmp_path: Path) -> None:

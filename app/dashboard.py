@@ -11,13 +11,18 @@ from pathlib import Path
 
 import streamlit as st
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+_CODE_ROOT = Path(__file__).resolve().parents[1]
+if str(_CODE_ROOT) not in sys.path:
+    sys.path.insert(0, str(_CODE_ROOT))
+
+from app.paths import ROOT  # noqa: E402
+from app.accounts import AccountRegistry, display_account_name  # noqa: E402
 
 from app.remote.ui import (  # noqa: E402
+    render_all_accounts_tab,
     render_live_tab,
     render_picker_tab,
+    render_decision_history_tab,
 )
 
 
@@ -50,14 +55,28 @@ def main() -> None:
     )
     _inject_styles()
     st.title("Trade bot")
-    st.caption("OVH · Tailscale only · no IBKR login needed")
+    from app.deployment import configured_deployment
+    deployment = configured_deployment(ROOT)
+    label = f"{deployment.title()} deployment" if deployment else "Deployment environment not marked"
+    st.caption(f"{label} · OVH · Tailscale only · no IBKR login needed")
 
-    live_tab, picker_tab = st.tabs(["Live", "Picker"])
+    accounts = AccountRegistry(ROOT / "bot_accounts.json").load()
+    account_ids = sorted(accounts)
+    tab_labels = ["All Accounts"] + [
+        display_account_name(accounts[account_id].alias, account_id)
+        for account_id in account_ids
+    ] + ["Picker", "Decision History"]
+    tab_views = st.tabs(tab_labels)
 
-    with live_tab:
-        render_live_tab(st, project_root=ROOT)
-    with picker_tab:
+    with tab_views[0]:
+        render_all_accounts_tab(st, project_root=ROOT)
+    for account_id, tab_view in zip(account_ids, tab_views[1:1 + len(account_ids)]):
+        with tab_view:
+            render_live_tab(st, project_root=ROOT, account_id=account_id)
+    with tab_views[-2]:
         render_picker_tab(st, project_root=ROOT)
+    with tab_views[-1]:
+        render_decision_history_tab(st, project_root=ROOT)
 
 
 if __name__ == "__main__":

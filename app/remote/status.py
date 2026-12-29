@@ -10,10 +10,7 @@ from zoneinfo import ZoneInfo
 
 
 def next_picker_rank_at(now: datetime | None = None) -> datetime:
-    """Next biweekly ranking fire time: Saturday 00:00 America/New_York.
-
-    Matches ``picker-rank.timer`` (Sat ~04:00 UTC in EDT). Returned aware UTC.
-    """
+    """Next weekly research start: Saturday 00:00 America/New_York, in UTC."""
     et = ZoneInfo("America/New_York")
     now_et = (now or datetime.now(timezone.utc)).astimezone(et)
     days_ahead = (5 - now_et.weekday()) % 7  # Saturday = 5
@@ -56,23 +53,45 @@ def _positions_from_assets(assets: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
-def load_live_status(state_live_dir: Path) -> dict[str, Any]:
+def _snapshot_age_minutes(value: Any, *, now: datetime | None = None) -> float | None:
+    if not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return max(0.0, ((now or datetime.now(timezone.utc)) - stamp).total_seconds() / 60.0)
+    except (TypeError, ValueError):
+        return None
+
+
+def load_live_status(state_live_dir: Path, *, project_root: Path | None = None) -> dict[str, Any]:
     """Build live dashboard snapshot from ``state_live/`` files."""
     root = Path(state_live_dir)
+    registry_root = Path(project_root) if project_root is not None else root.parent
     config = _read_json(root / "config.json") or {}
     state = _read_json(root / "state.json") or {}
     risk = _read_json(root / "risk.json") or {}
     last_cycle = _read_json(root / "last_cycle.json")
+    capital_plan = _read_json(root / "capital_plan.json")
+    allocation = _read_json(root / "allocation.json")
+    allocation = _read_json(root / "allocation.json")
 
     trading_enabled = bool(config.get("trading_enabled", True))
     if "trading_enabled" in risk:
         trading_enabled = bool(risk.get("trading_enabled"))
 
     return {
+        "bot_accounts": load_bot_accounts_status(registry_root),
+        "allocation": allocation,
+        "allocation": allocation,
         "mode": str(config.get("mode", "live_dry_run")),
         "symbols": list(config.get("symbols") or []),
         "trading_enabled": trading_enabled,
         "incident": risk.get("open_incident"),
+        "position_drift": state.get("position_drift")
+        if isinstance(state.get("position_drift"), list)
+        else (last_cycle or {}).get("position_drift"),
         "cash_usd": state.get("cash_usd"),
         "available_funds_usd": state.get("available_funds_usd")
         if state.get("available_funds_usd") is not None
@@ -93,6 +112,9 @@ def load_live_status(state_live_dir: Path) -> dict[str, Any]:
             if isinstance((last_cycle or {}).get("fx_rates"), dict)
             else None
         ),
+        "fx_rate_at_utc": state.get("fx_rate_at_utc")
+        if state.get("fx_rate_at_utc") is not None
+        else (last_cycle or {}).get("fx_rate_at_utc"),
         "trading_budget_usd": state.get("trading_budget_usd")
         if state.get("trading_budget_usd") is not None
         else (
@@ -103,6 +125,24 @@ def load_live_status(state_live_dir: Path) -> dict[str, Any]:
         "invested_usd": state.get("invested_usd")
         if state.get("invested_usd") is not None
         else (last_cycle or {}).get("invested_usd"),
+        "available_bot_usd": state.get("available_bot_usd")
+        if state.get("available_bot_usd") is not None
+        else (last_cycle or {}).get("available_bot_usd"),
+        "effective_budget_usd": state.get("effective_budget_usd")
+        if state.get("effective_budget_usd") is not None
+        else (last_cycle or {}).get("effective_budget_usd"),
+        "unallocated_profit_usd": state.get("unallocated_profit_usd")
+        if state.get("unallocated_profit_usd") is not None
+        else (last_cycle or {}).get("unallocated_profit_usd"),
+        "available_bot_usd": state.get("available_bot_usd")
+        if state.get("available_bot_usd") is not None
+        else (last_cycle or {}).get("available_bot_usd"),
+        "effective_budget_usd": state.get("effective_budget_usd")
+        if state.get("effective_budget_usd") is not None
+        else (last_cycle or {}).get("effective_budget_usd"),
+        "unallocated_profit_usd": state.get("unallocated_profit_usd")
+        if state.get("unallocated_profit_usd") is not None
+        else (last_cycle or {}).get("unallocated_profit_usd"),
         "broker_equity_usd": state.get("broker_equity_usd")
         if state.get("broker_equity_usd") is not None
         else (last_cycle or {}).get("book_equity"),
@@ -128,9 +168,69 @@ def load_live_status(state_live_dir: Path) -> dict[str, Any]:
             else (last_cycle or {}).get("daily_order_cap") or 5
         ),
         "positions": _positions_from_assets(state.get("assets") or {}),
+        "positions_synced_at_utc": state.get("positions_synced_at_utc"),
+        "positions_snapshot_age_minutes": _snapshot_age_minutes(state.get("positions_synced_at_utc")),
         "last_cycle": last_cycle,
         "total_cash": config.get("total_cash"),
         "use_account_cash": bool(config.get("use_account_cash", True)),
+        "capital_plan": capital_plan,
+    }
+
+
+def load_bot_accounts_status(project_root: Path) -> dict[str, Any]:
+    """Registry summary used by dashboard navigation and first-run messaging."""
+    from app.accounts import AccountRegistry
+
+    accounts = AccountRegistry(Path(project_root) / "bot_accounts.json").load()
+    rows = []
+    for account in sorted(accounts.values(), key=lambda item: item.account_id):
+        live_dir = Path(project_root) / "accounts" / account.account_id / "live"
+        picker_dir = Path(project_root) / "accounts" / account.account_id / "picker"
+        config = _read_json(live_dir / "config.json") or {}
+        capital_plan = _read_json(live_dir / "capital_plan.json")
+        current_budget = config.get("trading_budget_usd")
+        if not isinstance(current_budget, (int, float)):
+            current_budget = account.budget_usd
+        pending_allocation = None
+        if (
+            isinstance(capital_plan, dict)
+            and capital_plan.get("status") in {"scheduled", "running", "partial", "deferred"}
+            and capital_plan.get("amount") is not None
+            and capital_plan.get("currency")
+        ):
+            pending_allocation = {
+                "amount": float(capital_plan["amount"]),
+                "currency": str(capital_plan["currency"]).upper(),
+                "status": str(capital_plan["status"]),
+                "note": capital_plan.get("note"),
+            }
+        manual = _read_json(picker_dir / "manual_list.json") or {}
+        simulation = _read_json(picker_dir / "manual_simulation.json") or {}
+        combined = simulation.get("combined") if isinstance(simulation, dict) else None
+        rows.append({
+            "account_id": account.account_id,
+            "alias": account.alias,
+            "budget_usd": float(current_budget),
+            "pending_allocation": pending_allocation,
+            "stock_source": account.stock_source,
+            "setup_status": account.setup_status,
+            "manual_symbols": [
+                row.get("symbol") for row in manual.get("symbols", []) if isinstance(row, dict)
+            ],
+            "manual_simulation_status": simulation.get("reason") or manual.get("simulation_status"),
+            "manual_combined_return": (
+                combined.get("return_pct") if isinstance(combined, dict) else None
+            ),
+            "manual_settings": [
+                {"symbol": row.get("symbol"), "buy_rise": row.get("buy_rise"),
+                 "sell_drop": row.get("sell_drop"), "priority": row.get("priority")}
+                for row in manual.get("symbols", []) if isinstance(row, dict)
+            ],
+        })
+    return {
+        "configured": bool(accounts),
+        "message": None if accounts else "No bot accounts configured",
+        "accounts": rows,
     }
 
 
@@ -236,7 +336,7 @@ def load_picker_status(state_picker_dir: Path) -> dict[str, Any]:
                     "buy_rise": row.get("buy_rise"),
                     "sell_drop": row.get("sell_drop"),
                     "exit_only": bool(row.get("exit_only", False)),
-                    "awaiting_first_buy": bool(row.get("awaiting_first_buy", False)),
+                    "entry_pending": bool(row.get("entry_pending", row.get("awaiting_first_buy", False))),
                 }
             )
     pending_symbols: list[str] = []

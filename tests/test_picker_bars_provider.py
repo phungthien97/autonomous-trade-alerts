@@ -3,7 +3,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app.picker.bars import FixtureBarProvider, SkipSymbol, fetch_symbol_with_retries
+from app.picker.bars import CachingHourlyBarProvider, FixtureBarProvider, SkipSymbol, fetch_symbol_with_retries
 
 ET = ZoneInfo("America/New_York")
 
@@ -29,3 +29,19 @@ def test_fetch_symbol_with_retries_then_skip() -> None:
         )
     assert exc.value.symbol == "MSFT"
     assert exc.value.reason == "ConnectionError"
+
+
+def test_cache_reuses_market_data_for_account_runs():
+    class CountingProvider:
+        calls = 0
+
+        def get_hourly_closes(self, symbol, start, end):
+            self.calls += 1
+            return [(datetime(2026, 9, 1, 10, 30, tzinfo=ET), 100.0)]
+
+    source = CountingProvider()
+    cached = CachingHourlyBarProvider(source)
+    first = cached.get_hourly_closes("AAPL", date(2026, 9, 1), date(2026, 9, 30))
+    second = cached.get_hourly_closes("aapl", date(2026, 9, 1), date(2026, 9, 30))
+    assert source.calls == 1
+    assert first is second

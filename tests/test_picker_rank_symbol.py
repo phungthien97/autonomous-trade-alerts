@@ -38,9 +38,14 @@ def test_rank_one_symbol_scores_positive_edge_on_friendly_series() -> None:
 def test_rank_one_symbol_skips_short_series() -> None:
     assert rank_one_symbol([100.0], [100.0, 101.0]).skipped is True
     assert rank_one_symbol([100.0, 101.0], [100.0]).reason == "score_window_too_short"
+    assert rank_one_symbol(
+        [100.0, 101.0], [100.0, 101.0], opt_seed_closes=[100.0] * 19
+    ).reason == "opt_seed_too_short"
 
 
 def test_rank_one_symbol_as_dict_keys() -> None:
     result = rank_one_symbol(np.linspace(100, 90, 20), np.linspace(90, 110, 30))
     payload = result.as_dict()
     assert "edge" in payload and "buy_rise" in payload and "skipped" in payload
+    assert "orders" in payload and "fees_paid" in payload and "slippage_paid" in payload
+    assert "parked_profit" in payload and "reasons" in payload

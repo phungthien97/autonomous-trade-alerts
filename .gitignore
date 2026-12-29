@@ -10,6 +10,7 @@ ENV/
 
 .streamlit/secrets.toml
 .env
+/.bot-deployment.json
 ssh-key-*.key
 ssh-key-*.key.pub
 *.pem

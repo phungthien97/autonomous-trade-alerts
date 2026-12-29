@@ -107,7 +107,8 @@ def alert_cooldown_path() -> Path:
     override = os.environ.get("ALERT_COOLDOWN_PATH")
     if override:
         return Path(override)
-    return Path(__file__).resolve().parents[1] / "state_live" / "alert_cooldown.json"
+    from app.paths import ROOT
+    return ROOT / "state_live" / "alert_cooldown.json"
 
 
 def clear_alert_cooldown(kind: str, path: Path | None = None) -> None:

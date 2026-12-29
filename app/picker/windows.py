@@ -9,7 +9,7 @@ Bar filter rule (deterministic):
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Sequence
 from zoneinfo import ZoneInfo
 
@@ -24,6 +24,13 @@ class DateWindow:
 
 @dataclass(frozen=True)
 class RankingWindows:
+    optimize: DateWindow
+    score: DateWindow
+
+
+@dataclass(frozen=True)
+class MonthlyRankingWindow:
+    month: str
     optimize: DateWindow
     score: DateWindow
 
@@ -67,6 +74,34 @@ def ranking_windows(as_of: date | datetime) -> RankingWindows:
     return RankingWindows(optimize=optimize, score=score)
 
 
+def six_month_ranking_windows(as_of: date | datetime) -> list[MonthlyRankingWindow]:
+    """Return six calendar score months through as-of, oldest month first."""
+    end = _as_et_date(as_of)
+    month_index = end.year * 12 + end.month - 1
+    out: list[MonthlyRankingWindow] = []
+    for offset in range(5, -1, -1):
+        index = month_index - offset
+        year, month0 = divmod(index, 12)
+        month = month0 + 1
+        start = date(year, month, 1)
+        if month == 12:
+            next_month = date(year + 1, 1, 1)
+        else:
+            next_month = date(year, month + 1, 1)
+        month_end = next_month - timedelta(days=1)
+        score_end = min(month_end, end)
+        opt_end = start - timedelta(days=1)
+        opt_start = opt_end - timedelta(days=6)
+        out.append(
+            MonthlyRankingWindow(
+                month=f"{year:04d}-{month:02d}",
+                optimize=DateWindow(opt_start, opt_end),
+                score=DateWindow(start, score_end),
+            )
+        )
+    return out
+
+
 def _bar_et_date(ts: date | datetime) -> date:
     if isinstance(ts, datetime):
         if ts.tzinfo is None:
@@ -92,4 +127,24 @@ def filter_hourly_closes(
         if start <= d <= end:
             out_ts.append(ts)
             out_px.append(float(px))
+    return out_ts, out_px
+
+
+def filter_regular_hours_hourly_closes(
+    timestamps: Sequence[date | datetime],
+    closes: Sequence[float],
+) -> tuple[list[datetime | date], list[float]]:
+    """Keep hourly timestamps from the US regular session, 09:30–16:00 ET."""
+    if len(timestamps) != len(closes):
+        raise ValueError("timestamps and closes must have the same length")
+    out_ts: list[datetime | date] = []
+    out_px: list[float] = []
+    for ts, price in zip(timestamps, closes):
+        if isinstance(ts, datetime):
+            eastern = ts.astimezone(ET) if ts.tzinfo else ts
+            local_time = eastern.time().replace(tzinfo=None)
+            if eastern.weekday() >= 5 or not time(9, 30) <= local_time <= time(16, 0):
+                continue
+        out_ts.append(ts)
+        out_px.append(float(price))
     return out_ts, out_px

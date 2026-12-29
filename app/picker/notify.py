@@ -52,6 +52,7 @@ def build_success_email_body(
     failure_pct: float,
     apply_after: str,
     dry_run: bool = False,
+    review_only: bool = False,
     profiles: Mapping[str, Sp500Constituent] | None = None,
 ) -> str:
     selected_syms = [s.symbol for s in selected]
@@ -59,7 +60,13 @@ def build_success_email_body(
     dropped = sorted(set(active_symbols) - set(selected_syms))
     kept = sorted(set(selected_syms) & set(active_symbols))
 
-    if dry_run:
+    if review_only:
+        headline = "PICKER review only — Manual source is unchanged"
+        next_lines = [
+            "  Automatic research is complete for review.",
+            "  Nothing was queued or applied to the manual list.",
+        ]
+    elif dry_run:
         headline = "PICKER dry run — nothing was queued"
         next_lines = [
             "  This was a dry run. Pending selection was NOT written.",
@@ -86,16 +93,26 @@ def build_success_email_body(
         "What happens next",
         *next_lines,
         "",
-        "New sleeve list  (ranked by strategy profit; edge must be ≥ 0)",
+        "New sleeve list  (ranked by six-month compounded after-fee return)",
     ]
     if not selected:
         lines.append("  (none — book goes to cash)")
     else:
         for i, row in enumerate(selected, start=1):
-            bh = _pct(row.bh_return) if row.bh_return is not None else "n/a"
+            if row.fallback:
+                lines.append(
+                    f"  {i}. {row.symbol:<5}  VOO fallback; latest-month strategy {_pct(row.strategy_return)}"
+                )
+                lines.extend(_profile_lines(row.symbol, profiles))
+                lines.append(
+                    f"         buy after +{_trigger_pct(row.buy_rise)} off trough"
+                    f"  ·  sell after −{_trigger_pct(row.sell_drop)} off peak"
+                )
+                continue
             lines.append(
-                f"  {i}. {row.symbol:<5}  strategy {_pct(row.strategy_return)}"
-                f"   beat B&H by {_pct(row.edge)}   (B&H {bh})"
+                f"  {i}. {row.symbol:<5}  six-month {_pct(row.compounded_return)}"
+                f"   positive months {row.profitable_months}/6"
+                f"   latest {_pct(row.strategy_return)} (B&H {_pct(row.bh_return) if row.bh_return is not None else 'n/a'})"
             )
             lines.extend(_profile_lines(row.symbol, profiles))
             lines.append(
@@ -159,8 +176,9 @@ def build_success_email_subject(
     selected: Sequence[SelectedSymbol],
     *,
     dry_run: bool = False,
+    review_only: bool = False,
 ) -> str:
-    prefix = "[PICKER][DRY RUN]" if dry_run else "[PICKER]"
+    prefix = "[PICKER][REVIEW]" if review_only else ("[PICKER][DRY RUN]" if dry_run else "[PICKER]")
     if not selected:
         return f"{prefix} all cash — no sleeves"
     names = ", ".join(s.symbol for s in selected[:5])
@@ -212,3 +230,35 @@ def build_skip_email_body(*, recent_run: str, within_days: int, next_hint: str) 
 
 def send_picker_email(subject: str, body: str) -> bool:
     return send_signal_email(subject, body)
+
+
+def send_account_event_email(
+    project_root,
+    account_id: str,
+    event: str,
+    details: str,
+    *,
+    sender=None,
+    account_alias: str | None = None,
+) -> bool:
+    """Send an immediate manual-action notice with immutable account identity."""
+    from pathlib import Path
+
+    from app.accounts import AccountRegistry
+
+    accounts = AccountRegistry(Path(project_root) / "bot_accounts.json").load()
+    account = accounts.get(str(account_id))
+    alias = str(account_alias or (account.alias if account is not None else "") or "")
+    display = f"{alias} ({account_id})" if alias else str(account_id)
+    title = str(event).strip()
+    body = f"Account: {display}\n\n{title}\n\n{str(details).rstrip()}\n"
+    deliver = sender or send_picker_email
+    try:
+        return bool(deliver(f"[PICKER] {title} · {display}", body))
+    except Exception:  # noqa: BLE001 - notification failure must not undo a confirmed change
+        return False
+
+
+def manual_pending_apply_requires_email(notes: str) -> bool:
+    """Only user-submitted manual changes get an immediate apply email."""
+    return str(notes).strip() in {"confirmed manual list", "temporary manual settings"}

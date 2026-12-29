@@ -18,10 +18,15 @@ from zoneinfo import ZoneInfo
 from urllib.request import urlopen
 
 from app.live.config import load_live_config
+from app.accounts import AccountRegistry
 from app.paths import LivePaths, PickerPaths, ROOT
 from app.picker.active import load_active
+from app.picker.account_runs import run_configured_account_rankings
+from app.picker.bars import CachingHourlyBarProvider
 from app.picker.ibkr_bars import IbkrHourlyBarProvider
 from app.picker.run import run_ranking
+from app.picker.manual_retry import manual_attempt_due
+from app.picker.schedule import should_run_account, weekly_cycle_id
 from app.picker.sp500 import load_sp500_constituents, profiles_by_symbol
 
 ET = ZoneInfo("America/New_York")
@@ -79,53 +84,13 @@ def _fixture_provider_from_env():
     return FixtureBarProvider(series=series)
 
 
-# Weekly systemd timer + this window ≈ every other Saturday.
-# Use 10d (not 13d): a ranking that finishes ~1 day after Saturday midnight
-# still leaves the +2-week Saturday eligible. With 13d, that slot skips and
-# the next real run slips to ~3 weeks.
-BIWEEKLY_SKIP_WITHIN_DAYS = 10
-
-
-def _recent_successful_run(
-    picker_paths: PickerPaths,
-    within_days: int = BIWEEKLY_SKIP_WITHIN_DAYS,
-    *,
-    now_ts: float | None = None,
-) -> Path | None:
-    """Return newest non-aborted run if it is still inside the skip window.
-
-    ``None`` means the biweekly job should rank (no recent success).
-    """
-    runs = picker_paths.ranking_runs_dir
-    if not runs.is_dir():
-        return None
-    newest: Path | None = None
-    newest_mtime = 0.0
-    for path in runs.glob("*.json"):
-        try:
-            payload = path.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        if '"aborted": true' in payload or '"aborted":true' in payload:
-            continue
-        mtime = path.stat().st_mtime
-        if mtime > newest_mtime:
-            newest_mtime = mtime
-            newest = path
-    if newest is None:
-        return None
-    age_days = ((now_ts if now_ts is not None else datetime.now().timestamp()) - newest_mtime) / 86400.0
-    if age_days <= within_days:
-        return newest
-    return None
-
-
+# The timer calls this every 15 minutes; account policy decides which work is due.
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Biweekly S&P 500 picker ranking")
+    parser = argparse.ArgumentParser(description="Weekly S&P 500 picker ranking")
     parser.add_argument("--dry-run", action="store_true", help="Write report only; no pending")
     parser.add_argument("--as-of", default=None, help="YYYY-MM-DD (Eastern calendar date)")
     parser.add_argument("--no-email", action="store_true", help="Skip SMTP send")
-    parser.add_argument("--force", action="store_true", help="Ignore biweekly skip window")
+    parser.add_argument("--force", action="store_true", help="Deprecated compatibility option")
     parser.add_argument(
         "--project-root",
         default=None,
@@ -137,41 +102,52 @@ def main(argv: list[str] | None = None) -> int:
     picker_paths = PickerPaths(project_root=root)
     as_of = _parse_as_of(args.as_of)
 
-    force = args.force or os.environ.get("PICKER_FORCE") == "1"
-    if not force and not args.dry_run:
-        recent = _recent_successful_run(picker_paths)
-        if recent is not None:
-            print(f"skip_biweekly recent_run={recent.name}")
-            from datetime import timezone as _tz
-
-            from app.picker.notify import build_skip_email_body, send_picker_email
-
-            now = datetime.now(tz=_tz.utc)
-            status = {
-                "status": "skipped",
-                "reason": "biweekly_window",
-                "recent_run": recent.name,
-                "within_days": BIWEEKLY_SKIP_WITHIN_DAYS,
-                "at_utc": now.isoformat(),
-            }
-            try:
-                picker_paths.state_dir.mkdir(parents=True, exist_ok=True)
-                picker_paths.last_rank_status_path.write_text(
-                    json.dumps(status, indent=2) + "\n", encoding="utf-8"
-                )
-            except OSError as exc:
-                print(f"warn: could not write last_rank_status: {exc}", file=sys.stderr)
-            if not args.no_email:
-                body = build_skip_email_body(
-                    recent_run=recent.name,
-                    within_days=BIWEEKLY_SKIP_WITHIN_DAYS,
-                    next_hint="next Saturday after the skip window (or --force)",
-                )
+    now_et = datetime.now(tz=ET)
+    force_requested = (
+        args.force or args.dry_run or args.as_of is not None
+        or os.environ.get("PICKER_FORCE") == "1"
+    )
+    configured_accounts = AccountRegistry(root / "bot_accounts.json").load()
+    if not force_requested:
+        if configured_accounts:
+            due = False
+            for account_id, account in configured_accounts.items():
+                account_status_path = PickerPaths(root, account_id).last_rank_status_path
                 try:
-                    send_picker_email("[PICKER] skipped — biweekly window", body)
-                except Exception as exc:  # noqa: BLE001
-                    print(f"warn: skip email failed: {exc}", file=sys.stderr)
+                    account_status = json.loads(account_status_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    account_status = {}
+                automatic_due = should_run_account(
+                    now_et,
+                    is_new=(account.setup_status != "ready" and account.stock_source == "automatic"),
+                    last_status=account_status if isinstance(account_status, dict) else {},
+                )
+                manual_due = account.stock_source == "manual" and manual_attempt_due(
+                    PickerPaths(root, account_id),
+                    now=now_et,
+                    is_new_account=account.setup_status != "ready",
+                )
+                if automatic_due or manual_due:
+                    due = True
+                    break
+        else:
+            try:
+                legacy_status = json.loads(picker_paths.last_rank_status_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                legacy_status = {}
+            due = should_run_account(
+                now_et,
+                is_new=False,
+                last_status=legacy_status if isinstance(legacy_status, dict) else {},
+            )
+        if configured_accounts and not args.no_email and not args.dry_run:
+            from app.picker.account_runs import notify_manual_settings_required
+
+            notify_manual_settings_required(root, now=now_et)
+        if not due:
+            print("picker_not_due; next check in 15 minutes")
             return 0
+
     active = load_active(picker_paths.active_selection_path)
     active_symbols = [s.symbol for s in active.symbols if not s.exit_only] if active else []
 
@@ -206,13 +182,44 @@ def main(argv: list[str] | None = None) -> int:
             def sp500_loader() -> list[str]:
                 return [c.symbol for c in constituents]
 
+            configured_accounts = AccountRegistry(root / "bot_accounts.json").load()
+            if configured_accounts:
+                now = datetime.now(tz=ET) if args.as_of is None else datetime.combine(as_of, datetime.min.time(), tzinfo=ET)
+                outcomes = run_configured_account_rankings(
+                    root,
+                    now=now,
+                    sp500_loader=sp500_loader,
+                    bar_provider=CachingHourlyBarProvider(provider),
+                    # Ranking attempts never send their own email. The separate
+                    # Monday summary timer sends one combined report.
+                    send_email=False,
+                    dry_run=args.dry_run,
+                    force=force_requested,
+                    profiles=profiles,
+                )
+                for outcome in outcomes:
+                    if outcome.result is not None:
+                        print(
+                            f"account={outcome.account_id} status={outcome.status} "
+                            f"selected={[row.symbol for row in outcome.result.selected]} "
+                            f"report={outcome.result.report_path}"
+                        )
+                    else:
+                        print(f"account={outcome.account_id} status={outcome.status} error={outcome.error}")
+                if not args.no_email and not args.dry_run:
+                    from app.picker.account_runs import notify_manual_settings_required
+
+                    notify_manual_settings_required(root, now=now)
+                # Per-account failures are retried on the next 15-minute timer tick.
+                return 0
+
             result = run_ranking(
                 as_of=as_of,
                 sp500_loader=sp500_loader,
                 bar_provider=provider,
                 picker_paths=picker_paths,
                 active_symbols=active_symbols,
-                send_email=not args.no_email,
+                send_email=False,
                 dry_run=args.dry_run,
                 book_cash=book_cash,
                 profiles=profiles,
@@ -225,9 +232,10 @@ def main(argv: list[str] | None = None) -> int:
             _write_rank_status(
                 picker_paths,
                 {
-                    "status": "aborted" if result.aborted else ("dry_run" if result.dry_run else "ran"),
+                    "status": "dry_run" if result.dry_run else ("success" if result.ok and not result.aborted else "failed"),
                     "ok": bool(result.ok),
                     "run_id": result.run_id,
+                    "cycle_id": weekly_cycle_id(datetime.now(ET)),
                     "pending_written": bool(result.pending_written),
                     "selected": [s.symbol for s in result.selected],
                     "attempt": attempt,
@@ -258,16 +266,6 @@ def main(argv: list[str] | None = None) -> int:
             "at_utc": datetime.now(tz=timezone.utc).isoformat(),
         },
     )
-    if not args.no_email:
-        try:
-            from app.picker.notify import build_crash_email_body, send_picker_email
-
-            send_picker_email(
-                "[PICKER] FAILED — retries exhausted",
-                build_crash_email_body(error=last_error or "unknown", attempts=PICKER_RUN_ATTEMPTS),
-            )
-        except Exception as exc:  # noqa: BLE001
-            print(f"warn: failure email failed: {exc}", file=sys.stderr)
     return 1
 
 

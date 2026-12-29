@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 
 from app.picker.active import (
     ActiveSelection,
@@ -24,7 +25,7 @@ def test_active_round_trip(tmp_path: Path) -> None:
                 buy_rise=0.02,
                 sell_drop=0.03,
                 exit_only=False,
-                awaiting_first_buy=True,
+                entry_pending=True,
                 joined_at="2026-10-13T13:35:00+00:00",
             )
         ],
@@ -33,7 +34,33 @@ def test_active_round_trip(tmp_path: Path) -> None:
     loaded = load_active(path)
     assert loaded is not None
     assert loaded.symbols[0].symbol == "MSFT"
-    assert loaded.symbols[0].awaiting_first_buy is True
+    assert loaded.symbols[0].entry_pending is True
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["symbols"][0]["entry_pending"] is True
+    assert "awaiting_first_buy" not in saved["symbols"][0]
+
+
+def test_old_active_file_migrates_to_entry_pending(tmp_path: Path) -> None:
+    path = tmp_path / "active_selection.json"
+    path.write_text(
+        json.dumps({
+            "applied_at": "t",
+            "run_id": "r",
+            "symbols": [{
+                "symbol": "OLD",
+                "buy_rise": 0.02,
+                "sell_drop": 0.03,
+                "awaiting_first_buy": True,
+            }],
+        }),
+        encoding="utf-8",
+    )
+    loaded = load_active(path)
+    assert loaded is not None and loaded.symbols[0].entry_pending is True
+    save_active(path, loaded)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["symbols"][0]["entry_pending"] is True
+    assert "awaiting_first_buy" not in saved["symbols"][0]
 
 
 def test_clear_flags() -> None:

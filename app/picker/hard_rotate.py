@@ -8,15 +8,15 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class HardRotateFlags:
     exit_only: bool
-    awaiting_first_buy: bool
+    entry_pending: bool
 
 
 @dataclass(frozen=True)
 class HardRotatePlan:
     """Diff for a full cutover.
 
-    - target (pending): all get awaiting_first_buy (even names that were kept —
-      they are sold in the flatten phase, then re-entered under SMA20).
+    - target (pending): all get entry_pending (even names that were kept —
+      they are sold in the flatten phase, then re-entered with a seeded bounce).
     - dropped (prior only): exit_only until flat, then pruned.
     - phase starts as ``flattening``; worker flips to ``idle`` once bot book is flat.
     """
@@ -43,10 +43,10 @@ def plan_hard_rotate(
 
     flags: dict[str, HardRotateFlags] = {}
     for symbol in pending:
-        # Every target re-enters via first-buy / SMA path after flatten.
-        flags[symbol] = HardRotateFlags(exit_only=False, awaiting_first_buy=True)
+        # Every target re-enters through the seeded bounce check after flatten.
+        flags[symbol] = HardRotateFlags(exit_only=False, entry_pending=True)
     for symbol in dropped:
-        flags[symbol] = HardRotateFlags(exit_only=True, awaiting_first_buy=False)
+        flags[symbol] = HardRotateFlags(exit_only=True, entry_pending=False)
 
     return HardRotatePlan(
         kept=kept,

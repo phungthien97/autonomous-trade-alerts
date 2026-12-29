@@ -1,0 +1,58 @@
+"""Consistent audit rows for broker orders placed outside the signal worker."""
+
+from __future__ import annotations
+
+from app.audit.log import AuditLog
+
+
+def record_broker_order(
+    audit: AuditLog,
+    result,
+    *,
+    symbol: str,
+    side: str,
+    quantity: float,
+    expected_price: float | None,
+    reason: str,
+    source: str | None = None,
+    sleeve: str | None = None,
+    estimated_fees: float | None = None,
+) -> None:
+    if source is None:
+        account_id = audit._account_id()
+        try:
+            root = audit.path.parents[4]
+            from app.accounts import AccountRegistry
+            account = AccountRegistry(root / "bot_accounts.json").load().get(account_id)
+            if account is not None:
+                source = "Manual" if account.stock_source == "manual" else "Automatic"
+        except (IndexError, OSError, ValueError):
+            pass
+    common = {
+        "order_id": getattr(result, "order_id", None),
+        "status": getattr(result, "status", "unknown"),
+        "symbol": symbol,
+        "side": side,
+        "quantity": float(quantity),
+        "expected_price": expected_price,
+        "source": source,
+        "sleeve": sleeve,
+        "reason": reason,
+        "estimated_fees": estimated_fees,
+        "cancellation_reason": getattr(result, "cancellation_reason", None),
+    }
+    audit.append("order_submitted", common)
+    status = str(getattr(result, "status", "unknown"))
+    if status in {"filled", "partial"}:
+        audit.append("partial" if status == "partial" else "fill", {
+            **common,
+            "filled_qty": float(getattr(result, "filled_qty", 0.0)),
+            "avg_price": float(getattr(result, "avg_price", 0.0)),
+            "remaining_qty": float(getattr(result, "remaining_qty", 0.0)),
+            "commission": getattr(result, "commission", None),
+            "commission_currency": getattr(result, "commission_currency", None),
+        })
+    elif status == "cancelled":
+        audit.append("cancel", common)
+    elif status == "rejected":
+        audit.append("order_failed", common)

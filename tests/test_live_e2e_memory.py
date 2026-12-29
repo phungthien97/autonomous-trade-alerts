@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import json
 
 from app.audit import AuditLog
 from app.broker import InMemoryBroker
@@ -27,10 +28,13 @@ def test_memory_buy_sell_idempotent(tmp_path) -> None:
     t1 = datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc)
     t2 = datetime(2026, 9, 23, 15, 0, tzinfo=timezone.utc)
     t3 = datetime(2026, 9, 23, 18, 0, tzinfo=timezone.utc)
-    run_live_once(paths, broker, risk, audit, t1, {"AAA": 100.0}, {"AAA": "bar-1"})
-    run_live_once(paths, broker, risk, audit, t2, {"AAA": 102.0}, {"AAA": "bar-2"})
+    run_live_once(paths, broker, risk, audit, t1, {"AAA": 100.0}, {"AAA": "2026-09-23T13:00:00+00:00"})
+    run_live_once(paths, broker, risk, audit, t2, {"AAA": 102.0}, {"AAA": "2026-09-23T14:00:00+00:00"})
     assert broker.get_positions().get("AAA", 0) > 0
-    run_live_once(paths, broker, risk, audit, t3, {"AAA": 99.0}, {"AAA": "bar-3"})
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    state["positions_synced_at_utc"] = datetime.now(timezone.utc).isoformat()
+    paths.state_path.write_text(json.dumps(state), encoding="utf-8")
+    run_live_once(paths, broker, risk, audit, t3, {"AAA": 99.0}, {"AAA": "2026-09-23T17:00:00+00:00"})
     # Flat after selling below the 102 buy. Cash is the round-trip proceeds, not the starting 1000.
     assert broker.get_positions().get("AAA", 0) == 0
     cash = broker.get_account_snapshot().cash_usd
@@ -39,7 +43,7 @@ def test_memory_buy_sell_idempotent(tmp_path) -> None:
     events = [row["event_type"] for row in audit.read_all()]
     assert "fill" in events or "order_submitted" in events
     cash_after = broker.get_account_snapshot().cash_usd
-    run_live_once(paths, broker, risk, audit, t3, {"AAA": 99.0}, {"AAA": "bar-3"})
+    run_live_once(paths, broker, risk, audit, t3, {"AAA": 99.0}, {"AAA": "2026-09-23T17:00:00+00:00"})
     assert broker.get_account_snapshot().cash_usd == cash_after
-    run_live_once(paths, broker, risk, audit, t2, {"AAA": 102.0}, {"AAA": "bar-2"})
+    run_live_once(paths, broker, risk, audit, t2, {"AAA": 102.0}, {"AAA": "2026-09-23T14:00:00+00:00"})
     assert broker.get_account_snapshot().cash_usd == cash_after

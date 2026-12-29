@@ -81,7 +81,7 @@ def book_status_line(
     awaiting = sum(
         1
         for row in (picker_active or [])
-        if row.get("awaiting_first_buy") and not row.get("exit_only")
+        if row.get("entry_pending", row.get("awaiting_first_buy")) and not row.get("exit_only")
     )
     exit_only = sum(1 for row in (picker_active or []) if row.get("exit_only"))
     if n == 0:
@@ -89,7 +89,7 @@ def book_status_line(
     if invested == 0:
         bits = [f"Active: {n} sleeves", "flat"]
         if awaiting:
-            bits.append("waiting SMA gate" if awaiting == n else f"{awaiting} waiting SMA gate")
+            bits.append("waiting for entry bounce" if awaiting == n else f"{awaiting} waiting for entry bounce")
         return " · ".join(bits)
     bits = [f"Active: {n} sleeves", f"{invested} in stock", f"{n - invested} in cash"]
     if exit_only:
@@ -259,7 +259,7 @@ def _picker_flag_label(flag: dict[str, Any] | None) -> str:
         return ""
     if flag.get("exit_only"):
         return "exit only"
-    if flag.get("awaiting_first_buy"):
+    if flag.get("entry_pending", flag.get("awaiting_first_buy")):
         return "awaiting buy"
     return "active"
 
@@ -274,16 +274,12 @@ def position_rows(
     cycle_reasons: dict[str, str] | None = None,
     orders_today_by_symbol: dict[str, int] | None = None,
     trading_budget_usd: float | None = None,
-    sma20_by_symbol: dict[str, float] | None = None,
+    allocation_target_usd: float | None = None,
+    allocation_pending: bool = False,
 ) -> list[dict[str, Any]]:
     """Enrich positions with mkt_value, weight_pct, and buy/sell distance cues."""
     flags = {str(row.get("symbol")): row for row in (picker_active or []) if row.get("symbol")}
     reasons = {str(k): str(v) for k, v in (cycle_reasons or {}).items() if v}
-    sma20_map = {
-        str(k).upper(): float(v)
-        for k, v in (sma20_by_symbol or {}).items()
-        if v is not None
-    }
     orders_by_sym = {
         str(k): int(v)
         for k, v in (orders_today_by_symbol or {}).items()
@@ -293,7 +289,12 @@ def position_rows(
     flat_n = sum(1 for row in (positions or []) if float(row.get("shares") or 0.0) <= 0)
     # Equal-sleeve target for dashboard copy: (budget − exit_only) / N actives.
     equal_target = None
-    if use_account_cash and trading_budget_usd is not None and float(trading_budget_usd) > 0:
+    target_budget_usd = (
+        float(allocation_target_usd)
+        if allocation_pending and allocation_target_usd is not None
+        else trading_budget_usd
+    )
+    if use_account_cash and target_budget_usd is not None and float(target_budget_usd) > 0:
         n_eq = 0
         exit_only_inv = 0.0
         for prow in positions or []:
@@ -312,7 +313,7 @@ def position_rows(
         if n_eq <= 0:
             n_eq = len(positions or [])
         if n_eq > 0:
-            deployable = max(0.0, float(trading_budget_usd) - exit_only_inv)
+            deployable = max(0.0, float(target_budget_usd) - exit_only_inv)
             equal_target = deployable / float(n_eq)
     buy_budget = None
     if use_account_cash and available_cash is not None and flat_n > 0:
@@ -381,7 +382,7 @@ def position_rows(
                 "buy_budget": sleeve_budget,
                 "planned_shares": planned_shares,
                 "equal_target_usd": round(equal_target, 2) if equal_target is not None else None,
-                "sma20": round(sma20_map[sym], 4) if sym in sma20_map else None,
+                "allocation_pending": bool(allocation_pending),
                 "weight_pct": round(weight, 1) if weight is not None else None,
                 "to_sell_pct": round(to_sell, 1) if to_sell is not None else None,
                 "to_buy_pct": round(to_buy, 1) if to_buy is not None else None,
@@ -484,9 +485,10 @@ def live_money_snapshot(
     usd_cad_rate: float | None = None,
     fx_rates: dict[str, float] | None = None,
     trading_budget_usd: float | None = None,
+    allocation_target_usd: float | None = None,
+    allocation_pending: bool = False,
     cycle_reasons: dict[str, str] | None = None,
     orders_today_by_symbol: dict[str, int] | None = None,
-    sma20_by_symbol: dict[str, float] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Assemble Live-tab money hero + holdings from files (and optional equity.csv)."""
@@ -699,7 +701,8 @@ def live_money_snapshot(
         cycle_reasons=cycle_reasons,
         orders_today_by_symbol=orders_today_by_symbol,
         trading_budget_usd=trading_budget_usd,
-        sma20_by_symbol=sma20_by_symbol,
+        allocation_target_usd=allocation_target_usd,
+        allocation_pending=allocation_pending,
     )
     # Live IBKR Canada paper is CAD; never invent USD when the broker tag is missing.
     if account_currency:

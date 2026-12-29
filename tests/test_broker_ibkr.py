@@ -59,6 +59,44 @@ def test_maps_positions_and_usd_account() -> None:
     assert broker.supports_fractional("ZZZ") is False
 
 
+def test_account_scoped_reads_reject_unmanaged_and_filter_mixed_positions():
+    fake = _FakeIB()
+    fake.managedAccounts = lambda: ["U1", "U2"]
+    fake._positions = [
+        SimpleNamespace(account="U1", contract=SimpleNamespace(symbol="AAPL"), position=2),
+        SimpleNamespace(account="U2", contract=SimpleNamespace(symbol="MSFT"), position=7),
+    ]
+    assert IbkrBroker(ib=fake, account_id="U1").get_positions() == {"AAPL": 2.0}
+    with pytest.raises(ValueError, match="not managed"):
+        IbkrBroker(ib=fake).get_positions("U3")
+
+
+def test_account_scoped_open_orders_filter_mixed_accounts():
+    fake = _FakeIB()
+    fake.managedAccounts = lambda: ["U1", "U2"]
+    fake.openTrades = lambda: [
+        SimpleNamespace(order=SimpleNamespace(account="U1", orderId=1)),
+        SimpleNamespace(order=SimpleNamespace(account="U2", orderId=2)),
+    ]
+    assert [row.order.orderId for row in IbkrBroker(ib=fake).get_open_orders("U1")] == [1]
+
+
+def test_account_scoped_order_is_tagged(monkeypatch):
+    fake = _FakeIB()
+    fake.managedAccounts = lambda: ["U1"]
+    monkeypatch.setattr(
+        "app.broker.ibkr._market_order",
+        lambda symbol, side, quantity: (
+            SimpleNamespace(symbol=symbol),
+            SimpleNamespace(action=side, totalQuantity=quantity),
+        ),
+    )
+    broker = IbkrBroker(ib=fake, account_id="U1")
+    result = broker.place_market_order("AAPL", "BUY", 1)
+    assert result.status == "filled"
+    assert fake.placed[0][1].account == "U1"
+
+
 def test_supports_fractional_can_be_overridden() -> None:
     broker = IbkrBroker(ib=_FakeIB(), fractional_symbols={"AAPL"})
     assert broker.supports_fractional("AAPL") is True
@@ -216,6 +254,24 @@ def test_place_market_order_uses_market_order(monkeypatch) -> None:
     assert built["order"].action == "BUY"
 
 
+def test_place_market_order_returns_billed_commission(monkeypatch) -> None:
+    fake = _FakeIB()
+    original = fake.placeOrder
+
+    def with_fee(contract, order):
+        trade = original(contract, order)
+        trade.fills = [SimpleNamespace(commissionReport=SimpleNamespace(commission=0.42, currency="USD"))]
+        return trade
+
+    fake.placeOrder = with_fee
+    monkeypatch.setattr("app.broker.ibkr._market_order", lambda symbol, side, quantity: (
+        SimpleNamespace(symbol=symbol), SimpleNamespace(action=side, totalQuantity=quantity)
+    ))
+    result = IbkrBroker(ib=fake).place_market_order("AAPL", "BUY", 1)
+    assert result.commission == pytest.approx(0.42)
+    assert result.commission_currency == "USD"
+
+
 def test_market_order_day_tif_rth_only(monkeypatch) -> None:
     import types
 
@@ -247,6 +303,12 @@ def test_connection_defaults(monkeypatch) -> None:
 def test_latest_hourly_closes_rth(monkeypatch) -> None:
     from datetime import datetime, timezone
 
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            current = cls(2026, 10, 7, 20, 30, tzinfo=timezone.utc)
+            return current.astimezone(tz) if tz else current.replace(tzinfo=None)
+
     class _HistIB(_FakeIB):
         def qualifyContracts(self, contract):
             return [contract]
@@ -267,7 +329,70 @@ def test_latest_hourly_closes_rth(monkeypatch) -> None:
         "app.broker.ibkr._stock_contract",
         lambda symbol: SimpleNamespace(symbol=symbol, exchange="SMART", currency="USD"),
     )
+    monkeypatch.setattr("app.broker.ibkr.datetime", FrozenDateTime)
     prices, bars, closes = IbkrBroker(ib=_HistIB()).latest_hourly_closes(["AAPL"])
     assert prices == {"AAPL": 101.5}
     assert bars["AAPL"].startswith("2026-10-07T19:00:00")
     assert closes == {"AAPL": [100.0, 101.5]}
+
+
+def test_latest_hourly_closes_keeps_history_but_rejects_previous_session(monkeypatch) -> None:
+    from datetime import datetime, timezone
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            current = cls(2026, 12, 14, 14, 40, tzinfo=timezone.utc)
+            return current.astimezone(tz) if tz else current.replace(tzinfo=None)
+
+    class _FridayOnlyIB(_FakeIB):
+        def qualifyContracts(self, contract):
+            return [contract]
+
+        def reqHistoricalData(self, *args, **kwargs):
+            return [
+                SimpleNamespace(close=241.2, date=datetime(2026, 12, 11, 20, 0, tzinfo=timezone.utc)),
+            ]
+
+        def sleep(self, _seconds):
+            return None
+
+    monkeypatch.setattr("app.broker.ibkr._stock_contract", lambda symbol: SimpleNamespace(symbol=symbol))
+    monkeypatch.setattr("app.broker.ibkr.datetime", FrozenDateTime)
+    prices, bars, closes = IbkrBroker(ib=_FridayOnlyIB()).latest_hourly_closes(["SN"])
+    assert prices == {}
+    assert bars == {}
+    assert closes == {"SN": [241.2]}
+
+
+def test_ibkr_symbol_search_returns_only_us_stocks_and_etfs():
+    def contract(symbol, exchange, currency="USD", sec_type="STK"):
+        return SimpleNamespace(symbol=symbol, primaryExchange=exchange, currency=currency, secType=sec_type)
+
+    fake = _FakeIB()
+    fake.reqMatchingSymbols = lambda query: [
+        SimpleNamespace(contract=contract("VOO", "SMART")),
+        SimpleNamespace(contract=contract("BAD", "SMART", "GBP")),
+        SimpleNamespace(contract=contract("BOND", "SMART", sec_type="BOND")),
+    ]
+    fake.reqContractDetails = lambda c: [SimpleNamespace(
+        contract=contract(c.symbol, "NYSEARCA"), longName="Vanguard S&P 500 ETF"
+    )]
+    results = IbkrBroker(ib=fake).search_us_symbols("voo")
+    assert results == [{
+        "symbol": "VOO", "name": "Vanguard S&P 500 ETF", "exchange": "NYSEARCA",
+        "security_type": "STK", "currency": "USD",
+    }]
+
+
+def test_ibkr_latest_price_cancels_market_data(monkeypatch):
+    fake = _FakeIB()
+    ticker = SimpleNamespace(last=123.45, marketPrice=lambda: 123.0)
+    fake.qualifyContracts = lambda contract: [contract]
+    fake.reqMktData = lambda *args: ticker
+    fake.sleep = lambda _seconds: None
+    cancelled = []
+    fake.cancelMktData = lambda contract: cancelled.append(contract)
+    monkeypatch.setattr("app.broker.ibkr._stock_contract", lambda symbol: SimpleNamespace(symbol=symbol))
+    assert IbkrBroker(ib=fake).get_last_price("VOO") == 123.45
+    assert len(cancelled) == 1

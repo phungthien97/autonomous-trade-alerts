@@ -1,22 +1,24 @@
-"""Monday apply orchestrator: pending → live + active (hard rotate)."""
+"""Monday apply orchestrator: pending picker list → live soft change."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import json
 
 from app.live.config import load_live_config
 from app.paths import LivePaths, PickerPaths
 from app.picker.active import (
-    ROTATION_FLATTENING,
+    ROTATION_IDLE,
     ActiveSelection,
     ActiveSymbol,
     load_active,
     save_active,
 )
 from app.picker.apply_live import apply_allocated_cash_to_live_state, apply_to_live_config
-from app.picker.hard_rotate import plan_hard_rotate
 from app.picker.pending import load_pending, mark_applied
+from app.picker.soft_change import plan_soft_change
+from app.picker.soft_rotate import plan_soft_rotate
 
 
 @dataclass(frozen=True)
@@ -73,10 +75,10 @@ def apply_pending_selection(
     live_paths: LivePaths,
     now: datetime | None = None,
 ) -> ApplyResult:
-    """Apply pending selection via hard rotate; idempotent on status.
+    """Apply pending selection as a soft list change; idempotent on status.
 
-    Writes live first, then active store (``rotation_phase=flattening``),
-    then marks pending applied. Worker force-sells the bot book before any new buys.
+    Shared holdings remain in place. New entries get their seeded bounce marker;
+    removed names stay in the live config as exit-only until sold.
     """
     pending = load_pending(picker_paths.pending_selection_path)
     if pending is None:
@@ -89,17 +91,27 @@ def apply_pending_selection(
         return ApplyResult(applied=False, reason=f"bad_status:{pending.status}", run_id=pending.run_id)
 
     prior = load_active(picker_paths.active_selection_path)
-    active_symbols = [s.symbol for s in prior.symbols] if prior else []
+    active_symbols = [s.symbol for s in prior.symbols if not s.exit_only] if prior else []
     pending_symbols = [s.symbol for s in pending.symbols]
     prior_params = {s.symbol: s for s in (prior.symbols if prior else [])}
-    plan = plan_hard_rotate(active_symbols, pending_symbols)
-    awaiting_symbols = list(plan.target)
+    existing_exit_only = [
+        s.symbol
+        for s in (prior.symbols if prior else [])
+        if s.exit_only and s.symbol not in pending_symbols
+    ]
+    change = plan_soft_change(active_symbols, pending_symbols)
+    prior_entry_pending = {s.symbol: s.entry_pending for s in (prior.symbols if prior else [])}
+    plan = plan_soft_rotate(
+        active_symbols,
+        pending_symbols,
+        prior_entry_pending=prior_entry_pending,
+    )
     applied_at = (now or datetime.now(timezone.utc)).isoformat()
 
     apply_to_live_config(
         live_paths.config_path,
         pending.symbols,
-        extra_symbols=plan.dropped,
+        extra_symbols=[*plan.dropped, *existing_exit_only],
     )
     live_total = None
     if live_paths.config_path.is_file():
@@ -116,6 +128,13 @@ def apply_pending_selection(
         pending.symbols,
         equal_fallback_total=live_total,
     )
+    if change.requires_rebalance:
+        state_path = live_paths.state_path
+        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+        state["allocation_change_pending"] = True
+        temp_path = state_path.with_suffix(state_path.suffix + ".tmp")
+        temp_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        temp_path.replace(state_path)
     active_rows: list[ActiveSymbol] = []
     pending_by_symbol = {s.symbol: s for s in pending.symbols}
     for symbol in pending_symbols:
@@ -127,20 +146,20 @@ def apply_pending_selection(
                 buy_rise=src.buy_rise,
                 sell_drop=src.sell_drop,
                 exit_only=flags.exit_only,
-                awaiting_first_buy=flags.awaiting_first_buy,
-                joined_at=applied_at,
+                entry_pending=flags.entry_pending,
+                joined_at=(prior_params[symbol].joined_at if symbol in prior_params else applied_at),
             )
         )
-    for symbol in plan.dropped:
-        flags = plan.flags[symbol]
+    removed_symbols = list(dict.fromkeys([*plan.dropped, *existing_exit_only]))
+    for symbol in removed_symbols:
         prior_row = prior_params.get(symbol)
         active_rows.append(
             ActiveSymbol(
                 symbol=symbol,
                 buy_rise=prior_row.buy_rise if prior_row else 0.02,
                 sell_drop=prior_row.sell_drop if prior_row else 0.04,
-                exit_only=flags.exit_only,
-                awaiting_first_buy=False,
+                exit_only=True,
+                entry_pending=False,
                 joined_at=prior_row.joined_at if prior_row else None,
             )
         )
@@ -151,8 +170,9 @@ def apply_pending_selection(
             applied_at=applied_at,
             run_id=pending.run_id,
             symbols=active_rows,
-            rotation_phase=ROTATION_FLATTENING,
+            rotation_phase=ROTATION_IDLE,
         ),
     )
     mark_applied(picker_paths.pending_selection_path)
-    return ApplyResult(applied=True, reason="applied_hard_rotate", run_id=pending.run_id)
+    reason = "applied_soft_change" if change.requires_rebalance else "applied_settings_only"
+    return ApplyResult(applied=True, reason=reason, run_id=pending.run_id)

@@ -1,14 +1,10 @@
 [Unit]
-Description=Biweekly S&P picker ranking (every other Sat via weekly fire + CLI window)
+Description=Picker retries every 15 minutes; account policy selects due work
 
 [Timer]
-# systemd has no portable "every other Saturday" expression, so we fire every
-# Saturday ~00:00 Eastern and let app/picker_rank.py enforce biweekly
-# (BIWEEKLY_SKIP_WITHIN_DAYS=10). Skips email + write last_rank_status.json.
-# Host clock is UTC; 04:00 UTC = midnight EDT (winter EST ≈ 05:00 UTC).
-# Force: PICKER_FORCE=1 or python -m app.picker_rank --force
-OnCalendar=Sat *-*-* 04:00:00
-Persistent=true
+# Check every 15 minutes. The application runs due work Saturday through
+# Monday 8:45 AM Eastern; a separate timer sends the 9:00 AM combined email.
+OnCalendar=*-*-* *:0/15:00
 AccuracySec=1min
 
 [Install]

@@ -2,6 +2,7 @@ pandas
 numpy
 yfinance
 streamlit
+streamlit-sortables==0.3.1
 plotly
 pytest
 ib_insync

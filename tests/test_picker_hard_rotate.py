@@ -8,11 +8,11 @@ def test_plan_hard_rotate_kept_also_awaits_rebuy() -> None:
     assert plan.dropped == ["A"]
     assert plan.target == ["B", "C", "D"]
     # Kept names are sold in flatten, then re-entered — awaiting stays True.
-    assert plan.flags["B"].awaiting_first_buy is True
+    assert plan.flags["B"].entry_pending is True
     assert plan.flags["B"].exit_only is False
-    assert plan.flags["D"].awaiting_first_buy is True
+    assert plan.flags["D"].entry_pending is True
     assert plan.flags["A"].exit_only is True
-    assert plan.flags["A"].awaiting_first_buy is False
+    assert plan.flags["A"].entry_pending is False
 
 
 def test_plan_hard_rotate_empty_pending_exits_all() -> None:

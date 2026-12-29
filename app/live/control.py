@@ -8,16 +8,30 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 from app.live.budget import (
+    RebalanceOrder,
     RebalancePlanResult,
     invested_usd,
     plan_rebalance_to_equal,
     plan_reduce_to_budget,
 )
+from app.audit.log import AuditLog
+from app.audit.fills import record_broker_order
+from app.fees import default_ibkr_us_stock_schedule, estimate_equity_order_fees
 from app.live.config import load_live_config, save_live_config
+from app.live.capital_plan import (
+    COMPLETED,
+    DEFERRED,
+    PARTIAL,
+    RUNNING,
+    cancel_capital_plan,
+    load_capital_plan,
+    plan_budget_usd,
+    save_capital_plan,
+    schedule_capital_plan,
+)
 from app.live.session import is_us_equity_rth, next_rth_open
 from app.paths import LivePaths, PickerPaths
-from app.picker.active import clear_awaiting_first_buy, load_active, save_active
-from app.picker.trend_gate import allow_first_buy
+from app.picker.active import clear_entry_pending, load_active, save_active
 from app.risk.escalate import RiskController
 
 # Hard bounds for dashboard edits (paper soak + live safety).
@@ -58,6 +72,17 @@ def live_status(paths: LivePaths | None = None) -> dict:
         status["orders_today"] = int(state.get("orders_today") or 0)
         by_sym = state.get("orders_today_by_symbol")
         status["orders_today_by_symbol"] = dict(by_sym) if isinstance(by_sym, dict) else {}
+    plan = load_capital_plan(chosen.capital_plan_path)
+    if plan is not None:
+        status["capital_plan"] = {
+            "amount": plan.amount,
+            "currency": plan.currency,
+            "status": plan.status,
+            "created_at": plan.created_at,
+            "id": plan.id,
+            "result": plan.result,
+            "note": plan.note,
+        }
     return status
 
 
@@ -73,8 +98,14 @@ def set_daily_order_cap(paths: LivePaths | None = None, cap: int = 5) -> int:
     if not chosen.config_path.exists():
         raise FileNotFoundError(f"missing live config: {chosen.config_path}")
     config = load_live_config(chosen.config_path)
+    previous = int(config.daily_order_cap)
     config.daily_order_cap = value
     save_live_config(chosen.config_path, config)
+    if previous != value:
+        AuditLog(chosen.audit_log_path).append("setting_change", {
+            "setting": "daily_order_cap", "previous": previous, "current": value,
+            "decision": "Daily order limit changed", "reason": "User changed the account control.",
+        })
     return value
 
 
@@ -88,14 +119,55 @@ def set_trading_budget_usd(paths: LivePaths | None = None, budget_usd: float = 0
     if not chosen.config_path.exists():
         raise FileNotFoundError(f"missing live config: {chosen.config_path}")
     config = load_live_config(chosen.config_path)
+    previous = config.trading_budget_usd
     config.trading_budget_usd = value
     save_live_config(chosen.config_path, config)
+    if previous is None or float(previous) != value:
+        AuditLog(chosen.audit_log_path).append("budget_change", {
+            "previous_usd": previous, "current_usd": value,
+            "decision": "Trading budget changed", "reason": "User changed the account budget.",
+        })
     # Echo onto state for dashboard without waiting for a worker cycle.
     if chosen.state_path.exists():
         raw = json.loads(chosen.state_path.read_text(encoding="utf-8"))
         raw["trading_budget_usd"] = value
         chosen.state_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
     return value
+
+
+def schedule_allocation(paths: LivePaths | None = None, *, amount: float, currency: str) -> dict[str, Any]:
+    """Save an allocation intention for the next worker cycle in US RTH."""
+    chosen = _paths(paths)
+    value = float(amount)
+    if value < 0:
+        raise ValueError("allocation must be zero or greater")
+    unit = str(currency or "").upper()
+    if unit not in {"CAD", "USD"}:
+        raise ValueError("allocation currency must be CAD or USD")
+    plan = schedule_capital_plan(chosen.capital_plan_path, amount=value, currency=unit)
+    AuditLog(chosen.audit_log_path).append(
+        "capital_plan_scheduled",
+        {"id": plan.id, "amount": plan.amount, "currency": plan.currency},
+    )
+    return {
+        "id": plan.id,
+        "amount": plan.amount,
+        "currency": plan.currency,
+        "status": plan.status,
+        "created_at": plan.created_at,
+    }
+
+
+def cancel_scheduled_allocation(paths: LivePaths | None = None) -> dict[str, Any] | None:
+    chosen = _paths(paths)
+    plan = cancel_capital_plan(chosen.capital_plan_path)
+    if plan is None:
+        return None
+    AuditLog(chosen.audit_log_path).append(
+        "capital_plan_cancelled",
+        {"id": plan.id, "status": plan.status},
+    )
+    return {"id": plan.id, "status": plan.status, "note": plan.note}
 
 
 def bot_book_symbols(paths: LivePaths | None = None) -> list[str]:
@@ -208,30 +280,38 @@ def _broker_prices(broker: Any, symbols: Sequence[str] | None = None) -> dict[st
     return prices
 
 
-def _sma20_ok_map(
-    broker: Any,
+def _bounce_ok_map(
+    paths: LivePaths,
     symbols: Sequence[str],
     prices: Mapping[str, float],
 ) -> dict[str, bool]:
-    """True when price is strictly above 20-hour SMA (fail closed)."""
-    closes_by: dict[str, list[float]] = {}
-    if hasattr(broker, "latest_hourly_closes"):
-        try:
-            _px, _bars, closes = broker.latest_hourly_closes(
-                [str(s) for s in symbols], use_rth=True
-            )
-            if isinstance(closes, dict):
-                for sym, series in closes.items():
-                    if isinstance(series, (list, tuple)):
-                        closes_by[str(sym).upper()] = [float(x) for x in series]
-        except Exception:  # noqa: BLE001
-            closes_by = {}
+    """Gate retained-stock top-ups from a fresh persisted trough, not an SMA."""
+    raw = json.loads(paths.state_path.read_text(encoding="utf-8")) if paths.state_path.exists() else {}
+    assets = raw.setdefault("assets", {})
+    troughs = raw.setdefault("rebalance_troughs", {})
+    cfg = load_live_config(paths.config_path) if paths.config_path.exists() else None
+    pct = {row.symbol.upper(): float(row.buy_rise_pct) / 100.0 for row in (cfg.assets if cfg else [])}
     out: dict[str, bool] = {}
     for sym in symbols:
         key = str(sym).upper()
-        history = closes_by.get(key) or []
-        px = prices.get(key)
-        out[key] = allow_first_buy(history, price=px)
+        px = float(prices.get(key) or 0.0)
+        if px <= 0:
+            out[key] = False
+            continue
+        trough = troughs.get(key)
+        if trough is None or float(trough) <= 0:
+            troughs[key] = px
+            out[key] = False
+        else:
+            troughs[key] = min(float(trough), px)
+            threshold = pct.get(key, 0.02)
+            out[key] = px >= float(troughs[key]) * (1.0 + threshold)
+        if key in assets:
+            assets[key]["rebalance_trough"] = troughs[key]
+    paths.state_path.parent.mkdir(parents=True, exist_ok=True)
+    temp = paths.state_path.with_suffix(paths.state_path.suffix + ".tmp")
+    temp.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    temp.replace(paths.state_path)
     return out
 
 
@@ -289,7 +369,7 @@ def preview_rebalance_to_equal(
     prices: Mapping[str, float],
     budget_usd: float,
     spendable_usd: float,
-    sma20_ok: Mapping[str, bool] | None = None,
+    bounce_ok: Mapping[str, bool] | None = None,
     exit_only_invested_usd: float = 0.0,
 ) -> dict[str, Any]:
     """Dry-run equal-sleeve rebalance (no orders)."""
@@ -299,7 +379,7 @@ def preview_rebalance_to_equal(
         prices,
         budget_usd=float(budget_usd),
         spendable_usd=float(spendable_usd),
-        sma20_ok=sma20_ok,
+        bounce_ok=bounce_ok,
         exit_only_invested_usd=float(exit_only_invested_usd),
     )
     return _rebalance_summary(plan, dry_run=True, budget_usd=float(budget_usd))
@@ -314,7 +394,7 @@ def preview_rebalance_from_broker(
     fallback_prices: Mapping[str, float] | None = None,
     paths: LivePaths | None = None,
 ) -> dict[str, Any]:
-    """Build SMA20-aware rebalance preview from a live broker connection."""
+    """Build bounce-gated retained-stock rebalance preview."""
     chosen = _paths(paths)
     syms = [str(s).upper() for s in symbols if str(s).strip()]
     positions = {str(k).upper(): float(v) for k, v in (broker.get_positions() or {}).items()}
@@ -331,7 +411,7 @@ def preview_rebalance_from_broker(
             continue
         if key not in prices and val > 0:
             prices[key] = val
-    sma_ok = _sma20_ok_map(broker, syms, prices)
+    bounce_ok = _bounce_ok_map(chosen, syms, prices)
     if spendable_usd is None:
         snap = broker.get_account_snapshot()
         spendable = float(getattr(snap, "spendable_usd", 0.0) or 0.0)
@@ -344,7 +424,7 @@ def preview_rebalance_from_broker(
         prices=prices,
         budget_usd=float(budget_usd),
         spendable_usd=spendable,
-        sma20_ok=sma_ok,
+        bounce_ok=bounce_ok,
         exit_only_invested_usd=exit_only_inv,
     )
 
@@ -412,6 +492,7 @@ def _sync_state_after_rebalance(
     prices: Mapping[str, float],
     bought: Sequence[str],
     sold: Sequence[str],
+    buy_fills: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> None:
     """Align sleeve shares/peak/trough/flags with broker after dashboard rebalance."""
     positions = {str(k).upper(): float(v) for k, v in broker.get_positions().items()}
@@ -439,9 +520,16 @@ def _sync_state_after_rebalance(
             # Keep trough for re-entry tracking if present.
         else:
             row["exit_pending"] = False
-            if sym in {str(s).upper() for s in bought}:
-                row["peak"] = px if px > 0 else row.get("peak")
-                row["trough"] = px if px > 0 else row.get("trough")
+            fill = (buy_fills or {}).get(sym)
+            if fill and float(fill.get("filled_qty", 0.0) or 0.0) > 0:
+                if bool(fill.get("from_flat")):
+                    avg = float(fill.get("avg_price", 0.0) or px)
+                    row["peak"] = avg if avg > 0 else row.get("peak")
+                    row["trough"] = None
+                    row["first_entry_filled_at"] = str(fill.get("filled_at"))
+                    row["first_entry_order_id"] = str(fill.get("order_id") or "")
+                elif row.get("peak") is None and px > 0:
+                    row["peak"] = px
             # Partial sell: keep peak for trail.
         assets[sym] = row
 
@@ -458,7 +546,7 @@ def _sync_state_after_rebalance(
     if active is not None:
         dirty = False
         for sym in bought:
-            if clear_awaiting_first_buy(active, str(sym).upper()):
+            if clear_entry_pending(active, str(sym).upper()):
                 dirty = True
         if dirty:
             save_active(picker_paths.active_selection_path, active)
@@ -473,8 +561,9 @@ def execute_rebalance_to_equal(
     paths: LivePaths | None = None,
     pause_worker: bool = True,
     now: datetime | None = None,
+    sell_targets: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Equal-sleeve rebalance: SELL overweight, BUY underweight (SMA20-gated).
+    """Equal-sleeve rebalance: SELL overweight, BUY underweight after a bounce.
 
     Stops live-worker for the duration when ``pause_worker`` and not dry_run.
     """
@@ -514,7 +603,7 @@ def execute_rebalance_to_equal(
                 if px > 0:
                     prices[key] = px
 
-        sma_ok = _sma20_ok_map(broker, syms, prices)
+        bounce_ok = _bounce_ok_map(chosen, syms, prices)
         snap = broker.get_account_snapshot()
         spendable = float(getattr(snap, "spendable_usd", 0.0) or 0.0)
         exit_only_inv = _exit_only_invested_usd(chosen, positions, prices)
@@ -525,9 +614,28 @@ def execute_rebalance_to_equal(
             prices,
             budget_usd=float(budget_usd),
             spendable_usd=spendable,
-            sma20_ok=sma_ok,
+            bounce_ok=bounce_ok,
             exit_only_invested_usd=exit_only_inv,
         )
+        if sell_targets is not None:
+            fixed_sells = []
+            from math import floor
+            for sym, target_shares in sell_targets.items():
+                key = str(sym).upper()
+                px = float(prices.get(key) or 0.0)
+                held = max(0.0, float(positions.get(key, 0.0) or 0.0))
+                qty = min(float(floor(held)), float(floor(max(0.0, held - float(target_shares)))))
+                if px > 0 and qty >= 1:
+                    fixed_sells.append(RebalanceOrder(key, "SELL", qty, px, qty * px,
+                                                      float(plan.target_per_sleeve), held * px))
+            plan = RebalancePlanResult(
+                orders=fixed_sells + plan.buys,
+                skipped=plan.skipped,
+                target_per_sleeve=plan.target_per_sleeve,
+                n_symbols=plan.n_symbols,
+                deployable_budget_usd=plan.deployable_budget_usd,
+                exit_only_invested_usd=plan.exit_only_invested_usd,
+            )
         summary = _rebalance_summary(plan, dry_run=dry_run, budget_usd=float(budget_usd))
         if dry_run or not plan.orders:
             return summary
@@ -536,6 +644,11 @@ def execute_rebalance_to_equal(
         sold_syms: list[str] = []
         for o in plan.sells:
             result = broker.place_market_order(o.symbol, "SELL", o.shares)
+            record_broker_order(AuditLog(chosen.audit_log_path), result, symbol=o.symbol,
+                                side="SELL", quantity=o.shares, expected_price=o.price,
+                                reason="User rebalance", sleeve="Base",
+                                estimated_fees=estimate_equity_order_fees("SELL", o.shares, o.price,
+                                    default_ibkr_us_stock_schedule())["total"])
             print(
                 f"rebalance: SELL {o.symbol} x {o.shares} -> {getattr(result, 'status', result)}"
             )
@@ -580,16 +693,31 @@ def execute_rebalance_to_equal(
             prices,
             budget_usd=float(budget_usd),
             spendable_usd=spendable_after,
-            sma20_ok=sma_ok,
+            bounce_ok=bounce_ok,
             exit_only_invested_usd=exit_only_inv_after,
         )
         bought_syms: list[str] = []
+        buy_fill_state: dict[str, dict[str, Any]] = {}
         for o in plan_buys.buys:
             result = broker.place_market_order(o.symbol, "BUY", o.shares)
+            record_broker_order(AuditLog(chosen.audit_log_path), result, symbol=o.symbol,
+                                side="BUY", quantity=o.shares, expected_price=o.price,
+                                reason="User rebalance", sleeve="Base",
+                                estimated_fees=estimate_equity_order_fees("BUY", o.shares, o.price,
+                                    default_ibkr_us_stock_schedule())["total"])
             print(
                 f"rebalance: BUY {o.symbol} x {o.shares} -> {getattr(result, 'status', result)}"
             )
-            bought_syms.append(o.symbol)
+            filled_qty = float(getattr(result, "filled_qty", 0.0) or 0.0)
+            if filled_qty > 1e-9:
+                bought_syms.append(o.symbol)
+                buy_fill_state[str(o.symbol).upper()] = {
+                    "filled_qty": filled_qty,
+                    "avg_price": float(getattr(result, "avg_price", 0.0) or o.price),
+                    "order_id": getattr(result, "order_id", None),
+                    "filled_at": datetime.now(timezone.utc).isoformat(),
+                    "from_flat": float(live_pos.get(str(o.symbol).upper(), 0.0) or 0.0) <= 1e-9,
+                }
             if ib is not None and hasattr(ib, "sleep"):
                 ib.sleep(1)
 
@@ -603,6 +731,7 @@ def execute_rebalance_to_equal(
             prices=prices,
             bought=bought_syms,
             sold=sold_syms,
+            buy_fills=buy_fill_state,
         )
         # Refresh summary with actual buy legs submitted.
         final_orders = list(plan.sells) + list(plan_buys.buys)
@@ -619,6 +748,13 @@ def execute_rebalance_to_equal(
         out = _rebalance_summary(
             final_plan, dry_run=False, budget_usd=float(budget_usd), executed=True
         )
+        if sell_targets is None:
+            out["sell_targets"] = {
+                o.symbol: max(0.0, float(positions.get(o.symbol, 0.0) or 0.0) - float(o.shares))
+                for o in plan.sells
+            }
+        else:
+            out["sell_targets"] = {str(k).upper(): float(v) for k, v in sell_targets.items()}
         return out
     finally:
         if worker_paused:
@@ -626,6 +762,104 @@ def execute_rebalance_to_equal(
                 _resume_live_worker(dry_run=False)
             except Exception as exc:  # noqa: BLE001
                 print(f"rebalance: failed to restart live-worker.timer: {exc}")
+
+
+def execute_scheduled_allocation(
+    broker: Any,
+    *,
+    paths: LivePaths | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Execute one queued allocation request from inside the live worker.
+
+    This intentionally plans from fresh broker state.  It is called by the
+    worker itself, so it must not stop/restart the worker timer.
+    """
+    chosen = _paths(paths)
+    plan = load_capital_plan(chosen.capital_plan_path)
+    if plan is None or plan.status not in {"scheduled", PARTIAL}:
+        return None
+    plan.status = RUNNING
+    plan.note = None
+    save_capital_plan(chosen.capital_plan_path, plan)
+    try:
+        snapshot = broker.get_account_snapshot()
+        if plan.budget_usd is None:
+            plan.budget_usd = plan_budget_usd(
+                plan,
+                fx_rates=getattr(snapshot, "fx_rates", None),
+                account_currency=str(getattr(snapshot, "account_currency", "USD")),
+            )
+        budget_usd = float(plan.budget_usd)
+        active = load_active(
+            PickerPaths(
+                project_root=chosen.project_root,
+                account_id=chosen.account_id,
+            ).active_selection_path
+        )
+        symbols = plan.symbols or (
+            [str(row.symbol).upper() for row in active.symbols if not row.exit_only]
+            if active is not None
+            else []
+        )
+        if not symbols:
+            config = load_live_config(chosen.config_path)
+            symbols = [str(sym).upper() for sym in config.symbols]
+        if budget_usd <= 1e-9:
+            # Equalizing active sleeves alone would leave a retired
+            # ``exit_only`` sleeve behind. A zero allocation is the explicit
+            # full-exit request for the bot book, never for unrelated IBKR
+            # holdings.
+            set_trading_budget_usd(chosen, 0.0)
+            result = execute_reduce_to_budget(
+                broker,
+                budget_usd=0.0,
+                dry_run=False,
+                paths=chosen,
+                pause_worker=False,
+                now=now,
+            )
+        else:
+            result = execute_rebalance_to_equal(
+                broker,
+                symbols=symbols,
+                budget_usd=budget_usd,
+                dry_run=False,
+                paths=chosen,
+                pause_worker=False,
+                now=now,
+                sell_targets=plan.sell_targets,
+            )
+        skipped = list(result.get("skipped") or [])
+        retryable = [row for row in skipped if row.get("reason") in {"bounce_gate", "cash_clamp"}]
+        blocking = [row for row in skipped if row.get("reason") not in {"bounce_gate", "cash_clamp", "zero_quantity"}]
+        plan.result = {**result, "budget_usd": budget_usd}
+        if plan.symbols is None:
+            plan.symbols = list(symbols)
+        if plan.sell_targets is None:
+            plan.sell_targets = dict(result.get("sell_targets") or {})
+        if blocking:
+            plan.status = DEFERRED
+            plan.note = "Allocation needs review: " + ", ".join(
+                f"{row.get('symbol', 'unknown')} ({row.get('reason', 'unknown')})" for row in blocking
+            )
+        elif retryable:
+            plan.status = PARTIAL
+            plan.note = "Waiting to complete: " + ", ".join(
+                f"{row.get('symbol', 'unknown')} ({row.get('reason', 'waiting')})" for row in retryable
+            )
+        else:
+            plan.status = COMPLETED
+            plan.note = "Allocation applied using fresh broker positions and prices."
+        save_capital_plan(chosen.capital_plan_path, plan)
+        return {"status": plan.status, "budget_usd": budget_usd, **result}
+    except Exception as exc:
+        # Keep it available for a later user review; no hidden retry means no
+        # surprise order days after the user scheduled it.
+        plan.status = DEFERRED
+        plan.note = str(exc)
+        save_capital_plan(chosen.capital_plan_path, plan)
+        return {"status": DEFERRED, "error": str(exc)}
 
 
 def execute_reduce_to_budget(
@@ -700,6 +934,11 @@ def execute_reduce_to_budget(
         ib = getattr(broker, "ib", None)
         for s in plan:
             result = broker.place_market_order(s.symbol, "SELL", s.shares)
+            record_broker_order(AuditLog(chosen.audit_log_path), result, symbol=s.symbol,
+                                side="SELL", quantity=s.shares, expected_price=s.price,
+                                reason="User reduce budget", sleeve="Both",
+                                estimated_fees=estimate_equity_order_fees("SELL", s.shares, s.price,
+                                    default_ibkr_us_stock_schedule())["total"])
             print(
                 f"reduce: SELL {s.symbol} x {s.shares} -> {getattr(result, 'status', result)}"
             )
@@ -710,7 +949,7 @@ def execute_reduce_to_budget(
             # Urgent full exit of bot book only — never flatten unmanaged longs.
             left = scoped_bot_positions(chosen, broker.get_positions() or {})
             if left:
-                flatten_longs(broker, left, dry_run=False)
+                flatten_longs(broker, left, dry_run=False, audit=AuditLog(chosen.audit_log_path))
         elif ib is not None and hasattr(ib, "sleep"):
             ib.sleep(3)
 

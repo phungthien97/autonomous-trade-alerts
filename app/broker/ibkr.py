@@ -7,6 +7,8 @@ is 127.0.0.1:4002. Unit tests inject a fake client and never place orders.
 from __future__ import annotations
 
 import os
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from app.account_snapshot import AccountSnapshot, derive_usd_cad_rate
 from app.broker.base import OrderResult
@@ -31,6 +33,7 @@ class IbkrBroker:
         fractional_symbols: set[str] | frozenset[str] | None = None,
         dry_run: bool = False,
         port: int | None = None,
+        account_id: str | None = None,
     ) -> None:
         self.dry_run = dry_run
         self.fractional_symbols = set(DEFAULT_FRACTIONAL if fractional_symbols is None else fractional_symbols)
@@ -42,14 +45,109 @@ class IbkrBroker:
             self.ib.connect(host, port if port is not None else default_port, clientId=client_id)
         else:
             self.ib = ib
+        self.account_id = account_id
 
-    def get_positions(self) -> dict[str, float]:
+    def _account(self, account_id: str | None) -> str | None:
+        requested = account_id if account_id is not None else self.account_id
+        managed_fn = getattr(self.ib, "managedAccounts", None)
+        managed = list(managed_fn()) if callable(managed_fn) else []
+        if requested is not None and managed and requested not in managed:
+            raise ValueError(f"IBKR account {requested!r} is not managed by this Gateway")
+        if requested is not None and not managed and hasattr(self.ib, "managedAccounts"):
+            raise ValueError(f"IBKR account {requested!r} cannot be verified by this Gateway")
+        return requested
+
+    def get_positions(self, account_id: str | None = None) -> dict[str, float]:
+        account_id = self._account(account_id)
         positions: dict[str, float] = {}
         for pos in self.ib.positions():
+            if account_id is not None and getattr(pos, "account", account_id) != account_id:
+                continue
             positions[pos.contract.symbol] = float(pos.position)
         return positions
 
-    def get_account_snapshot(self) -> AccountSnapshot:
+    def get_open_orders(self, account_id: str | None = None) -> list[object]:
+        account_id = self._account(account_id)
+        rows = list(self.ib.openTrades())
+        if account_id is None:
+            return rows
+        return [
+            row for row in rows
+            if getattr(getattr(row, "order", None), "account", account_id) == account_id
+        ]
+
+    def search_us_symbols(self, query: str, *, limit: int = 20) -> list[dict[str, str]]:
+        """Search IBKR's contract catalog for US-listed stocks and ETFs."""
+        text = str(query).strip().upper()
+        if not text:
+            return []
+        matcher = getattr(self.ib, "reqMatchingSymbols", None)
+        details_fn = getattr(self.ib, "reqContractDetails", None)
+        if not callable(matcher) or not callable(details_fn):
+            raise RuntimeError("IBKR symbol search is unavailable")
+        exchanges = {
+            "NYSE", "NASDAQ", "NASDAQOM", "NASDAQGS", "NASDAQGM", "NASDAQCM",
+            "NYSEARCA", "ARCA", "AMEX", "BATS", "CBOE", "IEX", "EDGX", "MEMX",
+        }
+        found: dict[tuple[str, str], dict[str, str]] = {}
+        for match in matcher(text):
+            contract = getattr(match, "contract", None)
+            if contract is None or getattr(contract, "secType", "") != "STK":
+                continue
+            if str(getattr(contract, "currency", "")).upper() != "USD":
+                continue
+            try:
+                details_rows = details_fn(contract)
+            except Exception:
+                continue
+            for details in details_rows or []:
+                item = getattr(details, "contract", None)
+                if item is None:
+                    continue
+                symbol = str(getattr(item, "symbol", "")).strip().upper()
+                exchange = str(
+                    getattr(item, "primaryExchange", "") or getattr(item, "exchange", "")
+                ).strip().upper()
+                currency = str(getattr(item, "currency", "")).strip().upper()
+                if not symbol or currency != "USD" or exchange not in exchanges:
+                    continue
+                found[(symbol, exchange)] = {
+                    "symbol": symbol,
+                    "name": str(getattr(details, "longName", "") or symbol),
+                    "exchange": exchange,
+                    "security_type": "STK",
+                    "currency": "USD",
+                }
+        return list(found.values())[: max(1, int(limit))]
+
+    def get_last_price(self, symbol: str, *, timeout_sec: float = 3.0) -> float | None:
+        """Return IBKR's latest positive market price, or None if no quote arrives."""
+        from math import isfinite
+
+        qualified = self.ib.qualifyContracts(_stock_contract(symbol))
+        if not qualified:
+            return None
+        contract = qualified[0]
+        ticker = self.ib.reqMktData(contract, "", False, False)
+        try:
+            sleeper = getattr(self.ib, "sleep", None)
+            if callable(sleeper):
+                sleeper(float(timeout_sec))
+            candidates = [getattr(ticker, "last", None), getattr(ticker, "marketPrice", lambda: None)()]
+            for raw in candidates:
+                try:
+                    value = float(raw)
+                except (TypeError, ValueError):
+                    continue
+                if value > 0 and isfinite(value):
+                    return value
+            return None
+        finally:
+            cancel = getattr(self.ib, "cancelMktData", None)
+            if callable(cancel):
+                cancel(contract)
+
+    def get_account_snapshot(self, account_id: str | None = None) -> AccountSnapshot:
         """Map IB account values into snapshot fields (IBKR currency preserved).
 
         Preference: USD tags, then blank currency, then BASE/CAD (Canada paper).
@@ -57,8 +155,11 @@ class IbkrBroker:
         (base-currency units per 1 USD) and labeled USD; otherwise the native
         IBKR currency is kept (often CAD) so we never pretend CAD is USD.
         """
+        account_id = self._account(account_id)
         by_tag: dict[str, dict[str, float]] = {}
-        for item in self.ib.accountValues():
+        for item in self.ib.accountValues(account=account_id) if account_id else self.ib.accountValues():
+            if account_id is not None and getattr(item, "account", account_id) != account_id:
+                continue
             try:
                 value = float(item.value)
             except (TypeError, ValueError):
@@ -108,6 +209,7 @@ class IbkrBroker:
         quantity: float,
         dry_run: bool | None = None,
         *,
+        account_id: str | None = None,
         wait_timeout_sec: float = 45.0,
         poll_sec: float = 0.25,
     ) -> OrderResult:
@@ -118,8 +220,11 @@ class IbkrBroker:
         then cancelled by the gateway. Waiting here is what lets liquid sells
         (and slower names like a large NCLH lot) actually fill before teardown.
         """
+        account_id = self._account(account_id)
         is_dry = self.dry_run if dry_run is None else dry_run
         contract, order = _market_order(symbol, side, quantity)
+        if account_id is not None:
+            order.account = account_id
         if is_dry:
             return OrderResult(order_id="dry", status="dry_run", filled_qty=0.0, avg_price=0.0, remaining_qty=0.0)
         qualify = getattr(self.ib, "qualifyContracts", None)
@@ -136,6 +241,14 @@ class IbkrBroker:
             contract = qualified[0]
         trade = self.ib.placeOrder(contract, order)
         order_id = str(getattr(trade.order, "orderId", ""))
+        broker_messages: list[str] = []
+        error_event = getattr(self.ib, "errorEvent", None)
+        error_handler = None
+        if error_event is not None and hasattr(error_event, "connect"):
+            def error_handler(req_id, error_code, error_string, contract=None):
+                if str(req_id) == order_id:
+                    broker_messages.append(f"IBKR {error_code}: {error_string}")
+            error_event.connect(error_handler)
         status_obj, status, filled, remaining, avg = _wait_order_terminal(
             self.ib,
             trade,
@@ -146,7 +259,7 @@ class IbkrBroker:
         if mapped == "submitted":
             # Still working after timeout — cancel so disconnect cannot leave a
             # zombie, and surface cancelled so callers do not mark idempotent.
-            self.cancel_order(order_id)
+            self.cancel_order(order_id, account_id=account_id)
             status_obj, status, filled, remaining, avg = _wait_order_terminal(
                 self.ib,
                 trade,
@@ -157,13 +270,41 @@ class IbkrBroker:
             if mapped == "submitted":
                 mapped = "cancelled"
         if mapped == "partial" and remaining > 0:
-            self.cancel_order(order_id)
+            self.cancel_order(order_id, account_id=account_id)
             remaining = 0.0
-        return OrderResult(order_id, mapped, filled, avg, remaining)
+        if error_handler is not None and hasattr(error_event, "disconnect"):
+            error_event.disconnect(error_handler)
+        for entry in list(getattr(trade, "log", []) or []):
+            message = str(getattr(entry, "message", "") or "").strip()
+            error_code = getattr(entry, "errorCode", None)
+            if message and (error_code or "cancel" in message.lower() or "reject" in message.lower()):
+                detail = f"IBKR {error_code}: {message}" if error_code else message
+                if detail not in broker_messages:
+                    broker_messages.append(detail)
+        cancellation_reason = None
+        if mapped in {"cancelled", "partial"} and (status in {"cancelled", "apicancelled", "inactive"} or remaining <= 0):
+            cancellation_reason = "; ".join(broker_messages) or "IBKR reported cancellation without a specific reason"
+        commission = 0.0
+        commission_seen = False
+        currency = None
+        for fill in list(getattr(trade, "fills", []) or []):
+            report = getattr(fill, "commissionReport", None)
+            value = getattr(report, "commission", None)
+            if value is not None:
+                commission += float(value)
+                commission_seen = True
+                currency = getattr(report, "currency", currency)
+        return OrderResult(order_id, mapped, filled, avg, remaining,
+                           commission if commission_seen else None, currency,
+                           cancellation_reason)
 
-    def cancel_order(self, order_id: str) -> None:
+    def cancel_order(self, order_id: str, account_id: str | None = None) -> None:
+        account_id = self._account(account_id)
         for trade in self.ib.openTrades():
-            if str(getattr(trade.order, "orderId", "")) == str(order_id):
+            if (
+                str(getattr(trade.order, "orderId", "")) == str(order_id)
+                and (account_id is None or getattr(trade.order, "account", account_id) == account_id)
+            ):
                 self.ib.cancelOrder(trade.order)
                 return
 
@@ -178,11 +319,13 @@ class IbkrBroker:
 
         Uses complimentary IBKR US historical data when entitled. Returns
         ({symbol: close}, {symbol: bar_ts_iso}, {symbol: close_series}).
-        Missing symbols are omitted. ``close_series`` feeds the first-buy SMA gate.
+        Missing symbols are omitted. ``close_series`` feeds the seeded bounce entry check.
         """
         prices: dict[str, float] = {}
         bars: dict[str, str] = {}
         closes: dict[str, list[float]] = {}
+        now_utc = datetime.now(timezone.utc)
+        today_et = now_utc.astimezone(ZoneInfo("America/New_York")).date()
         for symbol in symbols:
             contract = _stock_contract(symbol)
             qualified = self.ib.qualifyContracts(contract)
@@ -202,15 +345,37 @@ class IbkrBroker:
                 self.ib.sleep(0.5)
             if not hist:
                 continue
-            series = [float(bar.close) for bar in hist]
+            # IBKR timestamps identify the start of each one-hour bar. Never
+            # feed the still-forming final bar to a five-minute strategy cycle.
+            complete = []
+            for item in hist:
+                stamp = item.date
+                if isinstance(stamp, datetime):
+                    parsed = stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
+                else:
+                    raw = str(stamp).strip()
+                    try:
+                        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                    except ValueError:
+                        continue
+                    parsed = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+                if parsed + timedelta(hours=1) <= now_utc:
+                    complete.append((item, parsed))
+            if not complete:
+                continue
+            series = [float(item.close) for item, _ in complete]
             closes[symbol] = series
-            last = hist[-1]
+            # Completed history remains available for lookback calculations,
+            # but order decisions require a completed bar from this session.
+            current_session = [
+                (item, start) for item, start in complete
+                if start.astimezone(ZoneInfo("America/New_York")).date() == today_et
+            ]
+            if not current_session:
+                continue
+            last, last_start = current_session[-1]
             prices[symbol] = float(last.close)
-            date = last.date
-            if hasattr(date, "isoformat"):
-                bars[symbol] = date.isoformat()
-            else:
-                bars[symbol] = str(date)
+            bars[symbol] = last_start.isoformat()
         return prices, bars, closes
 
     def historical_hourly_closes(

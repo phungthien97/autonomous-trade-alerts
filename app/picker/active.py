@@ -8,14 +8,33 @@ from pathlib import Path
 from typing import Any, Mapping
 
 
-@dataclass
+@dataclass(init=False)
 class ActiveSymbol:
     symbol: str
     buy_rise: float
     sell_drop: float
     exit_only: bool = False
-    awaiting_first_buy: bool = False
+    entry_pending: bool = False
     joined_at: str | None = None
+
+    def __init__(self, symbol: str, buy_rise: float, sell_drop: float, exit_only: bool = False,
+                 entry_pending: bool = False, joined_at: str | None = None, *,
+                 awaiting_first_buy: bool | None = None):
+        self.symbol = symbol
+        self.buy_rise = buy_rise
+        self.sell_drop = sell_drop
+        self.exit_only = exit_only
+        self.entry_pending = bool(entry_pending if awaiting_first_buy is None else awaiting_first_buy)
+        self.joined_at = joined_at
+
+    @property
+    def awaiting_first_buy(self) -> bool:
+        """Read compatibility for old callers; persisted state uses entry_pending."""
+        return self.entry_pending
+
+    @awaiting_first_buy.setter
+    def awaiting_first_buy(self, value: bool) -> None:
+        self.entry_pending = bool(value)
 
 
 # idle = normal trading; flattening = hard-rotate sell-all before new buys.
@@ -46,7 +65,7 @@ class ActiveSelection:
                 buy_rise=float(row["buy_rise"]),
                 sell_drop=float(row["sell_drop"]),
                 exit_only=bool(row.get("exit_only", False)),
-                awaiting_first_buy=bool(row.get("awaiting_first_buy", False)),
+                entry_pending=bool(row.get("entry_pending", row.get("awaiting_first_buy", False))),
                 joined_at=row.get("joined_at"),
             )
             for row in raw.get("symbols", [])
@@ -138,11 +157,16 @@ def clear_exit_only_if_flat(active: ActiveSelection, symbol: str, shares: float)
 
 
 def clear_awaiting_first_buy(active: ActiveSelection, symbol: str) -> bool:
-    """Clear awaiting_first_buy after first buy fill. Returns True if mutated."""
+    """Compatibility alias for :func:`clear_entry_pending`."""
+    return clear_entry_pending(active, symbol)
+
+
+def clear_entry_pending(active: ActiveSelection, symbol: str) -> bool:
+    """Clear the seeded-bounce marker after the first buy fill."""
     row = active.get(symbol)
-    if row is None or not row.awaiting_first_buy:
+    if row is None or not row.entry_pending:
         return False
-    row.awaiting_first_buy = False
+    row.entry_pending = False
     return True
 
 
@@ -150,12 +174,16 @@ def reconcile_awaiting_first_buy(
     active: ActiveSelection,
     shares_by_symbol: dict[str, float],
 ) -> bool:
-    """Clear awaiting_first_buy when broker/local shares show already long."""
+    """Clear a stale seeded-entry marker when shares already exist."""
+    """Compatibility alias for :func:`reconcile_entry_pending`."""
+    return reconcile_entry_pending(active, shares_by_symbol)
+
+
+def reconcile_entry_pending(active: ActiveSelection, shares_by_symbol: dict[str, float]) -> bool:
+    """Clear a stale seeded-entry marker when shares already exist."""
     dirty = False
     for row in active.symbols:
-        if not row.awaiting_first_buy:
-            continue
-        if float(shares_by_symbol.get(row.symbol, 0.0) or 0.0) > 1e-9:
-            row.awaiting_first_buy = False
+        if row.entry_pending and float(shares_by_symbol.get(row.symbol, 0.0) or 0.0) > 1e-9:
+            row.entry_pending = False
             dirty = True
     return dirty

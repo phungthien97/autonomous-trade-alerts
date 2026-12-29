@@ -19,6 +19,13 @@ class OrderIntent:
     bar_ts: str
     reason: str
     limit_price: float | None = None
+    expected_price: float | None = None
+    source: str | None = None
+    sleeve: str | None = None
+    buy_setting: float | None = None
+    sell_setting: float | None = None
+    sizing_budget_usd: float | None = None
+    sizing_context: dict | None = None
 
 
 def plan_from_signal(
@@ -32,6 +39,8 @@ def plan_from_signal(
     bar_ts: str,
     buy_cash_cap: float | None = None,
     broker_shares: float | None = None,
+    sell_quantity: float | None = None,
+    sizing_context: dict | None = None,
 ) -> tuple[OrderIntent | None, str]:
     if signal not in ("BUY", "SELL"):
         return None, "no signal"
@@ -58,15 +67,20 @@ def plan_from_signal(
             if would_create_debit("BUY", qty * price, fees, account_snapshot):
                 return None, "would borrow"
         return (
-            OrderIntent(symbol, "BUY", qty, fees, bar_ts, "buy signal"),
+            OrderIntent(symbol, "BUY", qty, fees, bar_ts, "buy signal", expected_price=float(price),
+                        sizing_budget_usd=float(buy_cash_cap) if buy_cash_cap is not None else None,
+                        sizing_context=sizing_context),
             "planned",
         )
     # Cap sell to broker long shares so stacked submits cannot create a short.
     long_shares = min(max(0.0, held), max(0.0, broker))
-    qty = sell_share_quantity(long_shares, allow_fractional)
+    requested = max(0.0, float(sell_quantity)) if sell_quantity is not None else long_shares
+    qty = min(long_shares, requested)
+    if sell_quantity is None:
+        qty = sell_share_quantity(qty, allow_fractional)
     if qty <= 0:
         return None, "zero quantity"
     if sell_qty_would_short(qty, broker):
         return None, "would short"
     fees = estimate_equity_order_fees("SELL", qty, price, fee_schedule)["total"]
-    return OrderIntent(symbol, "SELL", qty, fees, bar_ts, "sell signal"), "planned"
+    return OrderIntent(symbol, "SELL", qty, fees, bar_ts, "sell signal", expected_price=float(price)), "planned"

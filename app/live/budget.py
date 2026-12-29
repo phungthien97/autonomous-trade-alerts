@@ -36,6 +36,26 @@ def unused_budget(budget_usd: float, invested: float) -> float:
     return max(0.0, float(budget_usd) - max(0.0, float(invested)))
 
 
+@dataclass(frozen=True)
+class BudgetState:
+    configured_usd: float
+    available_bot_usd: float
+    effective_usd: float
+    unallocated_profit_usd: float
+
+
+def budget_state(configured_usd: float, *, cash_usd: float, invested_usd: float) -> BudgetState:
+    """Apply the hard cap to current bot money, after market gains or losses."""
+    configured = max(0.0, float(configured_usd))
+    available = max(0.0, float(cash_usd)) + max(0.0, float(invested_usd))
+    return BudgetState(
+        configured_usd=configured,
+        available_bot_usd=available,
+        effective_usd=min(configured, available),
+        unallocated_profit_usd=max(0.0, available - configured),
+    )
+
+
 def deployable_budget_usd(
     budget_usd: float,
     exit_only_invested_usd: float = 0.0,
@@ -326,7 +346,7 @@ def plan_rebalance_to_equal(
     *,
     budget_usd: float,
     spendable_usd: float,
-    sma20_ok: Mapping[str, bool] | None = None,
+    bounce_ok: Mapping[str, bool] | None = None,
     exit_only_invested_usd: float = 0.0,
 ) -> RebalancePlanResult:
     """Whole-share orders so each symbol targets ``deployable / N``.
@@ -336,7 +356,7 @@ def plan_rebalance_to_equal(
 
     - Deployable 0 → sell all listed longs; no buys.
     - Overweight → SELL down toward target (never below 0).
-    - Underweight → BUY up toward target only when ``sma20_ok[sym]`` is True
+    - Underweight → BUY up toward target only when ``bounce_ok[sym]`` is True
       (missing key treated as False — fail closed). Never buy above target.
     - Total buy notional clamped to ``spendable_usd + sell proceeds``.
     - Missing / non-positive price → skip that symbol.
@@ -359,7 +379,7 @@ def plan_rebalance_to_equal(
     budget = deployable_budget_usd(wallet, exit_only_inv)
     spendable = max(0.0, float(spendable_usd))
     target = 0.0 if budget <= 1e-9 else budget / float(n)
-    gate = {str(k).upper(): bool(v) for k, v in (sma20_ok or {}).items()}
+    gate = {str(k).upper(): bool(v) for k, v in (bounce_ok or {}).items()}
 
     skipped: list[RebalanceSkip] = []
     sells: list[RebalanceOrder] = []
@@ -430,7 +450,7 @@ def plan_rebalance_to_equal(
                 skipped.append(
                     RebalanceSkip(
                         symbol=sym,
-                        reason="sma20_gate",
+                    reason="bounce_gate",
                         target_usd=target,
                         current_usd=current,
                         price=px,

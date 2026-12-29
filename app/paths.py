@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+_CODE_ROOT = Path(__file__).resolve().parents[1]
+_STATE_ROOT = os.environ.get("BOT_STATE_ROOT", "").strip()
+ROOT = Path(_STATE_ROOT).expanduser().resolve() if _STATE_ROOT else _CODE_ROOT
 
 VERSION_DIRS = {
     "v1": "state",
@@ -57,10 +60,15 @@ class LivePaths:
     """Paths for the live variant under state_live/ (or a custom project root)."""
 
     project_root: Path | None = None
+    account_id: str | None = None
 
     @property
     def state_dir(self) -> Path:
         base = self.project_root if self.project_root is not None else ROOT
+        if self.account_id is not None:
+            from app.accounts import validate_account_id
+
+            return base / "accounts" / validate_account_id(self.account_id) / "live"
         return base / "state_live"
 
     @property
@@ -112,16 +120,34 @@ class LivePaths:
     def last_cycle_path(self) -> Path:
         return self.state_dir / "last_cycle.json"
 
+    @property
+    def outage_path(self) -> Path:
+        return self.state_dir / "outage.json"
+
+    @property
+    def capital_plan_path(self) -> Path:
+        """User-requested allocation change, optionally waiting for next RTH."""
+        return self.state_dir / "capital_plan.json"
+
+    @property
+    def allocation_path(self) -> Path:
+        """Base-sleeve and shared extra-pool bookkeeping for this account."""
+        return self.state_dir / "allocation.json"
 
 @dataclass(frozen=True)
 class PickerPaths:
     """Paths for S&P picker artifacts under state_picker/ (or a custom project root)."""
 
     project_root: Path | None = None
+    account_id: str | None = None
 
     @property
     def state_dir(self) -> Path:
         base = self.project_root if self.project_root is not None else ROOT
+        if self.account_id is not None:
+            from app.accounts import validate_account_id
+
+            return base / "accounts" / validate_account_id(self.account_id) / "picker"
         return base / "state_picker"
 
     @property

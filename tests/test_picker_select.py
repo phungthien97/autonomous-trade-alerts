@@ -1,8 +1,7 @@
 from app.picker.rank import select_symbols
 
 
-def test_select_symbols_ranks_by_strategy_profit_with_edge_floor() -> None:
-    """Hybrid B: edge >= 0 and strategy >= 0; rank by strategy_return."""
+def test_select_symbols_ranks_by_strategy_profit_without_buy_hold_gate() -> None:
     rows = [
         # High edge but tiny profit — should rank below bigger profits
         {"symbol": "COHR", "edge": 0.25, "strategy_return": 0.01, "buy_rise": 0.02, "sell_drop": 0.03, "skipped": False},
@@ -18,16 +17,17 @@ def test_select_symbols_ranks_by_strategy_profit_with_edge_floor() -> None:
         {"symbol": "SKIP", "edge": 0.40, "strategy_return": 0.99, "buy_rise": 0.02, "sell_drop": 0.03, "skipped": True},
     ]
     selected = select_symbols(rows, max_n=5)
-    assert [s.symbol for s in selected] == ["P", "FICO", "HUM", "AMGN", "VLO"]
-    assert all(s.edge >= 0 and s.strategy_return >= 0 for s in selected)
+    assert [s.symbol for s in selected] == ["MRNA", "P", "FICO", "HUM", "AMGN"]
+    assert selected[0].edge < 0
+    assert all(s.strategy_return >= 0 for s in selected)
 
 
-def test_select_symbols_all_negative_edge_returns_empty() -> None:
+def test_select_symbols_all_negative_edge_can_still_be_selected() -> None:
     rows = [
         {"symbol": "X", "edge": -0.1, "strategy_return": 0.5, "buy_rise": 0.02, "sell_drop": 0.03, "skipped": False},
         {"symbol": "Y", "edge": -0.2, "strategy_return": 0.4, "buy_rise": 0.02, "sell_drop": 0.03, "skipped": False},
     ]
-    assert select_symbols(rows) == []
+    assert [row.symbol for row in select_symbols(rows)] == ["X", "Y"]
 
 
 def test_select_symbols_negative_strategy_excluded_even_with_edge() -> None:
@@ -39,14 +39,14 @@ def test_select_symbols_negative_strategy_excluded_even_with_edge() -> None:
     assert [s.symbol for s in selected] == ["FICO"]
 
 
-def test_select_symbols_tie_break_edge_then_symbol() -> None:
+def test_select_symbols_tie_break_symbol_without_buy_hold_edge() -> None:
     rows = [
         {"symbol": "BB", "edge": 0.05, "strategy_return": 0.2, "buy_rise": 0.01, "sell_drop": 0.02, "skipped": False},
         {"symbol": "AA", "edge": 0.10, "strategy_return": 0.2, "buy_rise": 0.01, "sell_drop": 0.02, "skipped": False},
         {"symbol": "CC", "edge": 0.01, "strategy_return": 0.2, "buy_rise": 0.01, "sell_drop": 0.02, "skipped": False},
     ]
     selected = select_symbols(rows, max_n=3)
-    # Same strategy_return → higher edge first, then alphabetical
+    # Same strategy_return → alphabetical ticker.
     assert [s.symbol for s in selected] == ["AA", "BB", "CC"]
 
 

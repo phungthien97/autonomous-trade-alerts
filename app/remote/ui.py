@@ -15,24 +15,40 @@ from app.live.control import (
     TRADING_BUDGET_USD_MAX,
     ack_risk,
     bot_book_symbols,
+    cancel_scheduled_allocation,
     disable_trading,
     enable_trading,
     execute_rebalance_to_equal,
     execute_reduce_to_budget,
     preview_rebalance_from_broker,
     preview_reduce_to_budget,
+    schedule_allocation,
     set_daily_order_cap,
     set_trading_budget_usd,
 )
 from app.live.session import is_us_equity_rth, next_rth_open
+from app.account_setup import add_bot_account, discover_accounts
+from app.accounts import AccountRegistry, display_account_name
 from app.picker.active import load_active
 from app.paths import LivePaths, PickerPaths, ROOT
 from app.remote.health import build_health_strip
 from app.remote.marks import dashboard_ib_client_id, overlay_ibkr_marks
 from app.remote.money import cash_and_invested, live_money_snapshot, position_rows
-from app.remote.status import load_live_status, load_paper_status, load_picker_status
+from app.remote.status import (
+    load_bot_accounts_status,
+    load_live_status,
+    load_paper_status,
+    load_picker_status,
+)
 
 _ET = ZoneInfo("America/New_York")
+
+
+def _setting_transition(previous: Any, current: Any) -> str:
+    if current is None:
+        return "waiting"
+    new_text = f"{float(current) * 100:g}%"
+    return f"{float(previous) * 100:g}% → {new_text}" if previous is not None else new_text
 
 
 def _gateway_health_log() -> Path | None:
@@ -50,14 +66,582 @@ def _gateway_health_log() -> Path | None:
     return None
 
 
-def _try_ibkr_marks(status: dict[str, Any]) -> dict[str, Any]:
+def _try_ibkr_marks(status: dict[str, Any], account_id: str | None = None) -> dict[str, Any]:
     def _factory():
         from app.broker.ibkr import IbkrBroker
 
         os.environ["IB_CLIENT_ID"] = str(dashboard_ib_client_id())
-        return IbkrBroker(dry_run=True)
+        return IbkrBroker(dry_run=True, account_id=account_id)
 
     return overlay_ibkr_marks(status, broker_factory=_factory)
+
+
+def _render_manual_source_controls(st: Any, project_root: Path, account: Any) -> None:
+    """Render one account's manual stock/ETF list editor."""
+    import json
+
+    from app.live.config import load_live_config
+    from app.paths import PickerPaths
+    from app.picker.manual import BrokerSymbol, save_confirmed_manual_list, validate_manual_list
+
+    account_id = str(account.account_id)
+    paths = PickerPaths(project_root, account_id)
+    manual_path = paths.state_dir / "manual_list.json"
+    try:
+        saved = json.loads(manual_path.read_text(encoding="utf-8"))
+        saved_rows = list(saved.get("symbols") or [])
+    except (OSError, ValueError):
+        saved_rows = []
+        saved = {}
+
+    report_path = paths.state_dir / "manual_simulation.json"
+    try:
+        simulation = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        simulation = None
+    if simulation:
+        st.write("**Latest manual simulation**")
+        if simulation.get("ready") and isinstance(simulation.get("combined"), dict):
+            combined = simulation["combined"]
+            st.metric("Combined result", f"{float(combined.get('return_pct', 0)) * 100:+.2f}%")
+            st.dataframe(simulation.get("per_symbol", []), hide_index=True, use_container_width=True)
+        else:
+            st.warning(
+                "Manual list is waiting for complete price history for: "
+                + ", ".join(simulation.get("unresolved_symbols") or [])
+            )
+
+    budget = float(account.budget_usd)
+    config_path = LivePaths(project_root, account_id).config_path
+    if config_path.is_file():
+        try:
+            config = load_live_config(config_path)
+            if config.trading_budget_usd is not None:
+                budget = float(config.trading_budget_usd)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    workflow_path = paths.state_dir / "manual_workflow.json"
+    try:
+        workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        workflow = {}
+    unresolved = list(workflow.get("unresolved_symbols") or [])
+    if (
+        workflow.get("status") == "needs_temporary_settings"
+        and account.setup_status == "ready"
+        and unresolved
+    ):
+        from app.picker.manual_retry import save_temporary_settings
+
+        st.warning(
+            "The latest manual simulation could not finish for these symbols: "
+            + ", ".join(unresolved)
+            + ". Keep their normal 2% buy / 4% sell values or choose another allowed value."
+        )
+        with st.form(f"manual_temporary_settings_{account_id}"):
+            temporary = {}
+            for symbol in unresolved:
+                buy_pct, sell_pct = st.columns(2)
+                buy = buy_pct.number_input(
+                    f"{symbol} buy bounce (%)", min_value=1.0, max_value=15.0,
+                    value=2.0, step=.5, key=f"temp_buy_{account_id}_{symbol}",
+                )
+                sell = sell_pct.number_input(
+                    f"{symbol} sell drop (%)", min_value=1.0, max_value=15.0,
+                    value=4.0, step=.5, key=f"temp_sell_{account_id}_{symbol}",
+                )
+                temporary[symbol] = (float(buy) / 100.0, float(sell) / 100.0)
+            if st.form_submit_button("Save temporary settings"):
+                try:
+                    save_temporary_settings(
+                        project_root, account_id, temporary,
+                        now=datetime.now(_ET), is_new_account=False,
+                    )
+                    st.success("Temporary settings saved for the unresolved symbols and queued together.")
+                    from app.picker.notify import send_account_event_email
+
+                    send_account_event_email(
+                        project_root, account_id, "Manual settings queued",
+                        "The complete manual list was queued with temporary settings for every unresolved stock.",
+                    )
+                    st.rerun()
+                except Exception as exc:  # noqa: BLE001
+                    st.error(f"Temporary settings were not saved: {exc}")
+
+    if account.stock_source == "manual":
+        reports = sorted(paths.ranking_runs_dir.glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+        recommendation = None
+        for report_file in reports:
+            try:
+                candidate = json.loads(report_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not candidate.get("aborted"):
+                recommendation = candidate
+                break
+        if recommendation:
+            st.write("**Automatic picker recommendation · review only**")
+            recommendation_rows = list(recommendation.get("selected") or [])
+            if recommendation_rows:
+                st.dataframe(recommendation_rows, hide_index=True, use_container_width=True)
+            else:
+                st.info("No automatic list is ready from the latest run.")
+            confirmation_key = f"use_picker_confirm_{account_id}"
+            if recommendation_rows and st.button(
+                "Use this picker list", key=f"use_picker_{account_id}"
+            ):
+                st.session_state[confirmation_key] = True
+                held_positions = {}
+                current_active = load_active(paths.active_selection_path)
+                old_symbols = [
+                    row.symbol for row in (current_active.symbols if current_active else [])
+                    if not row.exit_only
+                ]
+                broker = None
+                try:
+                    from app.broker.ibkr import IbkrBroker
+
+                    os.environ["IB_CLIENT_ID"] = str(dashboard_ib_client_id())
+                    broker = IbkrBroker(dry_run=True, account_id=account_id)
+                    try:
+                        positions = broker.get_positions(account_id=account_id)
+                    except TypeError:
+                        positions = broker.get_positions(account_id)
+                    for symbol in old_symbols:
+                        shares = float(positions.get(symbol, 0.0))
+                        if shares > 0:
+                            held_positions[symbol] = {
+                                "shares": shares,
+                                "price": float(broker.get_last_price(symbol) or 0.0),
+                            }
+                except Exception as exc:  # noqa: BLE001 - summary still works without live marks
+                    st.session_state[f"picker_summary_quote_error_{account_id}"] = str(exc)
+                finally:
+                    if broker is not None and hasattr(broker.ib, "disconnect"):
+                        broker.ib.disconnect()
+                st.session_state[f"picker_summary_holdings_{account_id}"] = held_positions
+                st.session_state[f"picker_summary_old_symbols_{account_id}"] = old_symbols
+            if recommendation_rows and st.session_state.get(confirmation_key):
+                from app.picker.confirmation import build_manual_change_summary
+
+                summary_rows = [
+                    {**row, "price": row.get("last_price")}
+                    for row in recommendation_rows
+                ]
+                current_active_for_summary = load_active(paths.active_selection_path)
+                previous_settings = {
+                    row.symbol: {"buy_rise": row.buy_rise, "sell_drop": row.sell_drop}
+                    for row in (current_active_for_summary.symbols if current_active_for_summary else [])
+                    if not row.exit_only
+                }
+                picker_summary = build_manual_change_summary(
+                    current_symbols=st.session_state.get(f"picker_summary_old_symbols_{account_id}", []),
+                    proposed_rows=summary_rows,
+                    budget_usd=budget,
+                    held_positions=st.session_state.get(f"picker_summary_holdings_{account_id}", {}),
+                    previous_settings=previous_settings,
+                    apply_timing=(
+                        "During regular US market hours after confirmation."
+                        if is_us_equity_rth(datetime.now(_ET))
+                        else f"Next regular US market session ({next_rth_open(datetime.now(_ET)).astimezone(_ET):%a %b %d at %I:%M %p ET})."
+                    ),
+                )
+                st.write("**Picker list change summary**")
+                st.write(
+                    f"Kept: {', '.join(picker_summary['kept']) or 'none'} · "
+                    f"Added: {', '.join(picker_summary['added']) or 'none'} · "
+                    f"Removed: {', '.join(picker_summary['removed']) or 'none'}"
+                )
+                st.write("Priority: " + " → ".join(picker_summary["priority"]))
+                if picker_summary["planned_sells"]:
+                    st.caption("Planned sells when this change applies; no order is sent until you confirm:")
+                    st.dataframe([
+                        {"Stock": row["symbol"], "Shares": row["shares"],
+                         "Approx. value (USD)": row["value_usd"]}
+                        for row in picker_summary["planned_sells"]
+                    ], hide_index=True, use_container_width=True)
+                st.dataframe([
+                    {"Priority": index, "Stock": row["symbol"],
+                     "Base whole shares": row["base_shares"],
+                     "Buy bounce": _setting_transition(row["previous_buy_rise"], row["buy_rise"]),
+                     "Sell drop": _setting_transition(row["previous_sell_drop"], row["sell_drop"])}
+                    for index, row in enumerate(picker_summary["settings"], start=1)
+                ], hide_index=True, use_container_width=True)
+                st.write(
+                    "Extra-share pool inside bot budget after planned base shares: "
+                    f"${picker_summary['shared_extra_cash_usd']:,.2f} USD"
+                )
+                st.caption(picker_summary["extra_share_rule"])
+                st.caption("Application: " + picker_summary["apply_timing"])
+                st.caption(picker_summary["order_note"])
+                confirm_col, cancel_col = st.columns(2)
+                if confirm_col.button("Confirm picker list", key=f"use_picker_yes_{account_id}"):
+                    try:
+                        from app.picker.manual import use_picker_recommendation
+
+                        use_picker_recommendation(
+                            project_root, account_id, recommendation_rows,
+                            run_id=str(recommendation.get("run_id") or "latest"),
+                            now=datetime.now(_ET), confirmed=True,
+                        )
+                        st.session_state.pop(confirmation_key, None)
+                        st.success("Automatic source selected. The list is queued for application.")
+                        st.rerun()
+                    except Exception as exc:  # noqa: BLE001
+                        st.error(f"Picker list was not applied: {exc}")
+                if cancel_col.button("Keep manual list", key=f"use_picker_no_{account_id}"):
+                    st.session_state.pop(confirmation_key, None)
+                    st.rerun()
+
+    st.caption(f"Account {account_id} · USD budget ${budget:,.2f}")
+    symbol_key = f"manual_symbols_{account_id}"
+    st.session_state.setdefault(symbol_key, [str(row.get("symbol", "")) for row in saved_rows])
+    detail_by_symbol = {
+        str(row.get("symbol")): row for row in saved_rows if row.get("symbol")
+    }
+
+    query = st.text_input("Search US stocks and ETFs", key=f"manual_search_{account_id}")
+    if st.button("Search IBKR", key=f"manual_search_button_{account_id}"):
+        broker = None
+        try:
+            from app.broker.ibkr import IbkrBroker
+
+            os.environ["IB_CLIENT_ID"] = str(dashboard_ib_client_id())
+            broker = IbkrBroker(dry_run=True, account_id=account_id)
+            matches = broker.search_us_symbols(query)
+            st.session_state[f"manual_search_results_{account_id}"] = matches
+            if not matches:
+                st.warning("IBKR did not find a supported US-listed stock or ETF.")
+        except Exception as exc:  # noqa: BLE001 - report broker search failures in UI
+            st.error(f"IBKR symbol search failed: {exc}")
+        finally:
+            if broker is not None and hasattr(broker.ib, "disconnect"):
+                broker.ib.disconnect()
+
+    matches = st.session_state.get(f"manual_search_results_{account_id}", [])
+    labels = {
+        f"{row['symbol']} — {row['name']} ({row['exchange']})": row
+        for row in matches
+    }
+    for row in matches:
+        detail_by_symbol.setdefault(row["symbol"], row)
+    if labels:
+        chosen_label = st.selectbox(
+            "Search result", list(labels), key=f"manual_result_{account_id}"
+        )
+        if st.button("Add to list", key=f"manual_add_{account_id}"):
+            symbol = labels[chosen_label]["symbol"]
+            current = list(st.session_state[symbol_key])
+            if symbol in current:
+                st.error(f"{symbol} is already in this list.")
+            elif len(current) >= 5:
+                st.error("A manual list can contain up to five stocks or ETFs.")
+            else:
+                st.session_state[symbol_key] = [*current, symbol]
+                detail_by_symbol[symbol] = labels[chosen_label]
+                st.rerun()
+
+    current_for_remove = list(st.session_state[symbol_key])
+    remove_symbols = st.multiselect(
+        "Remove from list", current_for_remove, key=f"manual_remove_{account_id}"
+    )
+    if remove_symbols and st.button("Remove selected", key=f"manual_remove_button_{account_id}"):
+        st.session_state[symbol_key] = [
+            symbol for symbol in current_for_remove if symbol not in set(remove_symbols)
+        ]
+        st.session_state.pop(f"manual_review_result_{account_id}", None)
+        st.rerun()
+
+    st.write("**Manual priority** — drag rows to change which stock gets first use of shared cash.")
+    current_symbols = list(st.session_state[symbol_key])
+    sortable_labels = [
+        f"{symbol} — {detail_by_symbol.get(symbol, {}).get('name', symbol)} "
+        f"({detail_by_symbol.get(symbol, {}).get('exchange', 'US listing')})"
+        for symbol in current_symbols
+    ]
+    try:
+        from streamlit_sortables import sort_items
+
+        ordered_labels = sort_items(sortable_labels, key=f"manual_order_{account_id}")
+        ordered_symbols = [str(label).split(" — ", 1)[0] for label in ordered_labels]
+        st.session_state[symbol_key] = ordered_symbols
+    except ImportError:
+        st.warning("Drag-and-drop ordering is unavailable until streamlit-sortables is installed.")
+        ordered_symbols = current_symbols
+    for priority, symbol in enumerate(ordered_symbols, start=1):
+        st.write(f"{priority}. {symbol}")
+
+    if st.button("Review manual list", key=f"manual_review_{account_id}"):
+        broker = None
+        try:
+            from app.broker.ibkr import IbkrBroker
+
+            os.environ["IB_CLIENT_ID"] = str(dashboard_ib_client_id())
+            broker = IbkrBroker(dry_run=True, account_id=account_id)
+
+            def exact(symbol: str):
+                result = next(
+                    (row for row in broker.search_us_symbols(symbol) if row["symbol"] == symbol),
+                    None,
+                )
+                if result is None:
+                    return None
+                price = broker.get_last_price(symbol)
+                return BrokerSymbol(
+                    symbol=result["symbol"], name=result["name"], exchange=result["exchange"],
+                    security_type=result["security_type"], currency=result["currency"],
+                    last_price=price,
+                )
+
+            checked = validate_manual_list(ordered_symbols, search_exact=exact, budget_usd=budget)
+            preview_report = None
+            held_positions = {}
+            current_active = load_active(paths.active_selection_path)
+            active_symbols = [
+                row.symbol for row in (current_active.symbols if current_active else [])
+                if not row.exit_only
+            ]
+            current_symbols = (
+                [str(row.get("symbol", "")) for row in saved_rows]
+                if account.stock_source == "manual" and saved_rows
+                else active_symbols
+            )
+            if checked.valid:
+                try:
+                    positions = broker.get_positions(account_id=account_id)
+                except TypeError:
+                    positions = broker.get_positions(account_id)
+                for symbol in current_symbols:
+                    shares = float(positions.get(symbol, 0.0))
+                    if shares <= 0:
+                        continue
+                    price = broker.get_last_price(symbol)
+                    held_positions[symbol] = {"shares": shares, "price": float(price or 0.0)}
+
+                # Reordering an unchanged list preserves its existing settings and
+                # does not trigger a fresh optimization.
+                membership_changed = set(current_symbols) != set(ordered_symbols)
+                if membership_changed:
+                    from app.picker.ibkr_bars import IbkrHourlyBarProvider
+                    from app.picker.manual_simulation import run_manual_simulation
+
+                    preview_report = run_manual_simulation(
+                        ordered_symbols, provider=IbkrHourlyBarProvider(broker),
+                        budget_usd=budget, as_of=datetime.now(_ET),
+                    )
+            st.session_state[f"manual_review_result_{account_id}"] = {
+                "valid": checked.valid,
+                "errors": list(checked.errors),
+                "symbols": [
+                    {"symbol": row.symbol, "name": row.name, "exchange": row.exchange,
+                     "price": row.last_price}
+                    for row in checked.symbols
+                ],
+                "current_symbols": current_symbols,
+                "held_positions": held_positions,
+                "simulation_report": preview_report,
+            }
+        except Exception as exc:  # noqa: BLE001
+            st.session_state[f"manual_review_result_{account_id}"] = {
+                "valid": False, "errors": [f"broker_validation_failed:{exc}"], "symbols": []
+            }
+        finally:
+            if broker is not None and hasattr(broker.ib, "disconnect"):
+                broker.ib.disconnect()
+
+    review = st.session_state.get(f"manual_review_result_{account_id}")
+    if review:
+        if review["valid"]:
+            st.success("Every symbol is supported and can receive at least one base share after fees.")
+            from app.picker.confirmation import build_manual_change_summary
+
+            simulation_report = review.get("simulation_report")
+            simulation_rows = {
+                str(row.get("symbol")): row
+                for row in (simulation_report.per_symbol if simulation_report else [])
+            }
+            saved_settings = {str(row.get("symbol")): row for row in saved_rows}
+            proposed_rows = []
+            for row in review["symbols"]:
+                symbol = str(row["symbol"])
+                values = simulation_rows.get(symbol) or saved_settings.get(symbol, {})
+                proposed_rows.append({
+                    **row,
+                    "buy_rise": values.get("buy_rise"),
+                    "sell_drop": values.get("sell_drop"),
+                })
+            now_for_summary = datetime.now(_ET)
+            if is_us_equity_rth(now_for_summary):
+                apply_timing = "During regular US market hours after confirmation."
+            else:
+                next_open = next_rth_open(now_for_summary).astimezone(_ET)
+                apply_timing = f"Next regular US market session ({next_open:%a %b %d at %I:%M %p ET})."
+            summary = build_manual_change_summary(
+                current_symbols=review.get("current_symbols", []),
+                proposed_rows=proposed_rows,
+                budget_usd=budget,
+                held_positions=review.get("held_positions", {}),
+                previous_settings={
+                    str(symbol): {
+                        "buy_rise": row.get("buy_rise"),
+                        "sell_drop": row.get("sell_drop"),
+                    }
+                    for symbol, row in saved_settings.items()
+                },
+                apply_timing=apply_timing,
+            )
+            st.write("**Change summary**")
+            st.write(
+                f"Kept: {', '.join(summary['kept']) or 'none'} · "
+                f"Added: {', '.join(summary['added']) or 'none'} · "
+                f"Removed: {', '.join(summary['removed']) or 'none'}"
+            )
+            st.write("Priority: " + " → ".join(summary["priority"]))
+            if summary["planned_sells"]:
+                st.caption("Planned sells when this change applies; no order is sent until you confirm:")
+                st.dataframe([
+                    {"Stock": row["symbol"], "Shares": row["shares"],
+                     "Latest price (USD)": row["price"],
+                     "Approx. value (USD)": row["value_usd"]}
+                    for row in summary["planned_sells"]
+                ], hide_index=True, use_container_width=True)
+            st.write("**Planned base shares and settings**")
+            st.dataframe([
+                {"Priority": index, "Stock": row["symbol"], "Base whole shares": row["base_shares"],
+                 "Buy bounce": _setting_transition(row["previous_buy_rise"], row["buy_rise"]),
+                 "Sell drop": _setting_transition(row["previous_sell_drop"], row["sell_drop"])}
+                for index, row in enumerate(summary["settings"], start=1)
+            ], hide_index=True, use_container_width=True)
+            st.write(
+                "Extra-share pool inside bot budget after planned base shares: "
+                f"${summary['shared_extra_cash_usd']:,.2f} USD"
+            )
+            st.caption(summary["extra_share_rule"])
+            st.caption("Settings apply: " + summary["apply_timing"])
+            st.caption(summary["order_note"])
+            if simulation_report is not None:
+                if simulation_report.ready and simulation_report.combined is not None:
+                    st.metric("Combined latest-month simulation", f"{simulation_report.combined.return_pct * 100:+.2f}%")
+                else:
+                    st.warning(
+                        "Some settings are not ready yet. The saved active list stays in place "
+                        "until a complete simulation succeeds. Unresolved: "
+                        + ", ".join(simulation_report.unresolved_symbols)
+                    )
+            st.caption("Confirming saves this entire ordered list, switches this account to Manual, and clears its queued automatic change. Cancelling leaves account settings and orders untouched.")
+            if st.button("Confirm and save", key=f"manual_confirm_{account_id}"):
+                broker = None
+                try:
+                    from app.broker.ibkr import IbkrBroker
+
+                    os.environ["IB_CLIENT_ID"] = str(dashboard_ib_client_id())
+                    broker = IbkrBroker(dry_run=True, account_id=account_id)
+
+                    def exact_for_save(symbol: str):
+                        result = next(
+                            (row for row in broker.search_us_symbols(symbol) if row["symbol"] == symbol),
+                            None,
+                        )
+                        if result is None:
+                            return None
+                        return BrokerSymbol(
+                            symbol=result["symbol"], name=result["name"], exchange=result["exchange"],
+                            security_type=result["security_type"], currency=result["currency"],
+                            last_price=broker.get_last_price(symbol),
+                        )
+
+                    outcome = save_confirmed_manual_list(
+                        project_root, account_id, ordered_symbols, search_exact=exact_for_save,
+                        confirmed=True, budget_usd=budget,
+                    )
+                    if outcome.saved and not outcome.simulation_required:
+                        st.success("Priority order saved. Existing settings were kept; no simulation was run.")
+                        st.session_state.pop(f"manual_review_result_{account_id}", None)
+                        st.rerun()
+                    elif outcome.saved:
+                        from app.picker.ibkr_bars import IbkrHourlyBarProvider
+                        from app.picker.manual_simulation import persist_manual_simulation, run_manual_simulation
+                        from app.picker.manual_retry import begin_manual_attempt, finish_manual_attempt
+
+                        try:
+                            attempt_now = datetime.now(_ET)
+                            allowed, bucket, workflow_state = begin_manual_attempt(
+                                paths, now=attempt_now,
+                                is_new_account=account.setup_status != "ready",
+                                immediate=True,
+                            )
+                            if not allowed:
+                                st.warning(f"Manual list saved; simulation will retry later ({bucket}).")
+                            else:
+                                report = review.get("simulation_report")
+                                if report is None:
+                                    report = run_manual_simulation(
+                                        ordered_symbols,
+                                        provider=IbkrHourlyBarProvider(broker),
+                                        budget_usd=budget,
+                                        as_of=attempt_now,
+                                    )
+                                apply_after = (
+                                    attempt_now if is_us_equity_rth(attempt_now)
+                                    else next_rth_open(attempt_now)
+                                )
+                                persist_manual_simulation(
+                                    paths, report, queue_pending=report.ready,
+                                    apply_after=apply_after,
+                                    pending_notes="confirmed manual list",
+                                )
+                                finish_manual_attempt(
+                                    paths, state=workflow_state, ready=report.ready,
+                                    unresolved_symbols=report.unresolved_symbols,
+                                    error="" if report.ready else report.reason,
+                                )
+                                if report.ready:
+                                    st.success(
+                                        f"Manual list saved. Combined result: "
+                                        f"{report.combined.return_pct * 100:+.2f}%. Settings are saved with the list."
+                                    )
+                                    from app.picker.notify import send_account_event_email
+
+                                    send_account_event_email(
+                                        project_root, account_id, "Manual stock list queued",
+                                        f"Stocks: {', '.join(ordered_symbols)}\n"
+                                        f"Combined latest-month result: {report.combined.return_pct * 100:+.2f}%. "
+                                        "It will apply during the next regular US market session.",
+                                    )
+                                    from app.accounts import AccountRegistry, BotAccount
+
+                                    registry = AccountRegistry(project_root / "bot_accounts.json")
+                                    configured = registry.load()
+                                    current = configured.get(account_id)
+                                    if current is not None and current.setup_status != "ready":
+                                        configured[account_id] = BotAccount(
+                                            account_id=current.account_id, alias=current.alias,
+                                            budget_usd=current.budget_usd, stock_source="manual",
+                                            setup_status="ready",
+                                        )
+                                        registry.save(configured)
+                                else:
+                                    st.warning(
+                                        "Manual list saved, but its settings are not ready yet. "
+                                        "The current active list remains in place."
+                                    )
+                        except Exception as exc:  # noqa: BLE001 - retain list and retry on later schedule
+                            st.warning(f"Manual list saved; its simulation needs a retry: {exc}")
+                        st.session_state.pop(f"manual_review_result_{account_id}", None)
+                        st.rerun()
+                    else:
+                        st.error(f"Manual list was not saved: {outcome.reason}")
+                except Exception as exc:  # noqa: BLE001
+                    st.error(f"Manual list save failed: {exc}")
+                finally:
+                    if broker is not None and hasattr(broker.ib, "disconnect"):
+                        broker.ib.disconnect()
+        else:
+            st.error("The entire manual list was rejected: " + "; ".join(review["errors"]))
+        if st.button("Cancel review", key=f"manual_cancel_review_{account_id}"):
+            st.session_state.pop(f"manual_review_result_{account_id}", None)
+            st.rerun()
 
 
 def _fmt_num(value: Any, digits: int = 2) -> Any:
@@ -162,6 +746,30 @@ def _fmt_fx(
     if converted is None:
         return _fmt_money(value, currency=src)
     return _fmt_money(converted, currency=dst)
+
+
+def _allocation_target_usd(
+    status: dict[str, Any],
+    fx_rates: dict[str, float] | None,
+    account_currency: str,
+) -> float | None:
+    """Pending allocation target in USD sizing units, if safely convertible."""
+    plan = status.get("capital_plan")
+    if not isinstance(plan, dict) or plan.get("status") not in {"scheduled", "deferred"}:
+        return None
+    try:
+        amount = float(plan["amount"])
+        currency = str(plan["currency"]).upper()
+    except (KeyError, TypeError, ValueError):
+        return None
+    return _fx_convert(
+        amount,
+        from_currency=currency,
+        to_currency="USD",
+        usd_cad_rate=status.get("usd_cad_rate"),
+        fx_rates=fx_rates,
+        account_currency=account_currency,
+    )
 
 
 def _display_currency_toggle(
@@ -405,6 +1013,21 @@ def _account_next_plan(
 
     if shares > 0:
         bits: list[str] = []
+        if row.get("allocation_pending"):
+            bits.append("Pending allocation rebalance; exact orders set at market open")
+            try:
+                target = float(row["equal_target_usd"]) if row.get("equal_target_usd") is not None else None
+                value = row.get("stock_value", row.get("mkt_value"))
+                value_f = float(value) if value is not None else None
+            except (TypeError, ValueError):
+                target = value_f = None
+            if target is not None and value_f is not None:
+                gap = value_f - target
+                if gap > 1.0:
+                    bits.append(f"over pending equal target ({_money(value_f)} / {_money(target)})")
+                elif gap < -1.0:
+                    bits.append(f"under pending equal target ({_money(value_f)} / {_money(target)})")
+            return " · ".join(bits)
         if row.get("sell_trigger") is not None:
             bits.append(f"Sell at {_money(row.get('sell_trigger'))}")
         bits.append(f"all {_fmt_whole_shares(shares)} sh")
@@ -424,9 +1047,8 @@ def _account_next_plan(
             gap = value_f - target
             if gap < -1.0:
                 bits.append(f"under equal target ({_money(value_f)} / {_money(target)})")
-                sma_bit = _sma20_clause(row, _money)
                 bits.append(
-                    f"top-up via Save & rebalance when above SMA20{sma_bit}"
+                    "top-up via Save & rebalance after the configured bounce"
                 )
             elif gap > 1.0:
                 bits.append(f"over equal target ({_money(value_f)} / {_money(target)})")
@@ -447,28 +1069,9 @@ def _account_next_plan(
         bits.append("no buy-pool room (over budget)")
     elif budget_f is not None:
         bits.append(f"can't afford 1 sh (pool {_money(budget_f)})")
-    if "20-hour average" in reason:
-        bits.append(f"after 20-hour average clears{_sma20_clause(row, _money)}")
-    elif row.get("buy_trigger") is not None:
+    if row.get("buy_trigger") is not None:
         bits.append(f"when ≥ {_money(row.get('buy_trigger'))}")
     return " · ".join(bits) if bits else "—"
-
-
-def _sma20_clause(row: dict[str, Any], money_fmt) -> str:
-    """Suffix like ' (SMA20 138.82 USD; now 136.78 USD)' when values exist."""
-    try:
-        sma_v = float(row["sma20"]) if row.get("sma20") is not None else None
-    except (TypeError, ValueError):
-        sma_v = None
-    try:
-        px = float(row["price"]) if row.get("price") is not None else None
-    except (TypeError, ValueError):
-        px = None
-    if sma_v is None:
-        return ""
-    if px is not None:
-        return f" (SMA20 {money_fmt(sma_v)}; now {money_fmt(px)})"
-    return f" (SMA20 {money_fmt(sma_v)})"
 
 
 def _account_holdings_table(
@@ -951,7 +1554,10 @@ def _rebalance_symbols(
     """Active non-exit_only bot symbols only (never orphan broker holdings)."""
     del money  # holdings must not expand the rebalance universe
     exit_only: set[str] = set()
-    picker_paths = PickerPaths(project_root=live_paths.project_root)
+    picker_paths = PickerPaths(
+        project_root=live_paths.project_root,
+        account_id=live_paths.account_id,
+    )
     active = load_active(picker_paths.active_selection_path)
     ordered: list[str] = []
     seen: set[str] = set()
@@ -987,6 +1593,193 @@ def _rebalance_symbols(
     return ordered
 
 
+def _render_allocation_section(
+    st: Any,
+    money: dict[str, Any],
+    live_paths: LivePaths,
+    *,
+    status: dict[str, Any],
+    display_currency: str,
+    account_currency: str,
+    usd_cad_rate: float | None,
+    fx_rates: dict[str, float] | None,
+) -> None:
+    """The only everyday capital control: set and schedule an equal allocation."""
+    display = str(display_currency or "USD").upper()
+    native = str(account_currency or "CAD").upper()
+    if native in {"", "BASE"}:
+        native = "CAD"
+
+    def shown(value: Any, from_currency: str = "USD") -> str:
+        return _fmt_fx(
+            value,
+            from_currency=from_currency,
+            display_currency=display,
+            usd_cad_rate=usd_cad_rate,
+            fx_rates=fx_rates,
+            account_currency=native,
+        )
+
+    def convert(value: float, source: str, target: str) -> float | None:
+        return _fx_convert(
+            value,
+            from_currency=source,
+            to_currency=target,
+            usd_cad_rate=usd_cad_rate,
+            fx_rates=fx_rates,
+            account_currency=native,
+        )
+
+    plan = status.get("capital_plan") if isinstance(status.get("capital_plan"), dict) else None
+    widget_scope = live_paths.account_id or "legacy"
+
+    def widget_key(name: str) -> str:
+        return f"{name}_{widget_scope}"
+
+    legacy_usd = money.get("trading_budget_usd")
+    target_display: float = 0.0
+    target_label = "No allocation set"
+    if (
+        plan
+        and plan.get("status") in {"scheduled", "running", "deferred", "completed", "partial"}
+        and plan.get("amount") is not None
+        and plan.get("currency")
+    ):
+        source = str(plan.get("currency") or "USD").upper()
+        raw = float(plan.get("amount") or 0.0)
+        target_display = float(convert(raw, source, display) or raw)
+        if plan.get("status") in {"scheduled", "partial", "deferred"}:
+            target_label = f"Scheduled: {raw:,.2f} {source}"
+        else:
+            target_label = f"Current allocation target: {raw:,.2f} {source}"
+    elif isinstance(legacy_usd, (int, float)):
+        target_display = float(convert(float(legacy_usd), "USD", display) or float(legacy_usd))
+        target_label = f"Current allocation target: {shown(legacy_usd)}"
+
+    invested = money.get("invested_usd")
+    symbols = _rebalance_symbols(money, status, live_paths)
+    n = len(symbols)
+    per_sleeve = (target_display / n) if n else 0.0
+    st.subheader("Bot allocation")
+    st.caption(
+        "Set the total amount the bot should keep invested. The bot balances the active "
+        "holdings to equal sleeves at the next US market session using fresh prices and FX."
+    )
+    a, b, c = st.columns(3)
+    a.metric("Target", f"{target_display:,.2f} {display}")
+    b.metric("In stocks", shown(invested))
+    c.metric("Target per holding", f"{per_sleeve:,.2f} {display}" if n else "—")
+    st.caption(f"{target_label} · active holdings: {', '.join(symbols) or '—'}")
+
+    if plan and plan.get("status") in {"scheduled", "partial", "deferred"}:
+        note = str(plan.get("note") or "Will use fresh broker positions and prices at the next open.")
+        if plan.get("status") == "deferred":
+            st.warning(f"Allocation needs review: {note}")
+        elif plan.get("status") == "partial":
+            st.info(f"Allocation is still working: {note}")
+            st.caption("It retries every five minutes during US market hours. Protective sells remain active.")
+        else:
+            st.info(note)
+        if st.button("Cancel allocation", key=widget_key("cancel_capital_plan")):
+            cancel_scheduled_allocation(live_paths)
+            st.rerun()
+        return
+
+    st.markdown("**Change bot allocation**")
+    amount = st.number_input(
+        f"Desired invested amount ({display})",
+        min_value=0.0,
+        max_value=50_000_000.0,
+        value=float(target_display),
+        step=1000.0,
+        format="%.2f",
+        key=widget_key(f"allocation_target_{display}"),
+        help="Zero exits the bot book. A lower amount releases cash while keeping the remaining holdings even.",
+    )
+    preview_key = widget_key(f"allocation_preview_{display}")
+    left, right = st.columns(2)
+    if left.button("Preview allocation", use_container_width=True, key=widget_key("allocation_preview_button")):
+        try:
+            usd_value = convert(float(amount), display, "USD")
+            if usd_value is None or usd_value <= 0 and amount > 0:
+                raise ValueError(f"Cannot convert {display} to USD using current broker FX")
+            os.environ.setdefault("IB_CLIENT_ID", str(dashboard_ib_client_id()))
+            from app.broker.ibkr import IbkrBroker
+
+            broker = IbkrBroker(dry_run=True, account_id=live_paths.account_id)
+            try:
+                st.session_state[preview_key] = preview_rebalance_from_broker(
+                    broker,
+                    symbols=symbols,
+                    budget_usd=float(usd_value or 0.0),
+                    paths=live_paths,
+                )
+                st.session_state[f"{preview_key}_budget"] = float(usd_value or 0.0)
+            finally:
+                ib = getattr(broker, "ib", None)
+                if ib is not None and getattr(ib, "isConnected", lambda: False)():
+                    ib.disconnect()
+        except Exception as exc:
+            st.error(f"Preview failed: {exc}")
+    if right.button("Schedule allocation", use_container_width=True, key=widget_key("schedule_allocation_button")):
+        try:
+            usd_value = convert(float(amount), display, "USD")
+            if usd_value is None or usd_value <= 0 and amount > 0:
+                raise ValueError(f"Cannot convert {display} to USD using current broker FX")
+            st.session_state[widget_key("allocation_confirmation")] = {
+                "amount": float(amount), "currency": display, "budget_usd": float(usd_value or 0.0),
+            }
+        except (ValueError, FileNotFoundError) as exc:
+            st.error(str(exc))
+
+    preview = st.session_state.get(preview_key)
+    if isinstance(preview, dict):
+        st.caption(f"Estimated equal target: {shown(preview.get('target_per_sleeve'))}")
+        orders = list(preview.get("orders") or [])
+        if orders:
+            _show_table(st, _rebalance_order_rows(orders, show_money=shown), "Already at target.")
+        else:
+            st.info("Already at target, or an entry gate currently blocks the required buys.")
+        skipped = list(preview.get("skipped") or [])
+        if skipped:
+            st.caption("Waiting: " + ", ".join(f"{x.get('symbol')} ({x.get('reason')})" for x in skipped))
+
+    confirmation_key = widget_key("allocation_confirmation")
+    allocation_confirmation = st.session_state.get(confirmation_key)
+    if isinstance(allocation_confirmation, dict):
+        proposed_usd = float(allocation_confirmation.get("budget_usd", 0.0))
+        matching = abs(float(st.session_state.get(f"{preview_key}_budget", -1.0)) - proposed_usd) < .01
+        st.warning(
+            f"Confirm changing the bot budget from {target_display:,.2f} {display} "
+            f"to {float(allocation_confirmation['amount']):,.2f} "
+            f"{allocation_confirmation['currency']} (about ${proposed_usd:,.2f} USD). "
+            "This change is queued for the next US market session."
+        )
+        if matching and isinstance(preview, dict):
+            orders = list(preview.get("orders") or [])
+            st.caption(
+                f"Preview: {sum(1 for row in orders if str(row.get('side')).upper() == 'SELL')} sell(s), "
+                f"{sum(1 for row in orders if str(row.get('side')).upper() == 'BUY')} buy(s)."
+            )
+        else:
+            st.info("Preview this exact amount before confirming the allocation.")
+        yes, no = st.columns(2)
+        if yes.button("Confirm and schedule", key=widget_key("allocation_confirm_yes"), disabled=not matching):
+            try:
+                result = schedule_allocation(
+                    live_paths, amount=float(allocation_confirmation["amount"]),
+                    currency=str(allocation_confirmation["currency"]),
+                )
+                st.session_state.pop(confirmation_key, None)
+                st.success(f"Scheduled {result['amount']:,.2f} {result['currency']} for the next US market session.")
+                st.rerun()
+            except (ValueError, FileNotFoundError) as exc:
+                st.error(str(exc))
+        if no.button("Cancel allocation change", key=widget_key("allocation_confirm_no")):
+            st.session_state.pop(confirmation_key, None)
+            st.rerun()
+
+
 def _render_trading_budget_section(
     st: Any,
     money: dict[str, Any],
@@ -998,7 +1791,20 @@ def _render_trading_budget_section(
     usd_cad_rate: float | None = None,
     fx_rates: dict[str, float] | None = None,
 ) -> None:
-    """Bot wallet: what the strategy may deploy (separate from full IBKR equity)."""
+    """Single user-facing allocation workflow; legacy controls remain below unreachable."""
+    _render_allocation_section(
+        st,
+        money,
+        live_paths,
+        status=status or {},
+        display_currency=display_currency,
+        account_currency=account_currency,
+        usd_cad_rate=usd_cad_rate,
+        fx_rates=fx_rates,
+    )
+    return
+
+    # Legacy budget controls retained below temporarily for migration context.
     display = str(display_currency or "USD").upper()
     status = status or {}
     # IBKR ledger rates treat account_currency as 1.0 BASE. Wallet amounts are
@@ -1012,7 +1818,7 @@ def _render_trading_budget_section(
         f"Bot wallet (stored in USD for share sizing; amounts shown in **{display}**). "
         "**Save & rebalance** equalizes each *active* (non-exit-only) sleeve to "
         "**(budget − exit-only invested) ÷ N** "
-        "(sell overweight · buy underweight only above SMA20 · US RTH). "
+        "(sell overweight · buy underweight after a fresh bounce · US RTH). "
         "During hard-rotate flatten, buys are blocked until the book is flat; "
         "any leftover exit-only mark still shrinks deployable targets. "
         "Picker Mondays **force-sell the whole bot book** before buying the new slate. "
@@ -1065,7 +1871,10 @@ def _render_trading_budget_section(
     n_sleeves = len(symbols_live)
     # Exit-only longs (rare during hard-rotate flatten) still haircut deployable.
     exit_only_inv = 0.0
-    picker_paths = PickerPaths(project_root=live_paths.project_root)
+    picker_paths = PickerPaths(
+        project_root=live_paths.project_root,
+        account_id=live_paths.account_id,
+    )
     active_sel = load_active(picker_paths.active_selection_path)
     exit_syms: set[str] = set()
     if active_sel is not None:
@@ -1248,9 +2057,13 @@ def _render_trading_budget_section(
                 ib = getattr(broker, "ib", None)
                 if ib is not None and getattr(ib, "isConnected", lambda: False)():
                     ib.disconnect()
+            st.session_state["remote_rebalance_preview_plan"] = {
+                "budget_usd": usd_val,
+                "plan": plan,
+            }
             st.caption(
                 f"Dry-run target/sleeve {_show(plan.get('target_per_sleeve'))} "
-                "(SMA20 from IBKR hourly bars)."
+                "(20 regular-hours hourly closes seed new-stock entries)."
             )
             orders = list(plan.get("orders") or [])
             if orders:
@@ -1284,40 +2097,11 @@ def _render_trading_budget_section(
     ):
         try:
             usd_val = _from_display(float(new_bud_display))
-            written = set_trading_budget_usd(live_paths, usd_val)
-            st.session_state.pop(input_key, None)
-            os.environ.setdefault("IB_CLIENT_ID", str(dashboard_ib_client_id()))
-            from app.broker.ibkr import IbkrBroker
-
-            broker = IbkrBroker(dry_run=False)
-            try:
-                result = execute_rebalance_to_equal(
-                    broker,
-                    symbols=symbols_live,
-                    budget_usd=written,
-                    dry_run=False,
-                    paths=live_paths,
-                )
-                st.session_state["remote_rebalance_flash"] = {
-                    "level": "success",
-                    "message": (
-                        f"Budget {_show(written)} · target/sleeve "
-                        f"{_show(result.get('target_per_sleeve'))} · "
-                        f"{len(result.get('sells') or [])} sell(s), "
-                        f"{len(result.get('buys') or [])} buy(s)."
-                    ),
-                    "orders": list(result.get("orders") or []),
-                    "skipped": list(result.get("skipped") or []),
-                }
-            finally:
-                ib = getattr(broker, "ib", None)
-                if ib is not None and getattr(ib, "isConnected", lambda: False)():
-                    ib.disconnect()
-            st.rerun()
+            st.session_state["remote_budget_confirmation"] = {
+                "action": "rebalance", "budget_usd": usd_val,
+            }
         except (ValueError, FileNotFoundError, RuntimeError) as exc:
             st.error(str(exc))
-        except Exception as exc:  # noqa: BLE001
-            st.error(f"Save & rebalance failed: {exc}")
 
     if scol.button(
         "Save wallet only",
@@ -1327,18 +2111,86 @@ def _render_trading_budget_section(
     ):
         try:
             usd_val = _from_display(float(new_bud_display))
-            written = set_trading_budget_usd(live_paths, usd_val)
-            st.session_state.pop(input_key, None)
-            st.session_state["remote_rebalance_flash"] = {
-                "level": "success",
-                "message": (
-                    f"Wallet saved: {_show(written)} (stored {written:,.2f} USD). "
-                    "No orders placed."
-                ),
+            st.session_state["remote_budget_confirmation"] = {
+                "action": "wallet", "budget_usd": usd_val,
             }
-            st.rerun()
         except (ValueError, FileNotFoundError) as exc:
             st.error(str(exc))
+
+    budget_confirmation = st.session_state.get("remote_budget_confirmation")
+    if isinstance(budget_confirmation, dict):
+        action = str(budget_confirmation.get("action"))
+        proposed_budget = float(budget_confirmation.get("budget_usd", 0.0))
+        st.warning(
+            f"Confirm changing the bot budget from {_show(bud)} to {_show(proposed_budget)} "
+            f"({proposed_budget:,.2f} USD)."
+        )
+        if action == "wallet":
+            st.caption("This saves the budget only. It places no orders.")
+        elif action == "rebalance":
+            preview = st.session_state.get("remote_rebalance_preview_plan")
+            matching_preview = (
+                isinstance(preview, dict)
+                and abs(float(preview.get("budget_usd", -1)) - proposed_budget) < 0.01
+            )
+            if matching_preview:
+                plan = preview.get("plan") or {}
+                orders = list(plan.get("orders") or [])
+                st.caption(
+                    f"Preview target per stock: {_show(plan.get('target_per_sleeve'))}. "
+                    f"Confirming may place {sum(1 for row in orders if str(row.get('side')).upper() == 'SELL')} sell(s) "
+                    f"and {sum(1 for row in orders if str(row.get('side')).upper() == 'BUY')} buy(s), during US market hours."
+                )
+                if orders:
+                    _show_table(st, _rebalance_order_rows(orders, show_money=_show), "No orders.")
+            else:
+                st.info("Preview this exact budget first. If you change the amount, preview it again.")
+        confirm_col, cancel_col = st.columns(2)
+        can_confirm = action == "wallet" or (
+            action == "rebalance" and matching_preview and can_rebalance
+        )
+        confirm_label = "Confirm and save budget" if action == "wallet" else "Confirm budget and rebalance"
+        if confirm_col.button(confirm_label, key="remote_budget_confirm_yes", disabled=not can_confirm):
+            try:
+                written = set_trading_budget_usd(live_paths, proposed_budget)
+                if action == "wallet":
+                    st.session_state["remote_rebalance_flash"] = {
+                        "level": "success",
+                        "message": f"Wallet saved: {_show(written)} (stored {written:,.2f} USD). No orders placed.",
+                    }
+                else:
+                    os.environ.setdefault("IB_CLIENT_ID", str(dashboard_ib_client_id()))
+                    from app.broker.ibkr import IbkrBroker
+
+                    broker = IbkrBroker(dry_run=False)
+                    try:
+                        result = execute_rebalance_to_equal(
+                            broker, symbols=symbols_live, budget_usd=written,
+                            dry_run=False, paths=live_paths,
+                        )
+                        st.session_state["remote_rebalance_flash"] = {
+                            "level": "success",
+                            "message": (
+                                f"Budget {_show(written)} · target/sleeve "
+                                f"{_show(result.get('target_per_sleeve'))} · "
+                                f"{len(result.get('sells') or [])} sell(s), "
+                                f"{len(result.get('buys') or [])} buy(s)."
+                            ),
+                            "orders": list(result.get("orders") or []),
+                            "skipped": list(result.get("skipped") or []),
+                        }
+                    finally:
+                        ib = getattr(broker, "ib", None)
+                        if ib is not None and getattr(ib, "isConnected", lambda: False)():
+                            ib.disconnect()
+                st.session_state.pop("remote_budget_confirmation", None)
+                st.session_state.pop(input_key, None)
+                st.rerun()
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Budget change failed: {exc}")
+        if cancel_col.button("Cancel budget change", key="remote_budget_confirm_no"):
+            st.session_state.pop("remote_budget_confirmation", None)
+            st.rerun()
 
     with st.expander("Cash out / Reduce to budget", expanded=False):
         book_syms = bot_book_symbols(live_paths)
@@ -1459,14 +2311,19 @@ def _render_live_safety_controls(st: Any, live_paths: LivePaths, status: dict[st
     """Pause/resume, risk ack, and order-cap — not capital sizing."""
     st.subheader("Safety & limits")
     st.caption("Pause trading, acknowledge risk incidents, and per-symbol daily order caps.")
+    widget_scope = live_paths.account_id or "legacy"
+
+    def widget_key(name: str) -> str:
+        return f"{name}_{widget_scope}"
+
     b1, b2, b3 = st.columns(3)
-    if b1.button("Disable trading", use_container_width=True, key="remote_disable"):
+    if b1.button("Disable trading", use_container_width=True, key=widget_key("remote_disable")):
         disable_trading(live_paths)
         st.rerun()
-    if b2.button("Enable trading", use_container_width=True, key="remote_enable"):
+    if b2.button("Enable trading", use_container_width=True, key=widget_key("remote_enable")):
         enable_trading(live_paths)
         st.rerun()
-    if b3.button("Ack risk", use_container_width=True, key="remote_ack"):
+    if b3.button("Ack risk", use_container_width=True, key=widget_key("remote_ack")):
         ack_risk(live_paths)
         st.rerun()
 
@@ -1496,9 +2353,9 @@ def _render_live_safety_controls(st: Any, live_paths: LivePaths, status: dict[st
             max_value=DAILY_ORDER_CAP_MAX,
             value=min(max(current_cap, DAILY_ORDER_CAP_MIN), DAILY_ORDER_CAP_MAX),
             step=1,
-            key="remote_daily_order_cap",
+            key=widget_key("remote_daily_order_cap"),
         )
-        if btn_col.button("Save limit", use_container_width=True, key="remote_save_order_cap"):
+        if btn_col.button("Save limit", use_container_width=True, key=widget_key("remote_save_order_cap")):
             try:
                 written = set_daily_order_cap(live_paths, int(new_cap))
                 st.success(f"Per-symbol daily order cap set to {written}.")
@@ -1607,23 +2464,156 @@ def _render_performance_chart(
     _show_table(st, rows, "No daily points yet.")
 
 
-def render_live_tab(st: Any, project_root: Path | None = None) -> None:
+def render_all_accounts_tab(st: Any, project_root: Path | None = None) -> None:
+    """Show current budgets and setup controls for every managed account."""
     root = project_root or ROOT
-    live_paths = LivePaths(project_root=root)
-    picker_paths = PickerPaths(project_root=root)
+    accounts_status = load_bot_accounts_status(root)
+    st.subheader("All Accounts")
+    if not accounts_status.get("configured"):
+        st.info(accounts_status.get("message") or "No bot accounts configured")
+    else:
+        for account in accounts_status.get("accounts", []):
+            account_id = str(account["account_id"])
+            label = display_account_name(account.get("alias"), account_id)
+            st.write(
+                f"{label} · {account.get('stock_source', 'automatic')} · "
+                f"Current bot budget ${float(account.get('budget_usd', 0)):,.2f} USD · "
+                f"{account.get('setup_status')}"
+            )
+            pending = account.get("pending_allocation")
+            if isinstance(pending, dict):
+                st.caption(
+                    f"Allocation {pending.get('status')}: "
+                    f"{float(pending.get('amount', 0)):,.2f} {pending.get('currency', 'USD')}"
+                )
+            if account.get("stock_source") == "manual":
+                sim_return = account.get("manual_combined_return")
+                result_text = (
+                    f" · combined simulation {float(sim_return) * 100:+.2f}%"
+                    if sim_return is not None
+                    else f" · simulation {account.get('manual_simulation_status') or 'waiting'}"
+                )
+                st.caption(
+                    f"Manual list: {', '.join(account.get('manual_symbols') or []) or '(not saved)'}"
+                    f"{result_text}"
+                )
+
+    with st.expander("Add Bot Account", expanded=False):
+        st.caption("New accounts stay inactive until their first simulation is ready.")
+        if st.button("Find IBKR accounts", key="add_bot_discover"):
+            try:
+                from app.broker.ibkr import IbkrBroker
+
+                discovered = discover_accounts(IbkrBroker(dry_run=True))
+                st.session_state["add_bot_discovered"] = [
+                    {"account_id": row.account_id, "alias": row.alias, "label": row.label}
+                    for row in discovered
+                ]
+            except Exception as exc:  # noqa: BLE001 - show connection failure in UI
+                st.error(f"Could not read IBKR accounts: {exc}")
+        found = st.session_state.get("add_bot_discovered", [])
+        if found:
+            choices = {row["label"]: row for row in found}
+            selected_label = st.selectbox("IBKR account", list(choices), key="add_bot_account")
+            selected = choices[selected_label]
+            dedicated = st.checkbox("This account is dedicated to the bot", key="add_bot_dedicated")
+            budget = st.number_input("USD bot budget", min_value=0.01, step=100.0, key="add_bot_budget")
+            source = st.selectbox("Initial stock source", ["automatic", "manual"], key="add_bot_source")
+            if st.button("Add account", key="add_bot_submit"):
+                try:
+                    from app.broker.ibkr import IbkrBroker
+
+                    result = add_bot_account(
+                        root,
+                        IbkrBroker(dry_run=True, account_id=selected["account_id"]),
+                        account_id=selected["account_id"],
+                        alias=selected["alias"],
+                        dedicated_confirmed=dedicated,
+                        budget_usd=float(budget),
+                        stock_source=source,
+                    )
+                    if result.ok:
+                        st.success(f"Added {selected_label}. Account is inactive until setup finishes.")
+                        st.rerun()
+                    elif result.reason == "account_must_be_empty":
+                        st.error("Clear these positions and cancel these orders first. "
+                                 f"Positions: {', '.join(result.blocking_positions) or 'none'}; "
+                                 f"orders: {', '.join(result.blocking_orders) or 'none'}.")
+                    elif result.reason == "budget_exceeds_available_usd":
+                        st.error(f"Convert or add ${result.additional_usd_required:,.2f} USD, then try again.")
+                    else:
+                        st.error(f"Account setup was rejected: {result.reason}")
+                except Exception as exc:  # noqa: BLE001 - prevent partial UI crash
+                    st.error(f"Account setup failed: {exc}")
+                    from app.picker.notify import send_account_event_email
+
+                    send_account_event_email(
+                        root, selected["account_id"], "IBKR account access safety check failed",
+                        f"The bot could not verify account access or its clean starting state: {exc}",
+                        account_alias=selected.get("alias"),
+                    )
+
+
+def render_live_tab(
+    st: Any,
+    project_root: Path | None = None,
+    *,
+    account_id: str | None = None,
+) -> None:
+    root = project_root or ROOT
+    configured_accounts = AccountRegistry(root / "bot_accounts.json").load()
+    if account_id is None and configured_accounts:
+        account_id = sorted(configured_accounts)[0]
+    if account_id is not None and account_id not in configured_accounts:
+        st.error(f"Bot account {account_id} is not configured.")
+        return
+    live_paths = LivePaths(project_root=root, account_id=account_id)
+    picker_paths = PickerPaths(project_root=root, account_id=account_id)
 
     refresh = _tab_chrome(
         st,
         "IBKR paper / live · account → budget → positions → safety",
-        refresh_key="remote_live_refresh",
+        refresh_key=f"remote_live_refresh_{account_id or 'legacy'}",
     )
-    status = load_live_status(live_paths.state_dir)
+    status = load_live_status(live_paths.state_dir, project_root=root)
+    if account_id is not None:
+        account = configured_accounts[account_id]
+        st.subheader("Stock list")
+        with st.expander(
+            f"{display_account_name(account.alias, account.account_id)} · "
+            f"{account.stock_source.title()} source",
+            expanded=False,
+        ):
+            _render_manual_source_controls(st, root, account)
     # Always overlay IBKR marks so portfolio currency comes from the broker
     # (CAD on Canada paper), not a stale file default of USD.
-    status = _try_ibkr_marks(status)
+    status = _try_ibkr_marks(status, account_id)
     if not refresh and status.get("marks_source") == "files":
         pass  # gateway down — fall back to last saved state
     picker = load_picker_status(picker_paths.state_dir)
+
+    allocation = status.get("allocation")
+    if isinstance(allocation, dict):
+        with st.expander("Base shares and extra-share pool", expanded=False):
+            st.write(
+                "Extra-share pool inside bot budget: "
+                f"${float(allocation.get('extra_cash_pool_usd', 0)):,.2f} USD"
+            )
+            st.caption(
+                "This uses the bot budget currently in effect and updates when a "
+                "scheduled allocation is applied. It is what remains after reserving "
+                "for all base shares and fees. The bot can use it for extra shares only "
+                "after every active stock reaches its base-share target; it does not "
+                "include account cash outside the bot budget."
+            )
+            sleeve_rows = allocation.get("sleeves") or {}
+            for symbol in allocation.get("priority") or sorted(sleeve_rows):
+                sleeve = sleeve_rows.get(symbol) or {}
+                st.write(
+                    f"{symbol}: {int(sleeve.get('base_shares', 0))} base shares, "
+                    f"{int(sleeve.get('extra_shares', 0))} extra shares, "
+                    f"${float(sleeve.get('reserved_cash', 0)):,.2f} reserved"
+                )
 
     st.subheader("Health")
     strip = build_health_strip(
@@ -1635,11 +2625,30 @@ def render_live_tab(st: Any, project_root: Path | None = None) -> None:
         strip,
         marks_source=status.get("marks_source"),
     )
+    position_drift = status.get("position_drift")
+    if isinstance(position_drift, list) and position_drift:
+        st.error(
+            "Trading is paused because the IBKR share count changed without a matching bot fill. "
+            "Review this difference before acknowledging the risk alert and resuming."
+        )
+        drift_rows = []
+        for row in position_drift:
+            if not isinstance(row, dict):
+                continue
+            drift_rows.append({
+                "Symbol": row.get("symbol"),
+                "Saved shares": f"{float(row.get('saved_shares', 0)):,.6f}",
+                "IBKR reported": f"{float(row.get('broker_shares', 0)):,.6f}",
+                "Bot fills": f"{float(row.get('recorded_fill_change', 0)):+,.6f}",
+                "Expected": f"{float(row.get('expected_shares', 0)):,.6f}",
+                "Difference": f"{float(row.get('unexplained_change', 0)):+,.6f}",
+            })
+        if drift_rows:
+            _show_html_table(st, drift_rows)
 
     use_account = bool(status.get("use_account_cash", True))
     last_preview = status.get("last_cycle") or {}
     cycle_reasons: dict[str, str] = {}
-    sma20_by_symbol: dict[str, float] = {}
     if isinstance(last_preview, dict):
         for d in last_preview.get("decisions") or []:
             if not isinstance(d, dict) or not d.get("symbol"):
@@ -1647,16 +2656,12 @@ def render_live_tab(st: Any, project_root: Path | None = None) -> None:
             sym = str(d["symbol"]).upper()
             if d.get("signal_reason"):
                 cycle_reasons[sym] = str(d["signal_reason"])
-            if isinstance(d.get("sma20"), (int, float)) and float(d["sma20"]) > 0:
-                sma20_by_symbol[sym] = float(d["sma20"])
-    # Prefer live IB overlay SMA when marks refresh succeeded.
-    overlay_sma = status.get("sma20_by_symbol")
-    if isinstance(overlay_sma, dict):
-        for k, v in overlay_sma.items():
-            try:
-                sma20_by_symbol[str(k).upper()] = float(v)
-            except (TypeError, ValueError):
-                continue
+    acct_ccy = str(status.get("account_currency") or "CAD").upper()
+    if acct_ccy in {"BASE", ""}:
+        acct_ccy = "CAD"
+    fx = status.get("usd_cad_rate")
+    fx_rate = float(fx) if isinstance(fx, (int, float)) and float(fx) > 0 else None
+    fx_map = status.get("fx_rates") if isinstance(status.get("fx_rates"), dict) else None
     money = live_money_snapshot(
         positions=status.get("positions") or [],
         total_cash=status.get("total_cash"),
@@ -1692,14 +2697,13 @@ def render_live_tab(st: Any, project_root: Path | None = None) -> None:
         orders_today_by_symbol=status.get("orders_today_by_symbol")
         if isinstance(status.get("orders_today_by_symbol"), dict)
         else None,
-        sma20_by_symbol=sma20_by_symbol or None,
+        allocation_target_usd=_allocation_target_usd(status, fx_map, acct_ccy),
+        allocation_pending=bool(
+            isinstance(status.get("capital_plan"), dict)
+            and status["capital_plan"].get("status") in {"scheduled", "deferred"}
+        ),
     )
-    acct_ccy = str(money.get("account_currency") or status.get("account_currency") or "CAD").upper()
-    if acct_ccy in {"BASE", ""}:
-        acct_ccy = "CAD"
-    fx = status.get("usd_cad_rate")
-    fx_rate = float(fx) if isinstance(fx, (int, float)) and float(fx) > 0 else None
-    fx_map = status.get("fx_rates") if isinstance(status.get("fx_rates"), dict) else None
+    acct_ccy = str(money.get("account_currency") or acct_ccy).upper()
 
     # --- Account (IBKR bank) ---
     head_l, head_r = st.columns([2, 1])
@@ -1712,6 +2716,7 @@ def render_live_tab(st: Any, project_root: Path | None = None) -> None:
             account_currency=acct_ccy,
             usd_cad_rate=fx_rate,
             fx_rates=fx_map,
+            key=f"live_display_currency_{account_id or 'legacy'}",
         )
 
     _render_money_hero(st, money, status, display_currency=display_ccy)
@@ -1743,6 +2748,14 @@ def render_live_tab(st: Any, project_root: Path | None = None) -> None:
     st.divider()
     if use_account:
         st.subheader("Positions")
+        position_stamp = status.get("positions_synced_at_utc")
+        age_minutes = status.get("positions_snapshot_age_minutes")
+        if position_stamp and age_minutes is not None and age_minutes <= 15:
+            st.caption(f"Broker position snapshot: {position_stamp} UTC")
+        elif position_stamp:
+            st.warning(f"Broker position snapshot is stale ({age_minutes:.0f} minutes old; {position_stamp} UTC).")
+        else:
+            st.warning("No broker position snapshot time is available; displayed shares may be stale.")
         cap = int(status.get("daily_order_cap") or 5)
         stock_ccy = "USD"
         if fx_rate is not None and display_ccy != stock_ccy:
@@ -1759,6 +2772,13 @@ def render_live_tab(st: Any, project_root: Path | None = None) -> None:
             + f"Orders today capped at **{cap}/symbol** (Safety & limits). "
             "Signal buys use **buy pool**; equal sleeves use **Save & rebalance**."
         )
+        plan = status.get("capital_plan")
+        if isinstance(plan, dict) and plan.get("status") in {"scheduled", "running", "deferred"}:
+            st.caption(
+                "Buy sizes below are estimates using the current bot budget. "
+                "The scheduled allocation will recalculate share amounts with fresh "
+                "prices and FX at the next market open."
+            )
         _show_table(
             st,
             _holdings_table(
@@ -1862,10 +2882,22 @@ def render_paper_tab(st: Any, version: str, project_root: Path | None = None) ->
 
 def render_picker_tab(st: Any, project_root: Path | None = None) -> None:
     root = project_root or ROOT
-    picker_paths = PickerPaths(project_root=root)
+    from app.accounts import AccountRegistry
+
+    accounts = AccountRegistry(root / "bot_accounts.json").load()
+    account_ids = sorted(accounts)
+    selected_account_id = None
+    if account_ids:
+        labels = {
+            display_account_name(accounts[item].alias, item): item
+            for item in account_ids
+        }
+        selected_label = st.selectbox("Picker account", list(labels), key="picker_control_account")
+        selected_account_id = labels[selected_label]
+    picker_paths = PickerPaths(project_root=root, account_id=selected_account_id)
     if _tab_chrome(
         st,
-        "S&P ranking · beat buy-&-hold and made money · rank by strategy profit",
+        "Automatic picker · six-month results, fees, and whole-share budgets",
         refresh_key="remote_picker_refresh",
     ):
         st.rerun()
@@ -1878,9 +2910,9 @@ def render_picker_tab(st: Any, project_root: Path | None = None) -> None:
     st.subheader("Schedule")
     next_rank_label = _fmt_eastern(status.get("next_rank_at_utc"))
     st.info(
-        f"**Next ranking analysis:** {next_rank_label}  \n"
-        "Weekly Saturday midnight Eastern fire; CLI keeps **every other** Saturday "
-        "(skip window ~10 days). Skips email + show under **Last timer outcome**."
+        f"**Next weekly research start:** {next_rank_label}  \n"
+        "The service checks every 15 minutes, retries existing-account work through "
+        "Monday 9:00 AM Eastern, and keeps retrying inactive new accounts until ready."
     )
 
     st.subheader("Queued for Monday")
@@ -1920,7 +2952,7 @@ def render_picker_tab(st: Any, project_root: Path | None = None) -> None:
                     "Status": (
                         "Exit only"
                         if a.get("exit_only")
-                        else ("Awaiting first buy" if a.get("awaiting_first_buy") else "Active")
+                        else ("Entry bounce pending" if a.get("entry_pending") else "Active")
                     ),
                 }
                 for a in active
@@ -1938,11 +2970,8 @@ def render_picker_tab(st: Any, project_root: Path | None = None) -> None:
             f"{_fmt_eastern(last_status.get('at_utc'))} · "
             f"{last_status.get('reason') or last_status.get('run_id') or '—'}"
         )
-        if last_status.get("status") == "skipped":
-            st.warning(
-                "Biweekly skip window — no new pending. "
-                "Force with `PICKER_FORCE=1` / `--force` if you need a ranking now."
-            )
+        if last_status.get("status") == "not_due":
+            st.info("No research was due for this account on this timer check.")
 
     st.subheader("Last ranking run")
     if latest:
@@ -1960,3 +2989,48 @@ def render_picker_tab(st: Any, project_root: Path | None = None) -> None:
             st.caption("No symbols selected in that run.")
     else:
         st.caption("No ranking reports on disk yet.")
+
+
+def render_decision_history_tab(st: Any, project_root: Path | None = None) -> None:
+    """Show the account event records in a searchable, plain table."""
+    from datetime import timedelta
+    from app.audit import load_decision_history
+    from app.accounts import AccountRegistry
+
+    root = project_root or ROOT
+    st.subheader("Decision History")
+    st.caption("A record of meaningful bot actions, including orders and fills.")
+    accounts = AccountRegistry(Path(root) / "bot_accounts.json").load()
+    account_labels = {
+        display_account_name(record.alias, account_id): account_id
+        for account_id, record in accounts.items()
+    }
+    account_options = ["All accounts", *account_labels]
+    selected_account = st.selectbox("Account", account_options, key="history_account")
+    account_id = account_labels.get(selected_account)
+    left, right = st.columns(2)
+    with left:
+        today = datetime.now(_ET).date()
+        try:
+            default_start = today.replace(year=today.year - 2)
+        except ValueError:  # Feb 29 two years earlier -> Feb 28
+            default_start = today.replace(year=today.year - 2, day=28)
+        start = st.date_input("From", value=default_start, key="history_start_2y")
+    with right:
+        end = st.date_input("To", value=datetime.now(_ET).date(), key="history_end")
+    symbol_filter = st.text_input("Stock (optional)", key="history_symbol").strip().upper()
+    rows = load_decision_history(root, account_id=account_id, start_date=start, end_date=end,
+                                 symbol=symbol_filter or None)
+    types = sorted({row["_event"] for row in rows})
+    sources = sorted({str(row["Source"]) for row in rows if row["Source"] != "Unknown"})
+    c1, c2 = st.columns(2)
+    with c1:
+        selected_type = st.selectbox("Decision type", ["All", *types], key="history_type")
+    with c2:
+        selected_source = st.selectbox("Stock source", ["All", *sources], key="history_source")
+    if selected_type != "All":
+        rows = [row for row in rows if row["_event"] == selected_type]
+    if selected_source != "All":
+        rows = [row for row in rows if row["Source"] == selected_source]
+    display = [{key: value for key, value in row.items() if not key.startswith("_")} for row in rows]
+    _show_table(st, display, "No bot actions found for these filters.")

@@ -1,28 +1,22 @@
-"""First-entry trend gate: price must be above the 20-hour SMA."""
+"""First-entry helpers for regular-hours hourly price history."""
 
 from __future__ import annotations
 
 from typing import Sequence
 
 
-def sma(closes: Sequence[float], window: int = 20) -> float | None:
-    """Return SMA of the last ``window`` closes, or None if insufficient bars."""
-    if window < 1:
-        raise ValueError("window must be >= 1")
-    if len(closes) < window:
-        return None
-    tail = [float(x) for x in closes[-window:]]
-    return sum(tail) / float(window)
+def seeded_bounce_entry(
+    closes: Sequence[float], *, price: float, buy_rise: float, window: int = 20
+) -> tuple[bool, float | None, bool]:
+    """Return (history_ready, seed_low, buy_signal) for a new symbol.
 
-
-def allow_first_buy(closes: Sequence[float], price: float | None = None, window: int = 20) -> bool:
-    """True iff price (default: last close) is strictly above SMA``window``.
-
-    Fail closed when there are fewer than ``window`` bars. Used only while
-    ``awaiting_first_buy`` is true on a newly added symbol.
+    Uses the lowest of the latest completed regular-hours hourly closes. A
+    current price already above the seed plus bounce qualifies immediately.
     """
-    avg = sma(closes, window=window)
-    if avg is None:
-        return False
-    px = float(closes[-1]) if price is None else float(price)
-    return px > avg
+    if len(closes) < window:
+        return False, None, False
+    history = [float(value) for value in closes[-window:]]
+    if any(value <= 0 for value in history) or price <= 0:
+        return False, None, False
+    seed_low = min(history)
+    return True, seed_low, float(price) >= seed_low * (1.0 + float(buy_rise))

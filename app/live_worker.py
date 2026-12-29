@@ -12,37 +12,54 @@ import csv
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from app.audit.log import AuditLog
 from app.broker.memory import InMemoryBroker
-from app.fees import default_ibkr_us_stock_schedule
+from app.fees import default_ibkr_us_stock_schedule, estimate_equity_order_fees
 from app.broker.gateway import BrokerGateway
 from app.live.config import bootstrap_live_state, load_live_config, save_live_config
+from app.live.capital_plan import DEFERRED, PARTIAL, PENDING, load_capital_plan
+from app.live.control import execute_scheduled_allocation
 from app.live.executor import execute_intent, flush_pending_queue
 from app.notifier import clear_alert_cooldown, notify_live_event
 from app.live.idempotency import IdempotencyStore
 from app.live.modes import TradingMode, parse_mode
 from app.live.planner import plan_from_signal
 from app.live.queue import PendingIntent, PendingIntentStore
-from app.live.reconcile import LocalSleeveState, reconcile
+from app.live.reconcile import (
+    LocalSleeveState,
+    audited_fill_deltas,
+    reconcile,
+    unexplained_position_changes,
+)
 from app.live.session import is_us_equity_rth
-from app.paths import LivePaths, PickerPaths
+from app.paths import ROOT, LivePaths, PickerPaths
 from app.picker.active import (
     ROTATION_IDLE,
-    clear_awaiting_first_buy,
+    clear_entry_pending,
     load_active,
     prune_exit_only_if_flat,
     prune_flat_exit_only,
-    reconcile_awaiting_first_buy,
+    reconcile_entry_pending,
     save_active,
 )
 from app.picker.apply import maybe_apply_pending
 from app.picker.apply_live import remove_symbol_from_live_config
+from app.picker.pending import load_pending
+from app.picker.soft_change import plan_base_shares
 from app.live.account_nav import upsert_account_nav
+from app.live.allocation import (
+    AllocationStore,
+    all_base_shares_funded,
+    record_normal_sell,
+    sync_allocation_state,
+)
+from app.live.account_runner import run_account
 from app.live.budget import (
+    budget_state,
     effective_buy_pool,
     equal_sleeve_target_usd,
     flat_buy_pool_usd,
@@ -50,7 +67,7 @@ from app.live.budget import (
     unused_budget,
 )
 from app.picker.sizing import resolve_equal_buy_cash_cap
-from app.picker.trend_gate import allow_first_buy, sma
+from app.picker.trend_gate import seeded_bounce_entry
 from app.risk.escalate import RiskController
 from app.strategy import StrategyState, portfolio_value, step_signal
 
@@ -79,21 +96,29 @@ def _orders_today_for_symbol(raw: dict, symbol: str) -> int:
         return 0
 
 
+def _broker_open_order_ids(broker) -> set[str] | None:
+    """Return active broker order IDs, or None when status cannot be checked."""
+    getter = getattr(broker, "get_open_orders", None)
+    if not callable(getter):
+        return None
+    try:
+        rows = getter()
+    except Exception:
+        return None
+    found: set[str] = set()
+    for row in rows or []:
+        if isinstance(row, dict):
+            order_id = row.get("order_id", row.get("orderId", row.get("id")))
+        else:
+            order = getattr(row, "order", None)
+            order_id = getattr(row, "order_id", None) or getattr(order, "orderId", None)
+        if order_id is not None:
+            found.add(str(order_id))
+    return found
+
+
 def _fmt_usd(value: float) -> str:
     return f"${float(value):,.2f}"
-
-
-def _first_buy_gate_reason(price: float, history: list[float]) -> str:
-    avg = sma(history, window=20)
-    if avg is None:
-        return (
-            "First buy waiting: need 20 hourly closes to check the average "
-            f"(have {len(history)})"
-        )
-    return (
-        f"First buy waiting: price {_fmt_usd(price)} is below "
-        f"20-hour average {_fmt_usd(avg)}"
-    )
 
 
 def _zero_buy_qty_reason(*, price: float, cash: float) -> str:
@@ -119,6 +144,18 @@ def _waiting_sell_reason(*, price: float, peak: float, sell_drop: float) -> str:
         f"Holding: sell if at/under {_fmt_usd(trigger)} "
         f"(-{pct:g}% from high {_fmt_usd(peak)}); now {_fmt_usd(price)}"
     )
+
+
+def _completed_bar_age_seconds(now_utc: datetime, bar_ts: str | None) -> float | None:
+    if not bar_ts:
+        return None
+    try:
+        started = datetime.fromisoformat(str(bar_ts).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    return max(0.0, (now_utc - (started + timedelta(hours=1))).total_seconds())
 
 
 def _humanize_signal_reason(
@@ -162,6 +199,79 @@ def _save_state(path: Path, state: dict) -> None:
     path.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
 
+def _position_sync_checkpoint(raw: dict, state_path: Path, now_utc: datetime) -> datetime:
+    """Find when the saved share counts were last checked against IBKR."""
+    saved = raw.get("positions_synced_at_utc")
+    if saved:
+        try:
+            parsed = datetime.fromisoformat(str(saved).replace("Z", "+00:00"))
+            return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+        except ValueError:
+            pass
+    try:
+        return datetime.fromtimestamp(state_path.stat().st_mtime, tz=timezone.utc)
+    except OSError:
+        return now_utc.astimezone(timezone.utc)
+
+
+def _position_drift(
+    audit: AuditLog,
+    checkpoint: datetime,
+    saved_shares: dict[str, float],
+    broker_shares: dict[str, float],
+) -> list[dict[str, float | str]]:
+    deltas = audited_fill_deltas(audit.read_all(), after=checkpoint)
+    return unexplained_position_changes(saved_shares, broker_shares, deltas)
+
+
+def _pause_for_position_drift(
+    paths: LivePaths,
+    risk: RiskController,
+    audit: AuditLog,
+    alerts: dict | None,
+    now_utc: datetime,
+    mismatches: list[dict[str, float | str]],
+) -> None:
+    """Pause the account and record a broker change with no bot fill record."""
+    from app.live.outage import mark_outage
+
+    summary = "; ".join(
+        f"{row['symbol']}: saved {float(row['saved_shares']):g}, "
+        f"IBKR {float(row['broker_shares']):g}, "
+        f"bot fills {float(row['recorded_fill_change']):+g} "
+        f"(expected {float(row['expected_shares']):g})"
+        for row in mismatches
+    )
+    reason = f"IBKR position change has no matching bot fill: {summary}"
+    mark_outage(paths, reason=reason, now=now_utc)
+    _, created = risk.trigger("broker_position_drift", now_utc)
+    risk.disable()
+    audit.append("position_drift", {
+        "positions": mismatches,
+        "decision": "Trading paused until the position change is reviewed",
+        "message": reason,
+    })
+    print(f"position_drift trading_paused {summary}", file=sys.stderr)
+    if created:
+        _safe_notify(
+            "risk_alert",
+            "\n".join([
+                "Trading paused because IBKR reported an unexplained position change.",
+                "",
+                "Share counts",
+                *[f"  {row['symbol']}: saved {float(row['saved_shares']):g}; "
+                  f"IBKR {float(row['broker_shares']):g}; "
+                  f"bot fills {float(row['recorded_fill_change']):+g}; "
+                  f"expected {float(row['expected_shares']):g}"
+                  for row in mismatches],
+                "",
+                "No further orders will be sent. Review the broker position and bot history, "
+                "then acknowledge the risk incident and resume trading.",
+            ]),
+            alerts,
+        )
+
+
 def _append_equity(path: Path, row: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     new_file = not path.exists()
@@ -183,7 +293,23 @@ def run_live_once(
     closes_by_symbol: dict[str, list[float]] | None = None,
 ) -> dict:
     bootstrap_live_state(paths.state_dir)
+    audit.prune()
     config = load_live_config(paths.config_path)
+    previous_symbols = list(config.symbols)
+    previous_settings = {
+        row.symbol: {"buy": row.buy_rise_pct, "sell": row.sell_drop_pct}
+        for row in config.assets
+    }
+    decision_source = "Unknown"
+    if paths.account_id:
+        try:
+            from app.accounts import AccountRegistry
+            registry = AccountRegistry((paths.project_root or Path.cwd()) / "bot_accounts.json")
+            record = registry.load().get(paths.account_id)
+            if record is not None:
+                decision_source = "Manual" if record.stock_source == "manual" else "Automatic"
+        except (OSError, ValueError):
+            pass
     broker = broker if isinstance(broker, BrokerGateway) else BrokerGateway(broker, config.mode)
     stopped_now = risk.tick(now_utc)
     if stopped_now:
@@ -206,8 +332,9 @@ def run_live_once(
     if not risk.trading_enabled or not config.trading_enabled:
         return {"skipped": "trading_disabled"}
 
-    picker_paths = PickerPaths(project_root=paths.project_root)
+    picker_paths = PickerPaths(project_root=paths.project_root, account_id=paths.account_id)
     rth_ok = is_us_equity_rth(now_utc)
+    pending_before_apply = load_pending(picker_paths.pending_selection_path)
     apply_result = maybe_apply_pending(
         picker_paths,
         paths,
@@ -215,44 +342,55 @@ def run_live_once(
         rth_ok=rth_ok,
     )
     if apply_result.applied:
-        _safe_notify(
-            "picker_applied",
-            "\n".join(
-                [
-                    "New picker sleeves — hard rotate started",
-                    "",
-                    "What this means",
-                    "  Weekend ranking was applied to live + paper books.",
-                    "  Bot will SELL the entire current book first.",
-                    "  After flat, it buys the new slate (SMA20 first-buy gate).",
-                    "",
-                    "Details",
-                    f"  Run id: {apply_result.run_id}",
-                    f"  Apply reason: {apply_result.reason}",
-                ]
-            ),
-            config.alerts,
+        # Applying a pending selection writes the live config and active
+        # selection to disk. The config loaded above is the pre-apply snapshot;
+        # use the persisted post-apply config in the audit event.
+        applied_config = load_live_config(paths.config_path)
+        applied_active = load_active(picker_paths.active_selection_path)
+        allocation_symbols = (
+            [row.symbol for row in applied_active.symbols if not row.exit_only]
+            if applied_active is not None
+            else [row.symbol for row in applied_config.assets if row.enabled]
         )
-        config = load_live_config(paths.config_path)
-    elif apply_result.reason.startswith("stale_pending"):
-        _safe_notify(
-            "picker_stale",
-            "\n".join(
-                [
-                    "Pending picker selection was NOT applied",
-                    "",
-                    "What this means",
-                    "  The queued weekend ranking is past its apply window.",
-                    "  Current sleeves stay unchanged until the next successful ranking.",
-                    "",
-                    "Details",
-                    f"  Reason: {apply_result.reason}",
-                    f"  Run id: {apply_result.run_id}",
-                ]
-            ),
-            config.alerts,
+        from app.live.capital_plan import reconcile_capital_plan_symbols
+        superseded_plan, replacement_plan = reconcile_capital_plan_symbols(
+            paths.capital_plan_path, allocation_symbols
         )
+        note = pending_before_apply.notes if pending_before_apply is not None else ""
+        audit.append("picker_applied", {
+            "run_id": apply_result.run_id, "reason": apply_result.reason,
+            "previous_symbols": previous_symbols, "symbols": list(applied_config.symbols),
+            "source": decision_source,
+            "previous_settings": previous_settings,
+            "settings": {row.symbol: {"buy": row.buy_rise_pct, "sell": row.sell_drop_pct}
+                         for row in applied_config.assets},
+            "decision": "Stock list and settings applied",
+            "message": note or "The queued picker result is now active.",
+        })
+        if replacement_plan is not None and superseded_plan is not None:
+            audit.append("capital_plan_reconciled", {
+                "superseded_plan_id": superseded_plan.id,
+                "superseded_status": superseded_plan.status,
+                "previous_symbols": list(superseded_plan.symbols or []),
+                "replacement_plan_id": replacement_plan.id,
+                "symbols": list(replacement_plan.symbols or []),
+                "amount": replacement_plan.amount,
+                "currency": replacement_plan.currency,
+                "status": replacement_plan.status,
+            })
+        from app.picker.notify import manual_pending_apply_requires_email
 
+        if paths.account_id and manual_pending_apply_requires_email(note):
+            from app.picker.notify import send_account_event_email
+            try:
+                send_account_event_email(
+                    paths.project_root or Path.cwd(), paths.account_id,
+                    "Manual bot change applied",
+                    f"Run id: {apply_result.run_id}\nApply reason: {apply_result.reason}",
+                )
+            except Exception as exc:  # noqa: BLE001 - email trouble must not interrupt worker
+                print(f"manual_apply_email_failed account={paths.account_id} error={exc}")
+        config = load_live_config(paths.config_path)
     active = load_active(picker_paths.active_selection_path)
     active_flags = {row.symbol: row for row in (active.symbols if active else [])}
     flattening = bool(active is not None and active.is_flattening)
@@ -268,35 +406,169 @@ def run_live_once(
     if not isinstance(raw.get("orders_today_by_symbol"), dict):
         raw["orders_today_by_symbol"] = {}
     assets = raw.setdefault("assets", {})
+    position_checkpoint = _position_sync_checkpoint(raw, paths.state_path, now_utc)
+    saved_shares = {
+        str(symbol).upper(): float(row.get("shares", 0.0) or 0.0)
+        for symbol, row in assets.items()
+        if isinstance(row, dict)
+    }
     local = LocalSleeveState(
         cash=float(raw.get("cash_usd", config.total_cash)),
         shares={symbol: float(assets.get(symbol, {}).get("shares", 0.0)) for symbol in config.symbols},
     )
     report = reconcile(local, broker)
+    initial_position_drift = _position_drift(
+        audit, position_checkpoint, saved_shares, report.broker_positions
+    )
+    if initial_position_drift:
+        _pause_for_position_drift(
+            paths, risk, audit, config.alerts, now_utc, initial_position_drift
+        )
+        return {
+            "actions": ["position_drift_detected"],
+            "mode": config.mode.value,
+            "decisions": [],
+            "rth_ok": is_us_equity_rth(now_utc),
+            "skipped": "unexplained_position_drift",
+            "position_drift": initial_position_drift,
+            "trading_enabled": False,
+        }
     raw["cash_usd"] = report.corrected.cash
 
     fee_schedule = default_ibkr_us_stock_schedule()
     snapshot = broker.get_account_snapshot()
+    # Seed the USD wallet before allocation targets are calculated on the
+    # first worker cycle; otherwise first-run base targets are incorrectly 0.
+    if config.use_account_cash and config.trading_budget_usd is None:
+        seed = max(0.0, float(snapshot.spendable_usd))
+        if seed > 0:
+            config.trading_budget_usd = seed
+            save_live_config(paths.config_path, config)
+            print(f"seeded trading_budget_usd={seed:.2f} from spendable_usd")
     actions: list[str] = []
     decisions: list[dict] = []
     idem = IdempotencyStore(paths.idempotency_path)
     queue = PendingIntentStore(paths.queue_path)
     active_dirty = False
+    open_order_ids = _broker_open_order_ids(broker)
 
-    # Stale awaiting_first_buy: already long at broker → treat as entered.
+    # Stale entry marker: already long at broker → treat as entered.
     # Skip during hard-rotate flatten — kept names are still long until sold.
     broker_pos = broker.get_positions()
     share_map = {
         str(k).upper(): float(v)
         for k, v in {**report.corrected.shares, **broker_pos}.items()
     }
-    if (
-        active is not None
-        and not flattening
-        and reconcile_awaiting_first_buy(active, share_map)
-    ):
-        active_dirty = True
-        active_flags = {row.symbol: row for row in active.symbols}
+    rotation_starting_symbols = (
+        {
+            str(symbol).upper()
+            for symbol in config.symbols
+            if float(share_map.get(str(symbol).upper(), 0.0) or 0.0) > 1e-9
+        }
+        if flattening
+        else set()
+    )
+    allocation_symbols = [
+        str(symbol).upper()
+        for symbol in config.symbols
+        if not (active_flags.get(str(symbol).upper()) and active_flags[str(symbol).upper()].exit_only)
+    ]
+    allocation_signature = {
+        "symbols": allocation_symbols,
+        "budget_usd": config.trading_budget_usd,
+    }
+    previous_signature = raw.get("allocation_signature")
+    needs_allocation_change = bool(raw.get("allocation_change_pending")) or (
+        isinstance(previous_signature, dict) and previous_signature != allocation_signature
+    ) or (previous_signature is None and bool(config.symbols))
+    if needs_allocation_change:
+        mark_prices = {str(k).upper(): float(v) for k, v in price_by_symbol.items()}
+        price_book = getattr(broker, "inner", broker)
+        for key, value in (getattr(price_book, "last_prices", {}) or {}).items():
+            mark_prices.setdefault(str(key).upper(), float(value))
+        live_positions = {str(k).upper(): float(v) for k, v in broker_pos.items()}
+        invested = invested_usd(live_positions, mark_prices)
+        effective_budget = budget_state(
+            float(config.trading_budget_usd or config.total_cash),
+            cash_usd=float(snapshot.spendable_usd),
+            invested_usd=invested,
+        ).effective_usd
+        active_symbols = [
+            str(symbol).upper()
+            for symbol in config.symbols
+            if not (active_flags.get(str(symbol).upper()) and active_flags[str(symbol).upper()].exit_only)
+        ]
+        exit_symbols = [
+            str(symbol).upper()
+            for symbol in config.symbols
+            if active_flags.get(str(symbol).upper()) and active_flags[str(symbol).upper()].exit_only
+        ]
+        base_plan = plan_base_shares(
+            config.symbols,
+            live_positions,
+            mark_prices,
+            effective_budget,
+            exit_only_symbols=exit_symbols,
+            entry_pending_symbols=[
+                symbol for symbol, flags in active_flags.items() if flags.entry_pending
+            ],
+            fee_schedule=fee_schedule,
+        )
+        allocation_change_ready = True
+        for symbol in config.symbols:
+            key = str(symbol).upper()
+            row = assets.setdefault(key, {})
+            if row.get("rebalance_signature") == allocation_signature:
+                continue
+            held = float(live_positions.get(key, 0.0) or 0.0)
+            if key not in exit_symbols and key not in mark_prices:
+                allocation_change_ready = False
+                continue
+            if key not in exit_symbols and float(mark_prices.get(key, 0.0) or 0.0) <= 0:
+                allocation_change_ready = False
+                continue
+            row["base_target_shares"] = int(base_plan.base_shares.get(key, 0))
+            row["required_sell_qty"] = float(base_plan.required_sell_shares.get(key, 0.0))
+            flags = active_flags.get(key)
+            if key in base_plan.topup_shares and held > 0 and not (flags and flags.exit_only):
+                px = float(mark_prices.get(key, 0.0) or 0.0)
+                if px > 0:
+                    row["topup_pending"] = True
+                    row["topup_trough"] = px
+            else:
+                row["topup_pending"] = False
+                row["topup_trough"] = None
+            row["rebalance_signature"] = allocation_signature
+        if allocation_change_ready:
+            raw["allocation_change_pending"] = False
+    required_sells_pending = any(
+        float((assets.get(str(symbol).upper()) or {}).get("required_sell_qty") or 0.0) > 1e-9
+        for symbol in config.symbols
+    )
+    if active is not None and not flattening:
+        entries_with_existing_shares = {
+            row.symbol
+            for row in active.symbols
+            if row.entry_pending and float(share_map.get(row.symbol, 0.0) or 0.0) > 1e-9
+        }
+        if reconcile_entry_pending(active, share_map):
+            active_dirty = True
+            # Recover safely if the worker stopped after IBKR filled an entry
+            # but before this process saved the new top-up marker.
+            for symbol in entries_with_existing_shares:
+                row = assets.setdefault(symbol, {})
+                held = float(share_map.get(symbol, 0.0) or 0.0)
+                target = max(0, int(row.get("base_target_shares") or 0))
+                if target > held:
+                    row["topup_pending"] = True
+                    if not float(row.get("topup_trough") or 0.0):
+                        seed = float(
+                            price_by_symbol.get(symbol)
+                            or row.get("last_price")
+                            or 0.0
+                        )
+                        row["topup_trough"] = seed if seed > 0 else None
+            active_flags = {row.symbol: row for row in active.symbols}
 
     # Flat exit-only orphans: IBKR omits zero positions, so per-symbol prune
     # never sees them. Sweep all exit_only names; missing shares ⇒ 0.
@@ -315,7 +587,7 @@ def run_live_once(
             config = load_live_config(paths.config_path) if paths.config_path.exists() else config
 
     # If hard-rotate apply found an already-flat book, leave flattening now so
-    # this same cycle can SMA-gate first buys (don't burn a cycle waiting).
+    # this same cycle can check the seeded bounce entry.
     if active is not None and flattening:
         still_long = any(
             float(share_map.get(str(sym).upper(), 0.0) or 0.0) > 1e-9
@@ -338,21 +610,82 @@ def run_live_once(
             print("hard_rotate: already flat at apply — entering new slate this cycle")
 
     # Flush parked outside-RTH intents once the session is open.
-    if rth_ok:
+    capital_plan = load_capital_plan(paths.capital_plan_path)
+    capital_pending = bool(capital_plan and capital_plan.status in {PENDING, PARTIAL, DEFERRED})
+    capital_ready = bool(capital_plan and capital_plan.status in {PENDING, PARTIAL})
+    capital_action_ran = False
+    if capital_ready and rth_ok and not flattening:
+        # A capital plan supersedes signal quantities prepared before the user
+        # changed allocation. Re-plan fresh, then let ordinary signals resume
+        # on a later worker cycle.
+        old_intents = queue.drop_side("BUY")
+        if old_intents:
+            for row in old_intents:
+                audit.append(
+                    "queue_dropped",
+                    {"symbol": row.symbol, "side": row.side, "bar_ts": row.bar_ts, "reason": "capital_plan"},
+                )
+        allocation = execute_scheduled_allocation(broker, paths=paths, now=now_utc)
+        allocation_status = (allocation or {}).get("status")
+        capital_action_ran = bool(
+            allocation is not None
+            and (allocation_status != PARTIAL or (allocation or {}).get("orders"))
+        )
+        actions.append(f"allocation:{(allocation or {}).get('status', 'unknown')}")
+        audit.append(
+            "capital_plan_result",
+            {
+                "status": (allocation or {}).get("status"),
+                "budget_usd": (allocation or {}).get("budget_usd"),
+                "error": (allocation or {}).get("error"),
+            },
+        )
+        report = reconcile(
+            LocalSleeveState(
+                cash=float(broker.get_account_snapshot().cash_usd),
+                shares={symbol: float(broker.get_positions().get(symbol, 0.0)) for symbol in config.symbols},
+            ),
+            broker,
+        )
+        raw["cash_usd"] = report.corrected.cash
+        snapshot = broker.get_account_snapshot()
+        config = load_live_config(paths.config_path)
+        capital_plan = load_capital_plan(paths.capital_plan_path)
+        capital_pending = bool(capital_plan and capital_plan.status in {PENDING, PARTIAL, DEFERRED})
+
+    # A hard picker rotation has priority: its sell orders may still run while
+    # an allocation plan waits for the new stable slate.
+    if rth_ok and (flattening or not capital_action_ran):
 
         def _queue_gate(row: PendingIntent) -> str | None:
             if flattening and row.side == "BUY":
                 return "hard_rotate_flattening"
+            if required_sells_pending and row.side == "BUY":
+                return "required_sells_pending"
+            if capital_pending and row.side == "BUY":
+                return "capital_allocation_pending"
             flags = active_flags.get(row.symbol) or active_flags.get(str(row.symbol).upper())
             if row.side == "BUY" and flags is not None and flags.exit_only:
                 return "exit_only"
-            if row.side == "BUY" and flags is not None and flags.awaiting_first_buy:
+            if row.side == "BUY" and flags is not None and flags.entry_pending:
                 history = closes_by_symbol.get(row.symbol) or closes_by_symbol.get(
                     str(row.symbol).upper()
                 ) or []
                 px = float(price_by_symbol.get(row.symbol) or price_by_symbol.get(str(row.symbol).upper()) or 0.0)
-                if px <= 0 or not allow_first_buy(history, price=px):
-                    return "sma20_gate"
+                ready, seed_low, qualifies = seeded_bounce_entry(
+                    history, price=px,
+                    # Active picker settings are fractions (e.g. 0.01 = 1%).
+                    buy_rise=float(flags.buy_rise if flags else 0.02),
+                )
+                if px <= 0 or not ready or not qualifies:
+                    return "entry_history_pending"
+            saved_row = assets.get(row.symbol) or assets.get(str(row.symbol).upper()) or {}
+            if row.side == "BUY" and saved_row.get("topup_pending"):
+                px = float(price_by_symbol.get(row.symbol) or 0.0)
+                trough = float(saved_row.get("topup_trough") or px)
+                bounce = float(flags.buy_rise if flags else 0.02)
+                if px <= 0 or px < trough * (1.0 + bounce):
+                    return "base_topup_bounce_waiting"
             return None
 
         flushed = flush_pending_queue(
@@ -380,13 +713,68 @@ def run_live_once(
             raw["cash_usd"] = report.corrected.cash
             snapshot = broker.get_account_snapshot()
 
-    # Seed trading budget once from spendable USD (wallet); never auto-track equity.
-    if config.use_account_cash and config.trading_budget_usd is None:
-        seed = max(0.0, float(snapshot.spendable_usd))
-        if seed > 0:
-            config.trading_budget_usd = seed
-            save_live_config(paths.config_path, config)
-            print(f"seeded trading_budget_usd={seed:.2f} from spendable_usd")
+    # Persist the Base sleeves and one shared Extra pool for this account.
+    allocation_store = AllocationStore(paths.allocation_path)
+    prior_allocation = allocation_store.load()
+    allocation_positions = {
+        str(key).upper(): float(value or 0.0) for key, value in broker.get_positions().items()
+    }
+    allocation_prices = {str(key).upper(): float(value) for key, value in price_by_symbol.items()}
+    allocation_invested = invested_usd(allocation_positions, allocation_prices)
+    allocation_budget = budget_state(
+        float(config.trading_budget_usd or config.total_cash),
+        cash_usd=float(snapshot.spendable_usd), invested_usd=allocation_invested,
+    ).effective_usd
+    allocation_targets = {
+        str(symbol).upper(): max(0, int((assets.get(str(symbol).upper()) or {}).get("base_target_shares") or 0))
+        for symbol in config.symbols
+        if not (active_flags.get(str(symbol).upper()) and active_flags[str(symbol).upper()].exit_only)
+    }
+    allocation_priority = [
+        str(symbol).upper() for symbol in config.symbols
+        if str(symbol).upper() in allocation_targets
+    ]
+    base_funding_complete = all_base_shares_funded(
+        allocation_priority, allocation_targets, allocation_positions
+    )
+    allocation_state = sync_allocation_state(
+        priority=allocation_priority, targets=allocation_targets,
+        positions=allocation_positions, prices=allocation_prices,
+        cash_usd=float(snapshot.spendable_usd), budget_usd=allocation_budget,
+        existing=prior_allocation if not needs_allocation_change else None,
+        schedule=fee_schedule,
+    )
+    allocation_store.save(allocation_state)
+    extra_bounce_signals: dict[str, bool] = {}
+    for symbol in allocation_priority:
+        row = assets.setdefault(symbol, {})
+        px = float(allocation_prices.get(symbol, 0.0) or 0.0)
+        held = float(allocation_positions.get(symbol, 0.0) or 0.0)
+        target = allocation_targets.get(symbol, 0)
+        flags = active_flags.get(symbol)
+        eligible = (
+            base_funding_complete and px > 0 and target > 0 and held + 1e-9 >= target
+            and not (flags and (flags.exit_only or flags.entry_pending))
+            and float(row.get("required_sell_qty") or 0.0) <= 1e-9
+        )
+        if not eligible:
+            extra_bounce_signals[symbol] = False
+            continue
+        low = float(row.get("extra_trough") or px)
+        low = min(low, px)
+        row["extra_trough"] = low
+        buy_rise = float(flags.buy_rise if flags else 0.02)
+        extra_bounce_signals[symbol] = px >= low * (1.0 + buy_rise)
+    extra_buy_symbol = None
+    if not flattening and not capital_pending and not required_sells_pending:
+        for symbol in allocation_state.priority:
+            if not extra_bounce_signals.get(symbol, False):
+                continue
+            px = float(allocation_prices.get(symbol, 0.0) or 0.0)
+            cost = px + estimate_equity_order_fees("BUY", 1, px, fee_schedule)["total"] if px > 0 else float("inf")
+            if cost <= allocation_state.extra_cash_pool_usd + 1e-9:
+                extra_buy_symbol = symbol
+                break
 
     n_active = sum(1 for row in (active.symbols if active else []) if not row.exit_only) or len(
         [a for a in config.assets if a.enabled]
@@ -414,8 +802,56 @@ def run_live_once(
         )
         # Fresh broker read each symbol — reconcile snapshot can lag mid-cycle fills.
         live_positions = broker.get_positions()
+        observed_drift = _position_drift(
+            audit, position_checkpoint, saved_shares, live_positions
+        )
+        if observed_drift:
+            _pause_for_position_drift(
+                paths, risk, audit, config.alerts, now_utc, observed_drift
+            )
+            actions.append("position_drift_detected")
+            mismatch = observed_drift[0]
+            decisions.append({
+                "symbol": str(mismatch["symbol"]),
+                "signal": None,
+                "signal_reason": "Trading paused: IBKR share count does not match saved shares and recorded bot fills",
+                "plan": "position review required",
+                "action": None,
+                "shares": float(mismatch["broker_shares"]),
+                "gate": "broker_position_drift",
+            })
+            return {
+                "actions": actions,
+                "mode": config.mode.value,
+                "decisions": decisions,
+                "rth_ok": rth_ok,
+                "skipped": "unexplained_position_drift",
+                "position_drift": observed_drift,
+                "trading_enabled": False,
+                "cash_usd": raw.get("cash_usd"),
+                "trading_budget_usd": raw.get("trading_budget_usd"),
+                "orders_today": int(raw.get("orders_today") or 0),
+                "orders_today_by_symbol": raw.get("orders_today_by_symbol") or {},
+                "daily_order_cap": _daily_order_cap(config),
+            }
         broker_shares = float(live_positions.get(symbol, report.corrected.shares.get(symbol, 0.0)))
         exit_pending = bool(stored.get("exit_pending"))
+        required_sell_qty = max(0.0, float(stored.get("required_sell_qty") or 0.0))
+        required_sell_order_id = stored.get("required_sell_order_id")
+        if required_sell_qty > 1e-9:
+            target_shares = max(0.0, float(stored.get("base_target_shares") or 0.0))
+            required_sell_qty = max(0.0, broker_shares - target_shares)
+            stored["required_sell_qty"] = required_sell_qty
+        required_sell_open = bool(
+            required_sell_qty > 1e-9
+            and required_sell_order_id is not None
+            and (open_order_ids is None or str(required_sell_order_id) in open_order_ids)
+        )
+        if required_sell_order_id is not None and not required_sell_open:
+            stored.pop("required_sell_order_id", None)
+            target_shares = max(0.0, float(stored.get("base_target_shares") or 0.0))
+            required_sell_qty = max(0.0, broker_shares - target_shares)
+            stored["required_sell_qty"] = required_sell_qty
         if broker_shares < -1e-9:
             assets[symbol] = {
                 **stored,
@@ -479,6 +915,22 @@ def run_live_once(
             )
         elif flattening:
             signal, signal_reason = None, "Hard rotate — waiting for book to go flat"
+        elif required_sell_open:
+            signal, signal_reason = None, "Required rebalance sell is still open at the broker"
+        elif required_sell_qty > 1e-9 and broker_shares > 1e-9:
+            protective_probe = StrategyState(
+                cash=before.cash, shares=broker_shares,
+                peak=before.peak, trough=before.trough,
+            )
+            protective_signal, protective_reason = step_signal(
+                protective_probe, price,
+                asset.buy_rise_pct / 100.0,
+                asset.sell_drop_pct / 100.0,
+            )
+            if protective_signal == "SELL":
+                signal, signal_reason, probe = protective_signal, protective_reason, protective_probe
+            else:
+                signal, signal_reason = "SELL", "Required sell to reach the new base allocation"
         elif exit_pending and broker_shares > 1e-9:
             signal, signal_reason = "SELL", "Exit pending — selling remaining broker shares"
             probe = StrategyState(cash=before.cash, shares=broker_shares, peak=before.peak, trough=before.trough)
@@ -489,19 +941,47 @@ def run_live_once(
                 asset.buy_rise_pct / 100.0,
                 asset.sell_drop_pct / 100.0,
             )
-            signal_reason = _humanize_signal_reason(
-                signal,
-                price=price,
-                trough_before=trough_before,
-                peak_before=peak_before,
-                fallback=signal_reason,
-                shares=before.shares,
-                buy_rise=asset.buy_rise_pct / 100.0,
-                sell_drop=asset.sell_drop_pct / 100.0,
-                trough_now=None if probe.trough is None else float(probe.trough),
-                peak_now=None if probe.peak is None else float(probe.peak),
-            )
+        # A new position may only be evaluated against a completed hourly bar
+        # that starts after its first fill. This excludes stale/pre-entry bars
+        # and the hour containing the fill.
+        first_fill_at = stored.get("first_entry_filled_at")
+        decision_bar = bar_ts_by_symbol.get(symbol)
+        if signal == "SELL" and first_fill_at and decision_bar:
+            try:
+                fill_dt = datetime.fromisoformat(str(first_fill_at).replace("Z", "+00:00"))
+                bar_dt = datetime.fromisoformat(str(decision_bar).replace("Z", "+00:00"))
+                if fill_dt.tzinfo is None:
+                    fill_dt = fill_dt.replace(tzinfo=timezone.utc)
+                if bar_dt.tzinfo is None:
+                    bar_dt = bar_dt.replace(tzinfo=timezone.utc)
+                if bar_dt <= fill_dt:
+                    signal = None
+                    signal_reason = "First-entry trailing sell waits for a completed post-entry bar"
+                    probe = StrategyState(
+                        cash=before.cash, shares=before.shares,
+                        peak=before.peak, trough=before.trough,
+                    )
+            except ValueError:
+                signal = None
+                signal_reason = "First-entry trailing sell waits for a timestamped bar"
+                probe = StrategyState(
+                    cash=before.cash, shares=before.shares,
+                    peak=before.peak, trough=before.trough,
+                )
+        if capital_action_ran and not flattening:
+            # Do not combine ordinary peak/trough orders with allocation
+            # orders that were submitted in this same worker cycle.
+            signal = None
+            signal_reason = "Capital allocation plan controls orders this cycle"
+        elif capital_pending and not flattening and signal == "BUY":
+            # An active allocation owns buy sizing. Protective strategy sells
+            # remain available while allocation waits for a bounce or cash.
+            signal = None
+            signal_reason = "Allocation active — ordinary buys paused"
         flags = active_flags.get(symbol)
+        first_entry_buy = bool(
+            flags is not None and flags.entry_pending and broker_shares <= 1e-9
+        )
         gate_reason = None
         if signal == "BUY" and flattening:
             signal = None
@@ -511,16 +991,61 @@ def run_live_once(
             signal = None
             gate_reason = "exit_pending"
             signal_reason = "Exit pending — buys blocked until flat"
+        if signal == "BUY" and required_sells_pending:
+            signal = None
+            gate_reason = "required_sells_pending"
+            signal_reason = "Rebalance sells must complete before related buys"
         if signal == "BUY" and flags is not None and flags.exit_only:
             signal = None
             gate_reason = "exit_only"
             signal_reason = "Dropped from picker — sells only; buys blocked"
-        elif signal == "BUY" and flags is not None and flags.awaiting_first_buy:
+        elif flags is not None and flags.entry_pending and broker_shares <= 1e-9:
             history = closes_by_symbol.get(symbol) or []
-            if not allow_first_buy(history, price=price):
+            ready, seed_low, qualifies = seeded_bounce_entry(
+                # Active picker settings are fractions (e.g. 0.01 = 1%).
+                history, price=price, buy_rise=float(flags.buy_rise)
+            )
+            if not ready:
                 signal = None
-                gate_reason = "sma20_gate"
-                signal_reason = _first_buy_gate_reason(price, history)
+                gate_reason = "entry_history_pending"
+                signal_reason = f"Entry waiting: need 20 regular-hours hourly closes (have {len(history)})"
+            else:
+                # Seed the new sleeve at the lowest completed hourly close.
+                probe.trough = min(float(probe.trough), seed_low) if probe.trough else seed_low
+                if qualifies:
+                    signal = "BUY"
+                    signal_reason = f"Entry bounce reached from 20-hour low ${seed_low:.2f}"
+                else:
+                    signal = None
+                    gate_reason = "entry_bounce_waiting"
+                    signal_reason = f"Entry waiting for bounce from 20-hour low ${seed_low:.2f}"
+        if stored.get("topup_pending") and broker_shares > 0 and signal != "SELL":
+            target_shares = max(0.0, float(stored.get("base_target_shares") or 0.0))
+            if broker_shares >= target_shares - 1e-9:
+                stored["topup_pending"] = False
+                stored["topup_trough"] = None
+            else:
+                topup_trough = min(float(stored.get("topup_trough") or price), price)
+                stored["topup_trough"] = topup_trough
+                if price >= topup_trough * (1.0 + float(asset.buy_rise_pct) / 100.0):
+                    signal = "BUY"
+                    gate_reason = None
+                    signal_reason = f"Base top-up bounce reached from ${topup_trough:.2f}"
+                else:
+                    signal = None
+                    gate_reason = "base_topup_bounce_waiting"
+                    signal_reason = f"Base top-up waiting for bounce from ${topup_trough:.2f}"
+        extra_buy_order = False
+        if signal is None and symbol == extra_buy_symbol and gate_reason is None:
+            signal = "BUY"
+            extra_buy_order = True
+            signal_reason = f"Extra-pool bounce reached from ${float(stored.get('extra_trough') or price):.2f}"
+        # This is the final BUY gate. Entry, top-up, and extra-pool logic above
+        # may propose a buy, but none may override an unresolved allocation.
+        if capital_pending and not flattening and signal == "BUY":
+            signal = None
+            gate_reason = "capital_plan_pending"
+            signal_reason = "Allocation plan pending or deferred — ordinary buys paused"
         if gate_reason is not None:
             # Discard probe fill; keep cash sleeve and update trough only.
             trough = before.trough
@@ -534,6 +1059,7 @@ def run_live_once(
             )
 
         buy_cap = None
+        buy_sizing_context = None
         allow_frac = bool(
             config.allow_fractional_default and broker.supports_fractional(symbol)
         )
@@ -551,6 +1077,12 @@ def run_live_once(
                     for k, v in (price_book.last_prices or {}).items():
                         marks.setdefault(k, float(v))
                 invested = invested_usd(live_pos, marks)
+                account_budget = budget_state(
+                    float(config.trading_budget_usd or 0.0),
+                    cash_usd=float(snapshot.spendable_usd),
+                    invested_usd=invested,
+                )
+                sizing_budget = account_budget.effective_usd
                 active_syms = [
                     a.symbol
                     for a in config.assets
@@ -565,7 +1097,7 @@ def run_live_once(
                     marks,
                 )
                 pool = flat_buy_pool_usd(
-                    config.trading_budget_usd,
+                    sizing_budget,
                     symbols=active_syms,
                     positions=live_pos,
                     prices=marks,
@@ -598,10 +1130,21 @@ def run_live_once(
                     buy_cap = min(
                         float(buy_cap),
                         equal_sleeve_target_usd(
-                            float(config.trading_budget_usd),
+                            sizing_budget,
                             n_active,
                             exit_only_invested_usd=exit_only_inv,
                         ),
+                    )
+                if stored.get("topup_pending") and broker_shares > 0:
+                    # Keep the retained sleeve's reserved rebalance money for
+                    # this buy. Flat-sleeve sizing subtracts that reserve.
+                    target_shares = max(0.0, float(stored.get("base_target_shares") or 0.0))
+                    topup_gap = max(0.0, target_shares - broker_shares) * max(0.0, float(price))
+                    remaining_wallet = max(0.0, sizing_budget - invested)
+                    buy_cap = min(
+                        topup_gap,
+                        remaining_wallet,
+                        max(0.0, float(snapshot.spendable_usd)),
                     )
             else:
                 # Fixed paper book: sleeve cash, else budget-clamped spendable.
@@ -610,10 +1153,13 @@ def run_live_once(
                 if buy_cap is None:
                     live_pos = broker.get_positions()
                     invested = invested_usd(live_pos, price_by_symbol)
+                    account_budget = budget_state(
+                        float(config.trading_budget_usd or config.total_cash),
+                        cash_usd=float(snapshot.spendable_usd),
+                        invested_usd=invested,
+                    )
                     book = effective_buy_pool(
-                        config.trading_budget_usd
-                        if config.trading_budget_usd is not None
-                        else float(config.total_cash),
+                        account_budget.effective_usd,
                         invested_usd=invested,
                         spendable_usd=float(snapshot.spendable_usd),
                     )
@@ -625,6 +1171,43 @@ def run_live_once(
                         price=price,
                         allow_fractional=allow_frac,
                     )
+
+            if extra_buy_order:
+                # Extra pool buys are always one whole share; only the first
+                # affordable bounce in priority order is allowed this cycle.
+                buy_cap = price + estimate_equity_order_fees("BUY", 1, price, fee_schedule)["total"]
+            else:
+                base_target = max(0, int(stored.get("base_target_shares") or 0))
+                base_gap = max(0, base_target - int(broker_shares + 1e-9))
+                if base_target <= 0 and not stored.get("topup_pending"):
+                    # Keep the signal visible to the user, but prevent a buy
+                    # until this symbol has an affordable whole-share target.
+                    buy_cap = 0.0
+                elif base_gap > 0:
+                    base_cost = base_gap * price + estimate_equity_order_fees(
+                        "BUY", base_gap, price, fee_schedule
+                    )["total"]
+                    buy_cap = min(float(buy_cap or base_cost), base_cost)
+
+            if config.use_account_cash and 'pool' in locals():
+                target_cap = (
+                    equal_sleeve_target_usd(sizing_budget, n_active, exit_only_invested_usd=exit_only_inv)
+                    if n_active > 0 else 0.0
+                )
+                buy_sizing_context = {
+                    "configured_budget_usd": float(config.trading_budget_usd or 0.0),
+                    "effective_budget_usd": float(sizing_budget),
+                    "invested_before_buy_usd": float(invested),
+                    "spendable_before_buy_usd": float(snapshot.spendable_usd),
+                    "pool_after_reserves_usd": float(pool),
+                    "inflight_reserve_usd": float(inflight_buy_usd),
+                    "active_sleeves": int(n_active),
+                    "already_long_sleeves": int(n_long),
+                    "flat_sleeves_remaining": max(0, int(n_active - n_long)),
+                    "equal_sleeve_target_usd": float(target_cap),
+                    "final_buy_cash_cap_usd": float(buy_cap or 0.0),
+                    "reference_price_usd": float(price),
+                }
 
         intent, plan_why = plan_from_signal(
             symbol,
@@ -642,25 +1225,39 @@ def run_live_once(
             bar_ts_by_symbol.get(symbol, now_utc.isoformat()),
             buy_cash_cap=buy_cap,
             broker_shares=broker_shares,
+            sell_quantity=(
+                required_sell_qty
+                if required_sell_qty > 1e-9
+                and signal_reason == "Required sell to reach the new base allocation"
+                else None
+            ),
+            sizing_context=buy_sizing_context,
         )
         if gate_reason and intent is None and plan_why == "no signal":
-            if gate_reason == "sma20_gate":
-                plan_why = "waiting on 20-hour average"
+            if gate_reason == "entry_history_pending":
+                plan_why = "waiting on 20 regular-hours hourly closes"
+            elif gate_reason == "entry_bounce_waiting":
+                plan_why = "waiting for bounce from 20-hour low"
             elif gate_reason == "exit_only":
                 plan_why = "sells only"
             elif gate_reason == "hard_rotate_flattening":
                 plan_why = "hard rotate flatten"
+            elif gate_reason in {"required_sells_pending", "required_sell_open"}:
+                plan_why = "waiting for required allocation sells"
             else:
                 plan_why = gate_reason
         if signal == "BUY" and plan_why == "zero quantity":
             cash_for_msg = float(buy_cap) if buy_cap is not None else float(before.cash)
             signal_reason = _zero_buy_qty_reason(price=price, cash=cash_for_msg)
             plan_why = "can't afford 1 share"
-        filled = False
+        has_fill = False
         exec_status = None
         orders_for_sym = _orders_today_for_symbol(raw, symbol)
         order_cap = _daily_order_cap(config)
-        if intent is not None and orders_for_sym >= order_cap:
+        required_rebalance_sell = bool(
+            intent is not None and intent.side == "SELL" and required_sell_qty > 1e-9
+        )
+        if intent is not None and orders_for_sym >= order_cap and not required_rebalance_sell:
             # Per-symbol cap already hit — skip this ticker only; do not re-spam email.
             _, created = risk.trigger("max_orders", now_utc)
             exec_status = "skipped"
@@ -685,6 +1282,44 @@ def run_live_once(
                 )
             intent = None
         if intent is not None:
+            intent.source = decision_source
+            active_row = active_flags.get(symbol)
+            if active_row is not None:
+                intent.buy_setting = float(active_row.buy_rise)
+                intent.sell_setting = float(active_row.sell_drop)
+            base_target = max(0.0, float(stored.get("base_target_shares") or 0.0))
+            extra_held = max(0.0, broker_shares - base_target)
+            if intent.side == "BUY":
+                intent.sleeve = "Base" if broker_shares + 1e-9 < base_target else "Extra pool"
+            else:
+                intent.sleeve = "Both" if extra_held > 1e-9 and intent.quantity + 1e-9 >= broker_shares else "Base"
+            audit.append("signal_decision", {
+                "symbol": symbol,
+                "side": intent.side,
+                "reason": signal_reason,
+                "decision_price": float(price),
+                "price_bar_ts": bar_ts_by_symbol.get(symbol),
+                "price_source": "hourly_close",
+                "position_qty": float(broker_shares),
+                "first_entry_filled_at": stored.get("first_entry_filled_at"),
+                "first_entry_order_id": stored.get("first_entry_order_id"),
+                "peak_before": peak_before,
+                "peak_after": probe.peak,
+                "sell_drop_pct": float(asset.sell_drop_pct),
+                "sell_threshold": (
+                    float(peak_before) * (1.0 - float(asset.sell_drop_pct) / 100.0)
+                    if peak_before is not None and broker_shares > 0 else None
+                ),
+                "selection_symbols": list(config.symbols),
+                "selection_run_id": active.run_id if active is not None else None,
+                "worker_cycle_id": now_utc.isoformat(),
+                "bar_complete": True,
+                "bar_age_seconds": _completed_bar_age_seconds(
+                    now_utc, bar_ts_by_symbol.get(symbol)
+                ),
+                "capital_plan_id": capital_plan.id if capital_plan is not None else None,
+                "quantity": float(intent.quantity),
+            })
             result = execute_intent(
                 intent,
                 broker,
@@ -696,6 +1331,24 @@ def run_live_once(
             )
             exec_status = result.status
             actions.append(f"{symbol}:{result.status}")
+            if extra_buy_order and result.status == "filled":
+                stored["extra_trough"] = price
+            if (
+                intent.side == "SELL" and result.status == "filled"
+                and signal_reason != "Required sell to reach the new base allocation"
+                and float(broker.get_positions().get(symbol, 0.0) or 0.0) <= 1e-9
+            ):
+                sleeve = allocation_state.sleeves.get(symbol)
+                if sleeve is not None and sleeve.base_shares + sleeve.extra_shares > 0:
+                    after_positions = broker.get_positions()
+                    after_value = invested_usd(after_positions, allocation_prices)
+                    record_normal_sell(
+                        allocation_state, symbol,
+                        price=float(result.avg_price or price),
+                        current_holdings_value_after_sell=after_value,
+                        schedule=fee_schedule, actual_fees_usd=result.commission,
+                    )
+                    allocation_store.save(allocation_state)
             if result.status in {"filled", "partial", "submitted", "cancelled"}:
                 # Cancelled still hit the wire (wait-timeout cancel). Count it so
                 # a stuck flatten cannot spam IBKR every 5m without bound.
@@ -787,31 +1440,92 @@ def run_live_once(
                     ),
                     config.alerts,
                 )
-            filled = result.status == "filled"
+            has_fill = (
+                result.status in {"filled", "partial"}
+                and float(getattr(result, "filled_qty", 0.0) or 0.0) > 1e-9
+            )
+            if has_fill:
+                # Advance the in-cycle reconciliation baseline from the
+                # broker-confirmed fill. Audit timestamps and filesystem
+                # mtimes can have different precision, so a fill written in
+                # this cycle must not be lost behind the prior checkpoint.
+                post_fill_positions = broker.get_positions()
+                saved_shares[symbol] = float(post_fill_positions.get(symbol, 0.0) or 0.0)
+                position_checkpoint = datetime.now(timezone.utc)
             snapshot = broker.get_account_snapshot()
             # Arm exit_pending only when shares actually moved. Arming on bare
             # ``submitted`` zeroed local shares while IBKR cancelled the DAY
             # order on oneshot disconnect (Nov 3 NCLH stuck long).
-            if intent.side == "SELL" and result.status in {"filled", "partial"}:
+            if (
+                intent.side == "SELL"
+                and result.status in {"filled", "partial"}
+                and required_sell_qty <= 1e-9
+            ):
                 exit_pending = True
+            if intent.side == "SELL" and required_sell_qty > 1e-9:
+                if result.status == "submitted":
+                    stored["required_sell_order_id"] = result.order_id
+                elif result.status in {"filled", "partial"}:
+                    refreshed_positions = broker.get_positions()
+                    remaining_shares = float(refreshed_positions.get(symbol, 0.0) or 0.0)
+                    target_shares = max(0.0, float(stored.get("base_target_shares") or 0.0))
+                    stored["required_sell_qty"] = max(0.0, remaining_shares - target_shares)
+                    if stored["required_sell_qty"] <= 1e-9:
+                        stored.pop("required_sell_order_id", None)
+                    else:
+                        current_open_ids = _broker_open_order_ids(broker)
+                        if current_open_ids is None or str(result.order_id) in current_open_ids:
+                            stored["required_sell_order_id"] = result.order_id
+                        else:
+                            stored.pop("required_sell_order_id", None)
+                elif result.status in {"rejected", "cancelled"}:
+                    stored.pop("required_sell_order_id", None)
             # Reserve this sleeve in the equal-split denominator as soon as a BUY
-            # is live at the broker. Waiting for fill + awaiting_first_buy clear
+            # is live at the broker. Waiting for fill + entry_pending clear
             # left n_long stuck, so later same-cycle buys got spendable/n_flat
             # after cash already dropped → undersized sleeves.
             # Also reserve estimated notional so later legs cannot oversubscribe
             # while spendable still shows pre-fill cash.
             if intent.side == "BUY" and result.status in {"submitted", "filled", "partial"}:
                 n_long += 1
-                est = float(intent.quantity) * float(price) + float(
-                    getattr(intent, "estimated_fees", 0.0) or 0.0
-                )
-                inflight_buy_usd += max(0.0, est)
-        saved = probe if (signal is None or filled) else before
-        if filled:
+                # Filled/partial shares are already represented by the fresh
+                # broker positions used for the next symbol's sizing. Reserve
+                # only an entirely unfilled order that remains submitted.
+                if result.status == "submitted":
+                    remaining = float(getattr(result, "remaining_qty", 0.0) or intent.quantity)
+                    est = remaining * float(price) + float(
+                        getattr(intent, "estimated_fees", 0.0) or 0.0
+                    )
+                    inflight_buy_usd += max(0.0, est)
+        saved = probe if (signal is None or has_fill) else before
+        if has_fill:
             saved.shares = float(broker.get_positions().get(symbol, saved.shares))
             saved.cash = 0.0 if saved.shares > 0 and signal == "BUY" else snapshot.cash_usd
-            if active is not None and signal == "BUY" and clear_awaiting_first_buy(active, symbol):
-                active_dirty = True
+            first_fill_from_flat = (
+                signal == "BUY" and broker_shares <= 1e-9
+                and float(getattr(result, "filled_qty", 0.0) or 0.0) > 1e-9
+            )
+            if first_fill_from_flat:
+                fill_price = float(getattr(result, "avg_price", 0.0) or price)
+                saved.peak = fill_price
+                saved.trough = None
+                stored["first_entry_filled_at"] = now_utc.isoformat()
+                stored["first_entry_order_id"] = str(getattr(result, "order_id", "") or "")
+            if active is not None and signal == "BUY" and saved.shares > 1e-9:
+                if clear_entry_pending(active, symbol):
+                    active_dirty = True
+            if signal == "BUY":
+                # A new entry or a later top-up may fill only part of its
+                # target. Treat each actual fill as a fresh held-stock top-up:
+                # start a new normal-bounce low from the fill price, and keep
+                # retrying the remaining whole-share gap on later cycles.
+                target_shares = max(0, int(stored.get("base_target_shares") or 0))
+                stored["topup_pending"] = saved.shares + 1e-9 < target_shares
+                if stored["topup_pending"]:
+                    seed = float(getattr(result, "avg_price", 0.0) or price)
+                    stored["topup_trough"] = seed if seed > 0 else price
+                else:
+                    stored["topup_trough"] = None
             if (
                 active is not None
                 and signal == "SELL"
@@ -837,26 +1551,62 @@ def run_live_once(
             "peak": saved.peak,
             "trough": saved.trough,
             "last_price": price,
+            "first_entry_filled_at": stored.get("first_entry_filled_at"),
+            "first_entry_order_id": stored.get("first_entry_order_id"),
             "exit_pending": bool(exit_pending),
+            "topup_pending": bool(stored.get("topup_pending", False)),
+            "topup_trough": stored.get("topup_trough"),
+            "base_target_shares": int(stored.get("base_target_shares") or 0),
+            "required_sell_qty": float(stored.get("required_sell_qty") or 0.0),
+            "required_sell_order_id": stored.get("required_sell_order_id"),
         }
         history = closes_by_symbol.get(symbol) or []
-        sma20_val = sma(history) if history else None
+        sell_threshold = (
+            float(peak_before) * (1.0 - float(asset.sell_drop_pct) / 100.0)
+            if peak_before is not None and broker_shares > 0
+            else None
+        )
         decisions.append(
             {
                 "symbol": symbol,
                 "price": price,
+                "price_bar_ts": bar_ts_by_symbol.get(symbol),
+                "price_source": "hourly_close",
                 "signal": signal,
                 "signal_reason": signal_reason,
                 "plan": plan_why,
                 "action": exec_status,
                 "shares": saved.shares,
                 "peak": saved.peak,
+                "peak_before": peak_before,
+                "sell_drop_pct": float(asset.sell_drop_pct),
+                "sell_threshold": sell_threshold,
                 "trough": saved.trough,
                 "rth_ok": rth_ok,
                 "gate": gate_reason,
-                "sma20": round(float(sma20_val), 4) if sma20_val is not None else None,
             }
         )
+        wait_reasons = {
+            "waiting for 20 regular-hours hourly closes",
+            "waiting for bounce from 20-hour low",
+            "waiting for required allocation sells",
+            "required_sell_open", "required_sells_pending", "can't afford 1 share",
+            "waiting for first buy signal",
+        }
+        previous_wait = stored.get("last_history_wait")
+        if plan_why in wait_reasons and plan_why != previous_wait:
+            audit.append("waiting", {
+                "symbol": symbol, "source": decision_source, "reason": plan_why,
+                "decision": "Waiting", "message": f"{symbol}: {plan_why}.",
+            })
+            stored["last_history_wait"] = plan_why
+        elif previous_wait and plan_why not in wait_reasons:
+            audit.append("wait_cleared", {
+                "symbol": symbol, "source": decision_source,
+                "reason": previous_wait, "decision": "Wait ended",
+                "message": f"{symbol} is no longer waiting for {previous_wait}.",
+            })
+            stored["last_history_wait"] = None
         _append_equity(
             paths.equity_path,
             {
@@ -868,6 +1618,7 @@ def run_live_once(
         )
 
     raw["assets"] = assets
+    raw["allocation_signature"] = allocation_signature
     end_snapshot = broker.get_account_snapshot()
     end_report = reconcile(
         LocalSleeveState(
@@ -901,10 +1652,73 @@ def run_live_once(
 
     # Second sweep: flats omitted from broker/reconcile maps (same as start-of-cycle).
     end_pos = broker.get_positions()
+    end_position_drift = _position_drift(
+        audit, position_checkpoint, saved_shares, end_pos
+    )
+    end_open_order_ids = _broker_open_order_ids(broker)
+    synced_positions_at_utc: str | None = None
+    if end_position_drift:
+        _pause_for_position_drift(
+            paths, risk, audit, config.alerts, now_utc, end_position_drift
+        )
+        raw["position_drift"] = end_position_drift
+        # Keep the exact share snapshot paired with position_checkpoint. The
+        # next cycle will apply post-checkpoint fills once when it checks IBKR.
+        for symbol, row in assets.items():
+            if isinstance(row, dict):
+                key = str(symbol).upper()
+                row["shares"] = saved_shares.get(key, 0.0)
+    elif end_open_order_ids != set():
+        # An active or unverifiable order can still change these positions.
+        # Keep the prior shares/checkpoint pair and route the next cycle through
+        # outage recovery, which cancels old orders before taking fresh state.
+        from app.live.outage import mark_outage
+
+        reason = (
+            "Could not verify broker open orders at the end of the worker cycle"
+            if end_open_order_ids is None
+            else "Broker orders remain open at the end of the worker cycle: "
+                 + ", ".join(sorted(end_open_order_ids))
+        )
+        mark_outage(paths, reason=reason, now=now_utc)
+        actions.append("open_orders_pending")
+        for symbol, row in assets.items():
+            if isinstance(row, dict):
+                row["shares"] = saved_shares.get(str(symbol).upper(), 0.0)
+    else:
+        raw.pop("position_drift", None)
+        end_positions_by_symbol = {
+            str(symbol).upper(): float(shares or 0.0)
+            for symbol, shares in end_pos.items()
+        }
+        for symbol in set(config.symbols) | set(assets):
+            row = assets.get(symbol)
+            if not isinstance(row, dict):
+                continue
+            shares = end_positions_by_symbol.get(str(symbol).upper(), 0.0)
+            if shares < -1e-9:
+                row["shares"] = shares
+                row["exit_pending"] = True
+            elif bool(row.get("exit_pending")) and shares > 1e-9:
+                row["shares"] = 0.0
+            else:
+                row["shares"] = max(0.0, shares)
+                if shares <= 1e-9:
+                    row["exit_pending"] = False
+        # The broker snapshot above and the saved share counts now agree. The
+        # checkpoint is recorded with that snapshot below, after all completed
+        # fills from this cycle have been audited. Do not use ``now_utc`` here:
+        # that is the cycle start time and can precede this cycle's fills.
+        synced_positions_at_utc = datetime.now(timezone.utc).isoformat()
+
     end_share_map = {
         str(k).upper(): float(v)
         for k, v in {**end_report.corrected.shares, **end_pos}.items()
     }
+    # The broker omits flat positions. Treat that omission as zero for every
+    # configured symbol so a just-filled flatten can finish this cycle.
+    for sym in config.symbols:
+        end_share_map[str(sym).upper()] = float(end_pos.get(sym, 0.0) or 0.0)
     if active is not None:
         for sym in prune_flat_exit_only(active, end_share_map):
             active_dirty = True
@@ -920,8 +1734,8 @@ def run_live_once(
     # Hard rotate: once every bot-book symbol is flat, leave flattening and allow buys.
     if active is not None and active.is_flattening:
         still_long = False
-        for sym in list(config.symbols):
-            sh = float(end_share_map.get(str(sym).upper(), 0.0) or 0.0)
+        for sym in rotation_starting_symbols:
+            sh = float(end_share_map.get(sym, 0.0) or 0.0)
             if sh > 1e-9:
                 still_long = True
                 break
@@ -936,22 +1750,7 @@ def run_live_once(
                 assets.pop(str(sym).upper(), None)
                 print(f"pruned flat exit_only symbol={sym}")
             active_flags = {row.symbol: row for row in active.symbols}
-            print("hard_rotate: book flat — entering new slate (SMA20 first buys)")
-            _safe_notify(
-                "picker_applied",
-                "\n".join(
-                    [
-                        "Hard rotate flatten complete",
-                        "",
-                        "What this means",
-                        "  Prior book is flat. New sleeves may buy when above SMA20.",
-                        "",
-                        "Details",
-                        f"  Targets: {', '.join(s.symbol for s in active.symbols if not s.exit_only) or '—'}",
-                    ]
-                ),
-                config.alerts,
-            )
+            print("hard_rotate: book flat — entering new slate with seeded bounce entries")
 
     # Raw AF kept for logging. Buy path uses trading_budget + spendable_usd.
     raw_af = getattr(end_snapshot, "available_funds_usd", None)
@@ -969,6 +1768,33 @@ def run_live_once(
             except (TypeError, ValueError):
                 pass
     end_invested = invested_usd(end_pos, end_marks)
+    # Persist the allocation view from final broker fills and cash, so partial
+    # fills and normal sells are reflected before the next worker cycle.
+    final_allocation_targets = {
+        str(symbol).upper(): max(
+            0, int((assets.get(str(symbol).upper()) or {}).get("base_target_shares") or 0)
+        )
+        for symbol in config.symbols
+        if not (active_flags.get(str(symbol).upper()) and active_flags[str(symbol).upper()].exit_only)
+    }
+    final_allocation_priority = [
+        str(symbol).upper() for symbol in config.symbols
+        if str(symbol).upper() in final_allocation_targets
+    ]
+    allocation_state = sync_allocation_state(
+        priority=final_allocation_priority,
+        targets=final_allocation_targets,
+        positions=end_pos,
+        prices=end_marks,
+        cash_usd=float(end_snapshot.spendable_usd),
+        budget_usd=budget_state(
+            float(config.trading_budget_usd or config.total_cash),
+            cash_usd=float(end_snapshot.spendable_usd), invested_usd=end_invested,
+        ).effective_usd,
+        existing=allocation_state,
+        schedule=fee_schedule,
+    )
+    allocation_store.save(allocation_state)
     if config.use_account_cash:
         # NAV display only — do NOT set trading_budget from equity (deposits
         # must not auto-enlarge the wallet). Park unused budget (native) on
@@ -1014,12 +1840,38 @@ def run_live_once(
         float(config.trading_budget_usd) if config.trading_budget_usd is not None else None
     )
     raw["invested_usd"] = end_invested
+    budget_view = budget_state(
+        float(config.trading_budget_usd or 0.0),
+        cash_usd=float(end_snapshot.spendable_usd),
+        invested_usd=end_invested,
+    )
+    raw["available_bot_usd"] = budget_view.available_bot_usd
+    raw["effective_budget_usd"] = budget_view.effective_usd
+    raw["unallocated_profit_usd"] = budget_view.unallocated_profit_usd
     raw["account_currency"] = str(getattr(end_snapshot, "account_currency", None) or "USD")
     rate = getattr(end_snapshot, "usd_cad_rate", None)
-    raw["usd_cad_rate"] = float(rate) if rate is not None else None
     fx_map = getattr(end_snapshot, "fx_rates", None)
-    if isinstance(fx_map, dict) and fx_map:
-        raw["fx_rates"] = {str(k).upper(): float(v) for k, v in fx_map.items() if float(v) > 0}
+    valid_fx_map = (
+        {str(k).upper(): float(v) for k, v in fx_map.items() if float(v) > 0}
+        if isinstance(fx_map, dict) else {}
+    )
+    currency = str(raw["account_currency"]).upper()
+    has_usd_cad_quote = (
+        {"USD", "CAD"}.issubset(valid_fx_map)
+        or (currency == "CAD" and valid_fx_map.get("USD", 0) > 0)
+        or (currency == "USD" and valid_fx_map.get("CAD", 0) > 0)
+        or (currency == "CAD" and rate is not None and float(rate) > 0)
+    )
+    if rate is not None and float(rate) > 0:
+        raw["usd_cad_rate"] = float(rate)
+    elif "usd_cad_rate" not in raw:
+        raw["usd_cad_rate"] = None
+    if has_usd_cad_quote:
+        raw["fx_rate_at_utc"] = now_utc.astimezone(timezone.utc).isoformat()
+    elif "fx_rate_at_utc" not in raw:
+        raw["fx_rate_at_utc"] = None
+    if valid_fx_map:
+        raw["fx_rates"] = valid_fx_map
     equity_for_nav = float(getattr(end_snapshot, "equity_usd", 0.0) or 0.0)
     if equity_for_nav <= 0 and config.use_account_cash:
         equity_for_nav = float(config.total_cash or 0.0)
@@ -1028,6 +1880,8 @@ def run_live_once(
     raw["gross_position_value_usd"] = float(gross) if gross is not None else None
     accrued = getattr(end_snapshot, "accrued_cash_usd", None)
     raw["accrued_cash_usd"] = float(accrued) if accrued is not None else None
+    if synced_positions_at_utc is not None:
+        raw["positions_synced_at_utc"] = synced_positions_at_utc
     _save_state(paths.state_path, raw)
     if equity_for_nav > 0:
         upsert_account_nav(paths.account_nav_path, equity=equity_for_nav, at=now_utc)
@@ -1038,15 +1892,25 @@ def run_live_once(
         "mode": config.mode.value,
         "decisions": decisions,
         "rth_ok": rth_ok,
+        "skipped": (
+            "unexplained_position_drift" if end_position_drift
+            else "open_orders_pending" if end_open_order_ids != set()
+            else None
+        ),
+        "position_drift": end_position_drift or None,
         "cash_usd": raw.get("cash_usd"),
         "available_funds_usd": raw.get("available_funds_usd"),
         "spendable_usd": raw.get("spendable_usd"),
         "trading_budget_usd": raw.get("trading_budget_usd"),
         "invested_usd": raw.get("invested_usd"),
+        "available_bot_usd": raw.get("available_bot_usd"),
+        "effective_budget_usd": raw.get("effective_budget_usd"),
+        "unallocated_profit_usd": raw.get("unallocated_profit_usd"),
         "account_currency": raw.get("account_currency"),
         "usd_cad_rate": raw.get("usd_cad_rate"),
         "fx_rates": raw.get("fx_rates"),
-        "trading_enabled": True,
+        "fx_rate_at_utc": raw.get("fx_rate_at_utc"),
+        "trading_enabled": risk.trading_enabled,
         "use_account_cash": config.use_account_cash,
         "book_equity": config.total_cash if config.use_account_cash else None,
         "gross_position_value_usd": raw.get("gross_position_value_usd"),
@@ -1120,7 +1984,7 @@ def _latest_prices(
 
     Yahoo is fail-closed off for live IBKR cycles (wrong SMA/signals → real orders).
     Memory/paper brokers may pass ``allow_yahoo_fallback=True``.
-    Also returns per-symbol close series for the first-buy SMA20 gate.
+    Also returns completed regular-hours hourly closes for seeded entry decisions.
     """
     if not symbols:
         return {}, {}, {}, "no_symbols"
@@ -1155,6 +2019,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run one live-variant cycle")
     parser.add_argument("--mode", required=True, choices=[m.value for m in TradingMode if m != TradingMode.sim])
     parser.add_argument("--broker", default="memory", choices=["memory", "ibkr"])
+    parser.add_argument("--account-id", help="IBKR account ID to run; required when a registry is configured")
     args = parser.parse_args(argv)
     mode = parse_mode(args.mode)
     if mode is TradingMode.live and os.environ.get("LIVE_TRADING_CONFIRM") != "YES":
@@ -1162,8 +2027,28 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(1)
     if mode is TradingMode.live_dry_run:
         print("DRY RUN — NO ORDERS SENT")
-    paths = LivePaths()
+    from app.deployment import prepare_deployment_root
+    try:
+        prepare_deployment_root(ROOT, mode.value)
+    except (RuntimeError, ValueError) as exc:
+        print(f"Refusing deployment configuration: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    from app.accounts import AccountRegistry
+
+    configured_accounts = AccountRegistry(LivePaths().state_dir.parent / "bot_accounts.json").load()
+    if mode is TradingMode.live and not configured_accounts:
+        raise SystemExit("Live trading requires an explicitly added bot account in its clean state root")
+    account_id = args.account_id
+    if configured_accounts:
+        if account_id is None and len(configured_accounts) == 1:
+            account_id = next(iter(configured_accounts))
+        if account_id not in configured_accounts:
+            raise SystemExit("Choose a configured IBKR account with --account-id")
+        if configured_accounts[account_id].setup_status != "ready":
+            raise SystemExit("This IBKR account is inactive; finish account setup before running it")
+    paths = LivePaths(account_id=account_id)
     bootstrap_live_state(paths.state_dir)
+    audit = AuditLog(paths.audit_log_path)
     config = load_live_config(paths.config_path)
     config.mode = mode
     from app.live.config import save_live_config
@@ -1174,10 +2059,12 @@ def main(argv: list[str] | None = None) -> int:
 
         port = 4001 if mode is TradingMode.live else int(os.environ.get("IB_PORT", "4002"))
         try:
-            inner = IbkrBroker(dry_run=mode is TradingMode.live_dry_run, port=port)
+            inner = IbkrBroker(dry_run=mode is TradingMode.live_dry_run, port=port, account_id=account_id)
             clear_alert_cooldown("disconnect")
         except Exception as exc:  # noqa: BLE001
             print(f"ibkr_connect_failed: {exc}", file=sys.stderr)
+            from app.live.outage import mark_outage
+            mark_outage(paths, reason=f"IBKR connection failed: {type(exc).__name__}: {exc}")
             _safe_notify(
                 "disconnect",
                 "\n".join(
@@ -1215,9 +2102,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     else:
         inner = InMemoryBroker(cash_usd=config.total_cash)
-    broker = BrokerGateway(inner, mode)
+    broker = BrokerGateway(inner, mode, account_id=account_id)
     risk = RiskController(paths.risk_path)
-    audit = AuditLog(paths.audit_log_path)
     now = datetime.now(timezone.utc)
     # Live IBKR: fail closed without Yahoo. Memory broker may use Yahoo for local soak.
     allow_yahoo = str(args.broker).lower() == "memory"
@@ -1228,6 +2114,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     if not prices:
         print("No prices available; skipping cycle", file=sys.stderr)
+        from app.live.outage import mark_outage
+        mark_outage(paths, reason=f"Market prices unavailable ({price_source})", now=now)
         _write_last_cycle(
             paths,
             {
@@ -1242,17 +2130,33 @@ def main(argv: list[str] | None = None) -> int:
             },
         )
         return 1
+    if paths.outage_path.exists():
+        from app.live.outage import recover_from_outage
+        recovery = recover_from_outage(paths, broker, audit=audit)
+        if not recovery.get("recovered"):
+            _write_last_cycle(paths, {
+                "ok": False, "error": "outage_recovery_pending",
+                "reason": recovery.get("reason"), "at_utc": now.isoformat(),
+                "mode": config.mode.value, "price_source": price_source,
+            })
+            return 1
     try:
-        summary = run_live_once(
-            paths,
-            broker,
-            risk,
-            audit,
-            now,
-            prices,
-            bars,
-            closes_by_symbol=closes,
+        result = run_account(
+            account_id or "legacy-single-account",
+            lambda: run_live_once(
+                paths,
+                broker,
+                risk,
+                audit,
+                now,
+                prices,
+                bars,
+                closes_by_symbol=closes,
+            ),
         )
+        if not result.ok:
+            raise RuntimeError(result.error or "account run failed")
+        summary = result.value
         print(summary)
         _write_last_cycle(
             paths,
@@ -1273,9 +2177,12 @@ def main(argv: list[str] | None = None) -> int:
                 "account_currency": summary.get("account_currency"),
                 "usd_cad_rate": summary.get("usd_cad_rate"),
                 "fx_rates": summary.get("fx_rates"),
+                "fx_rate_at_utc": summary.get("fx_rate_at_utc"),
                 "actions": summary.get("actions", []),
                 "decisions": summary.get("decisions", []),
                 "skipped": summary.get("skipped"),
+                "position_drift": summary.get("position_drift"),
+                "trading_enabled": summary.get("trading_enabled"),
                 "use_account_cash": summary.get("use_account_cash"),
                 "book_equity": summary.get("book_equity"),
                 "gross_position_value_usd": summary.get("gross_position_value_usd"),
@@ -1285,6 +2192,15 @@ def main(argv: list[str] | None = None) -> int:
                 "daily_order_cap": summary.get("daily_order_cap"),
             },
         )
+    except Exception as exc:  # noqa: BLE001 - hold account in outage recovery until next healthy cycle
+        from app.live.outage import mark_outage
+        mark_outage(paths, reason=f"Worker cycle failed: {type(exc).__name__}: {exc}", now=now)
+        _write_last_cycle(paths, {
+            "ok": False, "error": f"worker_cycle_failed: {type(exc).__name__}: {exc}",
+            "at_utc": now.isoformat(), "mode": config.mode.value, "price_source": price_source,
+        })
+        print(f"worker_cycle_failed: {exc}", file=sys.stderr)
+        return 1
     finally:
         ib = getattr(inner, "ib", None)
         if ib is not None and getattr(ib, "isConnected", lambda: False)():

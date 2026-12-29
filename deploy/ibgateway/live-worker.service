@@ -9,4 +9,6 @@ User=ubuntu
 WorkingDirectory=/opt/autonomous-trade-alerts
 Environment=DISPLAY=:1
 EnvironmentFile=-/opt/autonomous-trade-alerts/.env
+Environment=BOT_DEPLOYMENT=paper
+Environment=BOT_STATE_ROOT=/opt/autonomous-trade-alerts
 ExecStart=/opt/autonomous-trade-alerts/.venv/bin/python -m app.live_worker --mode broker_paper --broker ibkr

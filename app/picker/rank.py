@@ -19,6 +19,9 @@ class SelectedSymbol:
     allocated_cash: float | None = None
     last_price: float | None = None
     shares_budget: int | None = None
+    compounded_return: float | None = None
+    profitable_months: int | None = None
+    fallback: bool = False
 
 
 def _get(row: Mapping[str, Any] | Any, key: str, default: Any = None) -> Any:
@@ -33,7 +36,7 @@ def _eligible_ranked(results: Sequence[Mapping[str, Any] | Any]) -> list[Selecte
         if bool(_get(row, "skipped", False)):
             continue
         edge = _get(row, "edge")
-        if edge is None or float(edge) < 0:
+        if edge is None:
             continue
         symbol = str(_get(row, "symbol", "")).strip()
         if not symbol:
@@ -57,7 +60,7 @@ def _eligible_ranked(results: Sequence[Mapping[str, Any] | Any]) -> list[Selecte
             )
         )
 
-    eligible.sort(key=lambda s: (-s.strategy_return, -s.edge, s.symbol))
+    eligible.sort(key=lambda s: (-s.strategy_return, s.symbol))
     return eligible
 
 
@@ -68,11 +71,10 @@ def select_symbols(
     prices: Mapping[str, float] | None = None,
     total_cash: float | None = None,
 ) -> list[SelectedSymbol]:
-    """Keep names that beat B&H and made money; top ``max_n`` by strategy profit.
+    """Keep profitable names; buy-and-hold is a report comparison only.
 
-    Filters: not skipped, ``edge >= 0``, ``strategy_return >= 0``.
-    Rank by ``strategy_return`` descending (maximize sleeve dollars).
-    Tie-break: higher ``edge``, then alphabetical ``symbol``.
+    Filter: not skipped and ``strategy_return >= 0``.
+    Rank by ``strategy_return`` descending, then alphabetical ticker.
 
     When ``prices`` and ``total_cash`` are provided, walk the full ranked list and
     assign whole-share sleeve cash (priority stretch for names above the even split).

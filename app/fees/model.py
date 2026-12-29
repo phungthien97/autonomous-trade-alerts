@@ -9,6 +9,7 @@ are omitted (highly path-dependent); Tiered may add them in practice.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from app.paths import ROOT
 from typing import Literal
 
 Side = Literal["BUY", "SELL"]
@@ -36,6 +37,8 @@ class FeeSchedule:
     fx_manual_bps: float
     # Auto currency conversion: ~0.03% rate adjustment, no separate commission
     fx_auto_bps: float
+    buy_slippage_bps: float | None = None
+    sell_slippage_bps: float | None = None
 
 
 def ibkr_pro_tiered_us_stock_schedule() -> FeeSchedule:
@@ -53,6 +56,8 @@ def ibkr_pro_tiered_us_stock_schedule() -> FeeSchedule:
         # NYSE 0.000175 + FINRA 0.00056 of commission
         pass_through_fraction=0.000735,
         slippage_bps=5.0,
+        buy_slippage_bps=5.0,
+        sell_slippage_bps=5.0,
         fx_manual_min_usd=2.0,
         fx_manual_bps=0.20,
         fx_auto_bps=3.0,  # 0.03%
@@ -73,6 +78,8 @@ def ibkr_pro_fixed_us_stock_schedule() -> FeeSchedule:
         clearing_per_share=0.0,
         pass_through_fraction=0.0,
         slippage_bps=5.0,
+        buy_slippage_bps=5.0,
+        sell_slippage_bps=5.0,
         fx_manual_min_usd=2.0,
         fx_manual_bps=0.20,
         fx_auto_bps=3.0,
@@ -81,7 +88,20 @@ def ibkr_pro_fixed_us_stock_schedule() -> FeeSchedule:
 
 def default_ibkr_us_stock_schedule() -> FeeSchedule:
     """Default live fee schedule: IBKR Pro Tiered (R2 choice for ~$1k accounts)."""
-    return ibkr_pro_tiered_us_stock_schedule()
+    schedule = ibkr_pro_tiered_us_stock_schedule()
+    # One shared assumption is written by the weekly picker from all-account fills.
+    calibration_path = ROOT / "state_picker" / "slippage_calibration.json"
+    try:
+        import json
+        saved = json.loads(calibration_path.read_text(encoding="utf-8"))
+        from dataclasses import replace
+        buy = float(saved.get("assumption_buy_bps", saved.get("assumption_bps", schedule.slippage_bps)))
+        sell = float(saved.get("assumption_sell_bps", saved.get("assumption_bps", schedule.slippage_bps)))
+        if buy >= 0 and sell >= 0:
+            schedule = replace(schedule, buy_slippage_bps=buy, sell_slippage_bps=sell)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return schedule
 
 
 def estimate_equity_order_fees(
@@ -109,7 +129,9 @@ def estimate_equity_order_fees(
     cat = float(quantity) * schedule.cat_per_share
     clearing = float(quantity) * schedule.clearing_per_share
     pass_through = commission * schedule.pass_through_fraction
-    slippage = notional * (schedule.slippage_bps / 10_000.0)
+    slippage_bps = schedule.buy_slippage_bps if side == "BUY" else schedule.sell_slippage_bps
+    slippage_bps = schedule.slippage_bps if slippage_bps is None else slippage_bps
+    slippage = notional * (slippage_bps / 10_000.0)
     components = {
         "commission": commission,
         "sec": sec,

@@ -7,7 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from app.fees.model import FeeSchedule
+from app.fees.model import default_ibkr_us_stock_schedule, estimate_equity_order_fees
 from app.live.budget import (
+    budget_state,
     effective_buy_pool,
     flat_buy_pool_usd,
     invested_usd,
@@ -17,6 +20,148 @@ from app.live.budget import (
     unused_budget,
     withdrawable_cash_usd,
 )
+from app.live.allocation import (
+    AllocationState,
+    AllocationStore,
+    BaseSleeve,
+    buy_next_extra_share,
+    initialize_allocation,
+    record_normal_sell,
+    sync_allocation_state,
+)
+
+
+def test_hard_budget_state_caps_gains_and_tracks_unallocated_profit() -> None:
+    state = budget_state(1000, cash_usd=300, invested_usd=900)
+    assert state.available_bot_usd == 1200
+    assert state.effective_usd == 1000
+    assert state.unallocated_profit_usd == 200
+
+
+def test_hard_budget_state_reduces_capacity_after_loss() -> None:
+    state = budget_state(1000, cash_usd=100, invested_usd=700)
+    assert state.effective_usd == 800
+    assert state.unallocated_profit_usd == 0
+
+
+def test_budget_increase_releases_previously_unallocated_bot_cash() -> None:
+    before = budget_state(1000, cash_usd=300, invested_usd=900)
+    after = budget_state(1200, cash_usd=300, invested_usd=900)
+    assert before.effective_usd == 1000
+    assert after.effective_usd == 1200
+    assert after.unallocated_profit_usd == 0
+
+
+def _no_fee_schedule():
+    return FeeSchedule(
+        plan="fixed", commission_min_usd=0.0, commission_per_share=0.0,
+        commission_max_pct=1.0, sec_rate=0.0, taf_per_share=0.0, cat_per_share=0.0,
+        clearing_per_share=0.0, pass_through_fraction=0.0, slippage_bps=0.0,
+        fx_manual_min_usd=0.0, fx_manual_bps=0.0, fx_auto_bps=0.0,
+    )
+
+
+def test_initialize_base_sleeves_rounds_to_whole_shares_and_shares_remainder():
+    state = initialize_allocation(["AAA", "BBB"], {"AAA": 30, "BBB": 40}, 200,
+                                  schedule=_no_fee_schedule())
+    assert state.sleeves["AAA"].base_shares == 3
+    assert state.sleeves["BBB"].base_shares == 2
+    assert state.extra_cash_pool_usd == 30
+
+
+def test_base_sleeve_requires_at_least_one_whole_share_after_fees():
+    with pytest.raises(ValueError, match="one whole share"):
+        initialize_allocation(["AAA"], {"AAA": 100}, 50, schedule=_no_fee_schedule())
+
+
+def test_base_share_and_remainder_include_estimated_ibkr_fee():
+    schedule = default_ibkr_us_stock_schedule()
+    state = initialize_allocation(["AAA"], {"AAA": 40}, 100, schedule=schedule)
+    fee = estimate_equity_order_fees("BUY", state.sleeves["AAA"].base_shares, 40, schedule)["total"]
+    assert state.sleeves["AAA"].base_shares == 2
+    assert 2 * 40 + fee + state.extra_cash_pool_usd == pytest.approx(100)
+
+
+def test_extra_pool_skips_non_signal_then_uses_priority_for_first_affordable():
+    state = AllocationState(1000, ["AAA", "BBB"],
+                            {"AAA": BaseSleeve(1), "BBB": BaseSleeve(1)}, 55)
+    bought = buy_next_extra_share(state, prices={"AAA": 60, "BBB": 50},
+                                  bounce_signals={"AAA": True, "BBB": True},
+                                  schedule=_no_fee_schedule())
+    assert bought == "BBB"
+    assert state.sleeves["BBB"].extra_shares == 1
+    assert state.extra_cash_pool_usd == 5
+
+
+def test_simultaneous_signals_resolve_by_priority():
+    state = AllocationState(1000, ["BBB", "AAA"],
+                            {"AAA": BaseSleeve(1), "BBB": BaseSleeve(1)}, 100)
+    assert buy_next_extra_share(state, prices={"AAA": 20, "BBB": 30},
+                                bounce_signals={"AAA": True, "BBB": True},
+                                schedule=_no_fee_schedule()) == "BBB"
+
+
+def test_normal_sell_attributes_net_proceeds_and_enforces_budget_cap():
+    state = AllocationState(100, ["AAA"], {"AAA": BaseSleeve(2, 1, 0)}, 0)
+    result = record_normal_sell(state, "AAA", price=20, current_holdings_value_after_sell=0,
+                                schedule=_no_fee_schedule())
+    assert result == {"net_proceeds_usd": 60, "base_proceeds_usd": 40, "extra_proceeds_usd": 20}
+    assert state.sleeves["AAA"].reserved_cash == 40
+    assert state.extra_cash_pool_usd == 20
+    # If all cap room is already represented elsewhere, no proceeds are redeployed.
+    capped = AllocationState(100, ["AAA"], {"AAA": BaseSleeve(1, 1)}, 0)
+    result2 = record_normal_sell(capped, "AAA", price=40,
+                                 current_holdings_value_after_sell=100,
+                                 schedule=_no_fee_schedule())
+    assert result2["base_proceeds_usd"] == result2["extra_proceeds_usd"] == 0
+
+
+def test_allocation_store_round_trip(tmp_path):
+    path = tmp_path / "allocation.json"
+    state = AllocationState(1000, ["AAA"], {"AAA": BaseSleeve(2, 1, 4)}, 50)
+    AllocationStore(path).save(state)
+    assert AllocationStore(path).load() == state
+
+
+def test_extra_pool_uses_bot_budget_after_reserving_missing_base_shares():
+    common = {
+        "priority": ["AAA", "BBB"],
+        "targets": {"AAA": 4, "BBB": 4},
+        "positions": {"AAA": 0, "BBB": 0},
+        "prices": {"AAA": 10, "BBB": 10},
+        "cash_usd": 120,
+        "budget_usd": 100,
+        "schedule": _no_fee_schedule(),
+    }
+
+    fresh = sync_allocation_state(**common)
+    stale = sync_allocation_state(
+        **common,
+        existing=AllocationState(
+            100, ["AAA", "BBB"],
+            {"AAA": BaseSleeve(), "BBB": BaseSleeve()},
+            extra_cash_pool_usd=40,
+        ),
+    )
+
+    # The $20 above the bot budget must not be counted. Of the $100 bot
+    # budget, $80 is still committed to the eight missing Base shares.
+    assert fresh.extra_cash_pool_usd == 20
+    assert stale.extra_cash_pool_usd == 20
+
+
+def test_extra_pool_is_zero_when_base_shares_use_the_whole_bot_budget():
+    state = sync_allocation_state(
+        priority=["AAA", "BBB"],
+        targets={"AAA": 5, "BBB": 5},
+        positions={"AAA": 0, "BBB": 0},
+        prices={"AAA": 10, "BBB": 10},
+        cash_usd=150,
+        budget_usd=100,
+        schedule=_no_fee_schedule(),
+    )
+
+    assert state.extra_cash_pool_usd == 0
 from app.live.control import set_trading_budget_usd
 from app.live.config import LiveConfig, SymbolParams, save_live_config
 from app.paths import LivePaths
@@ -91,14 +236,14 @@ def test_rebalance_equal_targets_sell_and_buy() -> None:
         prices,
         budget_usd=300.0,
         spendable_usd=200.0,
-        sma20_ok={"A": True, "B": True, "C": True},
+        bounce_ok={"A": True, "B": True, "C": True},
     )
     assert plan.target_per_sleeve == pytest.approx(100.0)
     assert {o.symbol: o.shares for o in plan.sells} == {"A": 50.0}
     assert {o.symbol: o.shares for o in plan.buys} == {"B": 100.0}
 
 
-def test_rebalance_sma20_blocks_buy() -> None:
+def test_rebalance_bounce_gate_blocks_underweight_buy() -> None:
     positions = {"A": 0.0, "B": 0.0}
     prices = {"A": 10.0, "B": 10.0}
     plan = plan_rebalance_to_equal(
@@ -107,10 +252,10 @@ def test_rebalance_sma20_blocks_buy() -> None:
         prices,
         budget_usd=200.0,
         spendable_usd=500.0,
-        sma20_ok={"A": True, "B": False},
+        bounce_ok={"A": True, "B": False},
     )
     assert [o.symbol for o in plan.buys] == ["A"]
-    assert any(s.symbol == "B" and s.reason == "sma20_gate" for s in plan.skipped)
+    assert any(s.symbol == "B" and s.reason == "bounce_gate" for s in plan.skipped)
 
 
 def test_rebalance_cash_clamp() -> None:
@@ -122,7 +267,7 @@ def test_rebalance_cash_clamp() -> None:
         prices,
         budget_usd=200.0,
         spendable_usd=50.0,  # can only fund 50 total buys
-        sma20_ok={"A": True, "B": True},
+        bounce_ok={"A": True, "B": True},
     )
     assert sum(o.notional for o in plan.buys) == pytest.approx(50.0)
 
@@ -136,7 +281,7 @@ def test_rebalance_budget_zero_sells_all() -> None:
         prices,
         budget_usd=0.0,
         spendable_usd=100.0,
-        sma20_ok={"A": True, "B": True},
+        bounce_ok={"A": True, "B": True},
     )
     assert not plan.buys
     assert {o.symbol: o.shares for o in plan.sells} == {"A": 10.0, "B": 2.0}
@@ -149,7 +294,7 @@ def test_rebalance_missing_price_skipped() -> None:
         {"A": 10.0},
         budget_usd=100.0,
         spendable_usd=100.0,
-        sma20_ok={"A": True, "B": True},
+        bounce_ok={"A": True, "B": True},
     )
     assert any(s.symbol == "B" and s.reason == "missing_price" for s in plan.skipped)
 
@@ -171,7 +316,7 @@ def test_rebalance_shrinks_for_exit_only_invested() -> None:
         prices,
         budget_usd=500.0,
         spendable_usd=1_000.0,
-        sma20_ok={"A": True, "B": True, "C": True},
+        bounce_ok={"A": True, "B": True, "C": True},
         exit_only_invested_usd=200.0,
     )
     assert plan.deployable_budget_usd == pytest.approx(300.0)

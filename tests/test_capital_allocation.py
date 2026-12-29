@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pytest
+
+from app.account_snapshot import AccountSnapshot
+from app.audit.log import AuditLog
+from app.broker import InMemoryBroker
+from app.live.capital_plan import COMPLETED, DEFERRED, PARTIAL, PENDING, load_capital_plan
+from app.live.config import LiveConfig, SymbolParams, save_live_config
+from app.live.control import execute_scheduled_allocation, schedule_allocation
+from app.live.modes import TradingMode
+from app.live.capital_plan import save_capital_plan
+from app.live_worker import run_live_once
+from app.paths import LivePaths
+from app.paths import PickerPaths
+from app.picker.active import ActiveSelection, ActiveSymbol, save_active
+from app.risk import RiskController
+
+
+def _paths(tmp_path) -> LivePaths:
+    paths = LivePaths(project_root=tmp_path)
+    paths.state_dir.mkdir(parents=True)
+    save_live_config(
+        paths.config_path,
+        LiveConfig(symbols=["AAA"], assets=[SymbolParams("AAA")], trading_enabled=True),
+    )
+    return paths
+
+
+def test_schedule_allocation_persists_cad_and_rejects_other_currency(tmp_path) -> None:
+    paths = _paths(tmp_path)
+
+    saved = schedule_allocation(paths, amount=600_000, currency="cad")
+
+    assert saved["currency"] == "CAD"
+    plan = load_capital_plan(paths.capital_plan_path)
+    assert plan is not None
+    assert plan.amount == 600_000
+    assert plan.currency == "CAD"
+    assert plan.status == PENDING
+    with pytest.raises(ValueError, match="CAD or USD"):
+        schedule_allocation(paths, amount=1, currency="EUR")
+
+
+def test_scheduled_allocation_uses_fresh_cad_fx_and_completes(tmp_path, monkeypatch) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=140.0, currency="CAD")
+
+    class CadBroker:
+        def get_account_snapshot(self) -> AccountSnapshot:
+            return AccountSnapshot(
+                cash_usd=140.0,
+                buying_power_usd=140.0,
+                equity_usd=140.0,
+                available_funds_usd=140.0,
+                gross_position_value_usd=0.0,
+                account_currency="CAD",
+                fx_rates={"USD": 1.4, "CAD": 1.0, "BASE": 1.0},
+            )
+
+    received: dict[str, object] = {}
+
+    def fake_rebalance(broker, **kwargs):
+        received.update(kwargs)
+        return {"orders": [], "skipped": [], "executed": True}
+
+    monkeypatch.setattr("app.live.control.execute_rebalance_to_equal", fake_rebalance)
+    result = execute_scheduled_allocation(
+        CadBroker(), paths=paths, now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc)
+    )
+
+    assert result is not None
+    assert result["status"] == COMPLETED
+    assert received["budget_usd"] == pytest.approx(100.0)
+    assert received["symbols"] == ["AAA"]
+    plan = load_capital_plan(paths.capital_plan_path)
+    assert plan is not None and plan.status == COMPLETED
+
+
+def test_scheduled_allocation_uses_account_scoped_picker_list(tmp_path, monkeypatch) -> None:
+    paths = LivePaths(project_root=tmp_path, account_id="DUR123")
+    paths.state_dir.mkdir(parents=True)
+    save_live_config(
+        paths.config_path,
+        LiveConfig(symbols=["FALLBACK"], assets=[SymbolParams("FALLBACK")], trading_enabled=True),
+    )
+    account_picker = PickerPaths(project_root=tmp_path, account_id="DUR123")
+    account_picker.state_dir.mkdir(parents=True)
+    save_active(account_picker.active_selection_path, ActiveSelection(
+        applied_at="now", run_id="account", symbols=[ActiveSymbol("ACCOUNT", .02, .04)]
+    ))
+    legacy_picker = PickerPaths(project_root=tmp_path)
+    legacy_picker.state_dir.mkdir(parents=True)
+    save_active(legacy_picker.active_selection_path, ActiveSelection(
+        applied_at="now", run_id="legacy", symbols=[ActiveSymbol("LEGACY", .02, .04)]
+    ))
+    schedule_allocation(paths, amount=100.0, currency="USD")
+
+    received: dict[str, object] = {}
+
+    def fake_rebalance(broker, **kwargs):
+        received.update(kwargs)
+        return {"orders": [], "skipped": [], "executed": True}
+
+    monkeypatch.setattr("app.live.control.execute_rebalance_to_equal", fake_rebalance)
+    result = execute_scheduled_allocation(InMemoryBroker(1000.0), paths=paths)
+
+    assert result is not None
+    assert received["symbols"] == ["ACCOUNT"]
+
+
+def test_failed_allocation_is_deferred_and_never_retried_automatically(tmp_path, monkeypatch) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=100.0, currency="USD")
+    calls = 0
+
+    def fail_rebalance(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("broker unavailable")
+
+    monkeypatch.setattr("app.live.control.execute_rebalance_to_equal", fail_rebalance)
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+    first = execute_scheduled_allocation(broker, paths=paths)
+    second = execute_scheduled_allocation(broker, paths=paths)
+
+    assert first is not None and first["status"] == DEFERRED
+    assert second is None
+    assert calls == 1
+    plan = load_capital_plan(paths.capital_plan_path)
+    assert plan is not None and plan.status == DEFERRED
+
+
+def test_partial_bounce_gated_allocation_retries_until_it_completes(tmp_path, monkeypatch) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=100.0, currency="USD")
+    calls = 0
+
+    def rebalance_when_ready(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {
+                "orders": [],
+                "skipped": [{"symbol": "AAA", "reason": "bounce_gate"}],
+                "executed": True,
+            }
+        return {"orders": [{"symbol": "AAA", "side": "BUY"}], "skipped": [], "executed": True}
+
+    monkeypatch.setattr("app.live.control.execute_rebalance_to_equal", rebalance_when_ready)
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+
+    first = execute_scheduled_allocation(broker, paths=paths)
+    waiting = load_capital_plan(paths.capital_plan_path)
+    second = execute_scheduled_allocation(broker, paths=paths)
+    completed = load_capital_plan(paths.capital_plan_path)
+
+    assert first is not None and first["status"] == PARTIAL
+    assert waiting is not None and waiting.status == PARTIAL
+    assert second is not None and second["status"] == COMPLETED
+    assert completed is not None and completed.status == COMPLETED
+    assert calls == 2
+
+
+def test_after_hours_plan_is_saved_without_submitting_orders(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=500.0, currency="USD")
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+
+    run_live_once(
+        paths,
+        broker,
+        RiskController(paths.risk_path),
+        AuditLog(paths.audit_log_path),
+        # 22:00 UTC is after the US regular session in late September.
+        datetime(2026, 9, 23, 22, 0, tzinfo=timezone.utc),
+        {"AAA": 100.0},
+        {"AAA": "after-hours-bar"},
+    )
+
+    plan = load_capital_plan(paths.capital_plan_path)
+    assert plan is not None and plan.status == PENDING
+    assert broker.orders == []
+
+
+def test_partial_allocation_allows_protective_strategy_sell(tmp_path, monkeypatch) -> None:
+    paths = _paths(tmp_path)
+    save_live_config(
+        paths.config_path,
+        LiveConfig(
+            mode=TradingMode.broker_paper,
+            symbols=["AAA"],
+            assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=4.0)],
+            trading_enabled=True,
+        ),
+    )
+    schedule_allocation(paths, amount=500.0, currency="USD")
+    plan = load_capital_plan(paths.capital_plan_path)
+    assert plan is not None
+    plan.status = PARTIAL
+    plan.note = "Waiting to complete: BBB (bounce_gate)"
+    save_capital_plan(paths.capital_plan_path, plan)
+    paths.state_path.write_text(
+        '{"assets": {"AAA": {"cash": 0, "shares": 10, "peak": 100, "trough": null, "last_price": 100}}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "app.live_worker.execute_scheduled_allocation",
+        lambda *_args, **_kwargs: {"status": PARTIAL, "orders": [], "skipped": [{"reason": "bounce_gate"}]},
+    )
+    broker = InMemoryBroker(0.0, positions={"AAA": 10.0}, last_prices={"AAA": 90.0})
+
+    out = run_live_once(
+        paths,
+        broker,
+        RiskController(paths.risk_path),
+        AuditLog(paths.audit_log_path),
+        datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        {"AAA": 90.0},
+        {"AAA": "drop-bar"},
+    )
+
+    decision = next(row for row in out["decisions"] if row["symbol"] == "AAA")
+    assert decision["signal"] == "SELL"
+    assert broker.get_positions().get("AAA", 0.0) == 0.0
