@@ -582,7 +582,7 @@ Priority meanings:
 
 ---
 
-- [ ] **10. P2 — Bounce gate is evaluated before zero-quantity completion**
+- [x] **10. P2 — Bounce gate is evaluated before zero-quantity completion**
 
   **Problem statement.** In `plan_rebalance_to_equal`, the code checks the
   bounce gate before calculating whether the dollar deficit is large enough to
@@ -611,6 +611,34 @@ Priority meanings:
   - A sleeve with deficit below one share does not keep a plan partial.
   - A sleeve with a real whole-share deficit still respects the bounce gate.
   - Tests cover both cases.
+
+  **Resolution — 2026-12-29.**
+
+  - Commit `cb3a7eb` — `Complete sub-share allocation deficits before bounce
+    checks`.
+  - `plan_rebalance_to_equal` now computes the whole-share deficit before
+    applying the bounce gate. A remaining deficit too small to buy one share is
+    classified as `zero_quantity`; a real whole-share deficit still fails
+    closed behind `bounce_gate` or the more specific entry-gate reason.
+  - Regression coverage added at both levels:
+    - direct rebalance planning: sub-one-share deficit returns
+      `zero_quantity` even when the gate is false, while a real deficit still
+      returns `bounce_gate`;
+    - scheduled allocation integration: a nearly complete held position
+      completes the capital plan without submitting an impossible fractional
+      order.
+  - Full local test suite: **476 passed**.
+  - Deployed `app/live/budget.py` to the Paper VPS on 2026-12-29 around
+    23:40 UTC. Pre-deployment backup:
+    `/home/ubuntu/autonomous-trade-backups/zero-quantity-20261229T234005Z`.
+    Remote SHA-256 matched the committed file and Python compile checks passed.
+  - Remote production-code smoke test passed for both required cases:
+    sub-one-share deficit -> `zero_quantity`; whole-share deficit ->
+    `bounce_gate`.
+  - A complete post-deployment Paper worker cycle was observed at
+    approximately 23:41 UTC. It was correctly an after-hours/no-order cycle,
+    completed successfully, and had no traceback. This deployment does not
+    change item 4's remaining regular-hours supervision requirement.
 
 ---
 
