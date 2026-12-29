@@ -362,6 +362,22 @@ Priority meanings:
     351.87 CAD)`, FTNT `Capital top-up: waiting for >= 300.47 CAD`, and PANW
     `Capital top-up: waiting for >= 735.99 CAD`; the dashboard service returned
     HTTP 200.
+  - Commit `c8b7c52` — `Make positions table status phase-aware`. The old raw
+    `Why` column was replaced by a controlled `Status` column. It now separates
+    the controller/phase (capital allocation, ordinary strategy, exit/rotation,
+    broker transition, or safety blocker) from the exact trigger in
+    `Next buy/sell`, avoids raw internal strings such as `No signal`, and uses
+    market-hours-aware wording instead of claiming a gate is immediately
+    executable after hours. Full local suite: **474 passed**.
+  - Deployed those dashboard-only files to the Paper VPS on 2026-12-29 around
+    23:31 UTC. Pre-deployment backup:
+    `/home/ubuntu/autonomous-trade-backups/positions-status-20261229T233150Z`.
+    Remote hashes matched, Python compile checks passed, the dashboard service
+    restarted successfully, and it returned HTTP 200.
+  - Production dashboard dataflow after that deployment produced rows such as
+    SN `Capital entry: gate passed; waits for regular-hours execution` with
+    status `Capital allocation · first entry · ordinary buys paused`, while
+    FTNT/PANW showed `Capital allocation · top-up · ordinary buys paused`.
 
   **Remaining acceptance step.**
 
