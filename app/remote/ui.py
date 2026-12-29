@@ -890,7 +890,7 @@ def _show_html_table(
     *,
     wrap_cols: tuple[str, ...] = (),
 ) -> None:
-    """HTML table so long Next buy/sell / Why text actually wraps."""
+    """HTML table so long Next buy/sell / Status text actually wraps."""
     cols = list(rows[0].keys())
     wrap_set = {c for c in wrap_cols if c in cols}
     # Compact numeric-ish cols stay narrow; wrap cols get the remaining width.
@@ -954,7 +954,7 @@ def _show_table(
         st.info(empty)
         return
     # Streamlit st.dataframe truncates long cells and will not wrap — use HTML
-    # whenever the caller asks for wrap columns (positions Next buy/sell / Why).
+    # whenever the caller asks for wrap columns (positions Next buy/sell / Status).
     if wrap_cols:
         _show_html_table(st, rows, wrap_cols=wrap_cols)
         return
@@ -986,6 +986,18 @@ def _fmt_whole_shares(n: Any) -> str:
         return f"{int(n):,}"
     except (TypeError, ValueError):
         return "—"
+
+
+def _positions_global_blocker(status: dict[str, Any]) -> str | None:
+    """Account-wide blocker that applies to every position row."""
+    drift = status.get("position_drift")
+    if isinstance(drift, list) and drift:
+        return "trading paused; manual review required"
+    if status.get("trading_enabled") is False:
+        return "trading disabled or paused"
+    if status.get("incident"):
+        return "risk incident active; review required"
+    return None
 
 
 def _account_next_plan(
@@ -1036,7 +1048,11 @@ def _account_next_plan(
             except (TypeError, ValueError):
                 ready = bool(gate.get("allowed"))
             if ready:
-                return f"{label}: ready now (trigger ≥ {_money(trigger)})"
+                if row.get("market_open") is False:
+                    return f"{label}: gate passed; waits for regular-hours execution (trigger ≥ {_money(trigger)})"
+                if row.get("market_open") is True:
+                    return f"{label}: gate passed; eligible at next worker cycle (trigger ≥ {_money(trigger)})"
+                return f"{label}: gate passed (trigger ≥ {_money(trigger)})"
             return f"{label}: waiting for ≥ {_money(trigger)}"
         if reason:
             return f"{label}: {reason.replace('_', ' ')}"
@@ -1045,7 +1061,7 @@ def _account_next_plan(
     if shares > 0:
         bits: list[str] = []
         if row.get("sell_trigger") is not None:
-            bits.append(f"Sell at {_money(row.get('sell_trigger'))}")
+            bits.append(f"Sell if ≤ {_money(row.get('sell_trigger'))}")
         bits.append(f"all {_fmt_whole_shares(shares)} sh")
         # Explain under/over vs equal-sleeve target (Save & rebalance).
         try:
@@ -1096,6 +1112,77 @@ def _account_next_plan(
     return " · ".join(bits) if bits else "—"
 
 
+def _account_row_status(row: dict[str, Any]) -> str:
+    """User-facing position controller/phase/blocker, never raw worker jargon."""
+    blocker = str(row.get("global_blocker") or "").strip()
+    if blocker:
+        return f"Safety · {blocker}"
+
+    reason = str(row.get("reason") or "").strip()
+    reason_l = reason.lower()
+    flag = str(row.get("flag") or "").strip().lower()
+    try:
+        shares = float(row.get("shares") or 0.0)
+    except (TypeError, ValueError):
+        shares = 0.0
+    try:
+        required_sell_qty = float(row.get("required_sell_qty") or 0.0)
+    except (TypeError, ValueError):
+        required_sell_qty = 0.0
+
+    if row.get("required_sell_order_id") or "required rebalance sell is still open" in reason_l:
+        return "Broker · required sell order in flight"
+    if bool(row.get("exit_pending")) or "exit pending — selling" in reason_l:
+        return "Exit/rotation · selling remaining broker shares"
+    if "hard rotate" in reason_l:
+        return "Exit/rotation · hard rotate in progress"
+    if flag == "exit only" or "dropped from picker" in reason_l:
+        return "Exit/rotation · sells only; buys blocked"
+    if required_sell_qty > 1e-9 or "required sell to reach" in reason_l:
+        return "Exit/rotation · rebalance sell required"
+
+    if "capital allocation plan controls orders this cycle" in reason_l and not row.get("allocation_pending"):
+        return "Capital allocation · orders controlled this cycle"
+
+    if row.get("allocation_pending"):
+        gate = row.get("capital_gate") if isinstance(row.get("capital_gate"), dict) else {}
+        gate_type = str(gate.get("gate") or "")
+        if gate_type == "first_entry_20h":
+            phase = "first entry"
+        elif gate_type == "held_topup_fresh":
+            phase = "top-up"
+        else:
+            phase = "active"
+        gate_reason = str(gate.get("reason") or "")
+        if gate_reason == "missing_price":
+            blocker_text = "waiting for valid price"
+        elif gate_reason == "entry_history_pending":
+            blocker_text = "waiting for hourly history"
+        else:
+            blocker_text = "ordinary buys paused"
+        return f"Capital allocation · {phase} · {blocker_text}"
+
+    if "first-entry trailing sell waits" in reason_l:
+        return "Ordinary strategy · new entry; protection starts after first completed post-entry bar"
+    if "need 20 regular-hours hourly closes" in reason_l:
+        return "Ordinary strategy · building hourly history"
+    if "can't afford" in reason_l or "no buy-pool room" in reason_l:
+        return "Ordinary strategy · blocked by available cash"
+    if "order cap" in reason_l or "daily cap" in reason_l:
+        return "Ordinary strategy · blocked by order cap"
+    if "base top-up" in reason_l or bool(row.get("topup_pending")):
+        return "Ordinary strategy · base top-up watch"
+    if "extra-pool" in reason_l:
+        return "Ordinary strategy · extra-share watch"
+    if shares > 0:
+        return "Ordinary strategy · holding; trailing protection active"
+    if flag == "awaiting buy":
+        return "Ordinary strategy · first-entry watch"
+    if shares <= 0:
+        return "Ordinary strategy · flat; re-entry watch"
+    return "—"
+
+
 def _account_holdings_table(
     rows: list[dict[str, Any]],
     *,
@@ -1138,7 +1225,7 @@ def _account_holdings_table(
                 "Value": _cell(
                     row.get("stock_value") if row.get("stock_value") is not None else row.get("mkt_value")
                 ),
-                "Orders today": orders_txt,
+                "Strategy orders today": orders_txt,
                 "Strategy low": _cell(row.get("trough")) if row.get("trough") is not None else "—",
                 "Strategy high": _cell(row.get("peak")) if row.get("peak") is not None else "—",
                 "Next buy/sell": _account_next_plan(
@@ -1149,7 +1236,7 @@ def _account_holdings_table(
                     fx_rates=fx_rates,
                     account_currency=account_currency,
                 ),
-                "Why": str(row.get("reason") or "—"),
+                "Status": _account_row_status(row),
             }
         )
     return out
@@ -2684,6 +2771,11 @@ def render_live_tab(
     fx = status.get("usd_cad_rate")
     fx_rate = float(fx) if isinstance(fx, (int, float)) and float(fx) > 0 else None
     fx_map = status.get("fx_rates") if isinstance(status.get("fx_rates"), dict) else None
+    market_open = (
+        last_preview.get("rth_ok")
+        if isinstance(last_preview, dict) and isinstance(last_preview.get("rth_ok"), bool)
+        else None
+    )
     money = live_money_snapshot(
         positions=status.get("positions") or [],
         total_cash=status.get("total_cash"),
@@ -2727,6 +2819,8 @@ def render_live_tab(
         capital_gate_preview=status.get("capital_allocation_gate_preview")
         if isinstance(status.get("capital_allocation_gate_preview"), dict)
         else None,
+        market_open=market_open,
+        global_blocker=_positions_global_blocker(status),
     )
     acct_ccy = str(money.get("account_currency") or acct_ccy).upper()
 
@@ -2794,9 +2888,22 @@ def render_live_tab(
             fx_note = f"Amounts in {stock_ccy}. "
         st.caption(
             fx_note
-            + f"Orders today capped at **{cap}/symbol** (Safety & limits). "
-            "Signal buys use **buy pool**; equal sleeves use **Save & rebalance**."
+            + f"Strategy orders today are capped at **{cap}/symbol** (Safety & limits). "
+            "Capital-plan allocation orders are currently tracked in decision history rather than "
+            "this per-row strategy-order counter. Signal buys use **buy pool**; equal sleeves use "
+            "**Save & rebalance**."
         )
+        if status.get("marks_source") == "ibkr":
+            st.caption(
+                "Price is the latest IBKR mark available to the dashboard. Trading gates use "
+                "the worker's completed hourly closes from regular market hours, so the displayed price can "
+                "differ from the price used for the latest decision."
+            )
+        else:
+            st.caption(
+                "Price is the last saved worker/file price because live IBKR marks are unavailable. "
+                "Trading gates use completed hourly closes from regular market hours."
+            )
         plan = status.get("capital_plan")
         if isinstance(plan, dict) and plan.get("status") in {"scheduled", "running", "partial", "deferred"}:
             st.caption(
@@ -2819,7 +2926,7 @@ def render_live_tab(
                 fx_rates=fx_map,
             ),
             "No active sleeves in the book.",
-            wrap_cols=("Why", "Next buy/sell"),
+            wrap_cols=("Status", "Next buy/sell"),
         )
         actions = last.get("actions") if isinstance(last, dict) else None
         action_txt = ", ".join(str(a) for a in actions) if actions else "no orders"

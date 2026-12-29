@@ -32,7 +32,18 @@ def test_load_live_status(tmp_path: Path) -> None:
             {
                 "cash_usd": 2000.0,
                 "assets": {
-                    "AAPL": {"shares": 2.0, "cash": 0.0, "last_price": 100.0, "peak": 110, "trough": None},
+                    "AAPL": {
+                        "shares": 2.0,
+                        "cash": 0.0,
+                        "last_price": 100.0,
+                        "peak": 110,
+                        "trough": None,
+                        "exit_pending": True,
+                        "required_sell_qty": 1.0,
+                        "required_sell_order_id": "abc",
+                        "first_entry_filled_at": "2026-10-17T14:00:00+00:00",
+                        "topup_pending": True,
+                    },
                     "MSFT": {"shares": 0.0, "cash": 1000.0, "last_price": 400.0, "peak": None, "trough": 390},
                 },
             }
@@ -61,6 +72,12 @@ def test_load_live_status(tmp_path: Path) -> None:
     assert status["trading_enabled"] is True
     assert status["cash_usd"] == 2000.0
     assert {p["symbol"] for p in status["positions"]} == {"AAPL", "MSFT"}
+    aapl = next(p for p in status["positions"] if p["symbol"] == "AAPL")
+    assert aapl["exit_pending"] is True
+    assert aapl["required_sell_qty"] == 1.0
+    assert aapl["required_sell_order_id"] == "abc"
+    assert aapl["first_entry_filled_at"] == "2026-10-17T14:00:00+00:00"
+    assert aapl["topup_pending"] is True
     assert status["last_cycle"]["price_source"] == "ibkr_rth_hourly"
 
 

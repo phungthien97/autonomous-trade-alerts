@@ -277,6 +277,8 @@ def position_rows(
     allocation_target_usd: float | None = None,
     allocation_pending: bool = False,
     capital_gate_preview: dict[str, Any] | None = None,
+    market_open: bool | None = None,
+    global_blocker: str | None = None,
 ) -> list[dict[str, Any]]:
     """Enrich positions with mkt_value, weight_pct, and buy/sell distance cues."""
     flags = {str(row.get("symbol")): row for row in (picker_active or []) if row.get("symbol")}
@@ -436,6 +438,13 @@ def position_rows(
                 "last_action": row.get("last_action"),
                 "orders_today": int(orders_by_sym.get(sym) or 0),
                 "capital_gate": capital_gate,
+                "exit_pending": bool(row.get("exit_pending")),
+                "required_sell_qty": float(row.get("required_sell_qty") or 0.0),
+                "required_sell_order_id": row.get("required_sell_order_id"),
+                "first_entry_filled_at": row.get("first_entry_filled_at"),
+                "topup_pending": bool(row.get("topup_pending")),
+                "market_open": market_open,
+                "global_blocker": global_blocker,
             }
         )
     return out
@@ -530,6 +539,8 @@ def live_money_snapshot(
     allocation_target_usd: float | None = None,
     allocation_pending: bool = False,
     capital_gate_preview: dict[str, Any] | None = None,
+    market_open: bool | None = None,
+    global_blocker: str | None = None,
     cycle_reasons: dict[str, str] | None = None,
     orders_today_by_symbol: dict[str, int] | None = None,
     now: datetime | None = None,
@@ -747,6 +758,8 @@ def live_money_snapshot(
         allocation_target_usd=allocation_target_usd,
         allocation_pending=allocation_pending,
         capital_gate_preview=capital_gate_preview,
+        market_open=market_open,
+        global_blocker=global_blocker,
     )
     # Live IBKR Canada paper is CAD; never invent USD when the broker tag is missing.
     if account_currency:

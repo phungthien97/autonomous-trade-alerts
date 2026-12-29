@@ -47,6 +47,11 @@ def _positions_from_assets(assets: dict[str, Any]) -> list[dict[str, Any]]:
                 "trough": row.get("trough"),
                 "initial_cash": row.get("initial_cash"),
                 "last_action": row.get("last_action"),
+                "exit_pending": bool(row.get("exit_pending")),
+                "required_sell_qty": float(row.get("required_sell_qty") or 0.0),
+                "required_sell_order_id": row.get("required_sell_order_id"),
+                "first_entry_filled_at": row.get("first_entry_filled_at"),
+                "topup_pending": bool(row.get("topup_pending")),
             }
         )
     rows.sort(key=lambda r: r["symbol"])

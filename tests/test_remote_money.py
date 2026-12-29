@@ -411,6 +411,7 @@ def test_capital_gate_preview_is_used_for_positions_table_text() -> None:
         trading_budget_usd=200.0,
         allocation_pending=True,
         capital_gate_preview=preview,
+        market_open=False,
         picker_active=[
             {"symbol": "AAA", "buy_rise": 0.01, "sell_drop": 0.02},
             {"symbol": "BBB", "buy_rise": 0.01, "sell_drop": 0.02},
@@ -421,14 +422,107 @@ def test_capital_gate_preview_is_used_for_positions_table_text() -> None:
     assert by["AAA"]["capital_gate"]["trigger"] == pytest.approx(98.98)
     assert by["AAA"]["capital_gate"]["allowed"] is True
     flat_text = _account_next_plan(by["AAA"])
-    assert "Capital entry: ready now" in flat_text
+    assert "Capital entry: gate passed; waits for regular-hours execution" in flat_text
     assert "98.98 USD" in flat_text
     assert "ordinary re-entry" not in flat_text
 
     assert by["BBB"]["capital_gate"]["trigger"] == pytest.approx(50.5)
     held_text = _account_next_plan(by["BBB"])
-    assert "Sell at 53.90 USD" in held_text
+    assert "Sell if ≤ 53.90 USD" in held_text
     assert "Capital top-up: waiting for ≥ 50.50 USD" in held_text
+
+
+def test_positions_table_status_uses_controlled_phase_language() -> None:
+    from app.remote.ui import _account_holdings_table, _account_row_status
+
+    capital_row = {
+        "symbol": "AAA",
+        "shares": 0.0,
+        "price": 100.0,
+        "allocation_pending": True,
+        "capital_gate": {"gate": "first_entry_20h", "reason": None},
+        "reason": "No signal",
+    }
+    assert _account_row_status(capital_row) == "Capital allocation · first entry · ordinary buys paused"
+
+    topup_row = {
+        **capital_row,
+        "shares": 2.0,
+        "capital_gate": {"gate": "held_topup_fresh", "reason": "bounce_gate"},
+    }
+    assert _account_row_status(topup_row) == "Capital allocation · top-up · ordinary buys paused"
+
+    held_row = {"symbol": "BBB", "shares": 2.0, "price": 100.0, "reason": "No signal"}
+    assert _account_row_status(held_row) == "Ordinary strategy · holding; trailing protection active"
+
+    flat_row = {"symbol": "CCC", "shares": 0.0, "price": 100.0, "reason": "No signal"}
+    assert _account_row_status(flat_row) == "Ordinary strategy · flat; re-entry watch"
+
+    table = _account_holdings_table([capital_row])[0]
+    assert "Status" in table
+    assert "Why" not in table
+    assert "Strategy orders today" in table
+    assert table["Status"] == "Capital allocation · first entry · ordinary buys paused"
+
+
+def test_positions_table_status_prioritizes_safety_and_rotation() -> None:
+    from app.remote.ui import _account_row_status
+
+    row = {
+        "symbol": "AAA",
+        "shares": 1.0,
+        "allocation_pending": True,
+        "capital_gate": {"gate": "held_topup_fresh"},
+        "global_blocker": "trading paused; manual review required",
+    }
+    assert _account_row_status(row) == "Safety · trading paused; manual review required"
+
+    exit_row = {"symbol": "BBB", "shares": 1.0, "flag": "exit only", "reason": "No signal"}
+    assert _account_row_status(exit_row) == "Exit/rotation · sells only; buys blocked"
+
+    order_row = {"symbol": "CCC", "shares": 1.0, "required_sell_order_id": "123", "reason": "No signal"}
+    assert _account_row_status(order_row) == "Broker · required sell order in flight"
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        ({"shares": 1.0, "reason": "First-entry trailing sell waits for a completed post-entry bar"}, "Ordinary strategy · new entry; protection starts after first completed post-entry bar"),
+        ({"shares": 0.0, "reason": "Entry waiting: need 20 regular-hours hourly closes (have 7)"}, "Ordinary strategy · building hourly history"),
+        ({"shares": 0.0, "reason": "can't afford 1 share"}, "Ordinary strategy · blocked by available cash"),
+        ({"shares": 1.0, "reason": "Base top-up waiting for bounce from $50.00"}, "Ordinary strategy · base top-up watch"),
+        ({"shares": 0.0, "reason": "Extra-pool bounce reached from $50.00"}, "Ordinary strategy · extra-share watch"),
+        ({"shares": 1.0, "reason": "Hard rotate — flattening book before new sleeves"}, "Exit/rotation · hard rotate in progress"),
+        ({"shares": 1.0, "required_sell_qty": 1.0, "reason": "No signal"}, "Exit/rotation · rebalance sell required"),
+        ({"shares": 0.0, "allocation_pending": True, "capital_gate": {"gate": "first_entry_20h", "reason": "missing_price"}}, "Capital allocation · first entry · waiting for valid price"),
+        ({"shares": 0.0, "allocation_pending": True, "capital_gate": {"gate": "first_entry_20h", "reason": "entry_history_pending"}}, "Capital allocation · first entry · waiting for hourly history"),
+    ],
+)
+def test_positions_table_status_scenarios(row: dict, expected: str) -> None:
+    from app.remote.ui import _account_row_status
+
+    assert _account_row_status({"symbol": "AAA", **row}) == expected
+
+
+def test_capital_gate_ready_wording_depends_on_market_hours() -> None:
+    from app.remote.ui import _account_next_plan
+
+    row = {
+        "symbol": "AAA",
+        "shares": 0.0,
+        "planned_shares": 1,
+        "buy_budget": 100.0,
+        "allocation_pending": True,
+        "capital_gate": {
+            "gate": "first_entry_20h",
+            "price": 100.0,
+            "trigger": 99.0,
+            "allowed": True,
+        },
+    }
+    assert "waits for regular-hours execution" in _account_next_plan({**row, "market_open": False})
+    assert "eligible at next worker cycle" in _account_next_plan({**row, "market_open": True})
+    assert "gate passed (trigger" in _account_next_plan({**row, "market_open": None})
 
 
 def test_positions_table_labels_ordinary_trigger_when_no_capital_plan() -> None:
