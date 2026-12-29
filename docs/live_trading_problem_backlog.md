@@ -172,65 +172,92 @@ Priority meanings:
 
 ---
 
-- [ ] **3. P0 — Capital-plan entries do not reliably initialize first-entry protection**
+- [x] **3. P0 — Capital-plan entries do not reliably initialize first-entry protection**
 
   **Problem statement.** The trailing-sell protection added after the December
   incidents depends on `first_entry_filled_at` and `first_entry_order_id`.
-  Current PANW and FTNT positions were opened by capital-plan orders on
-  2026-12-29, but both fields are still `null` in live state. Their peaks also
-  appear to be based on reference/bar marks rather than actual weighted-average
-  fills.
+  PANW and FTNT positions were opened by capital-plan orders on 2026-12-29,
+  but both fields were `null` in live state. Their peaks were also lower than
+  the actual weighted-average fills, which meant trailing-stop thresholds were
+  not anchored to the real entry prices.
 
-  **Evidence.**
+  **Evidence before the fix.**
 
-  - PANW filled 217 shares at 16:18 UTC, average price about 511.70.
-  - FTNT filled 533 shares at 17:09 UTC, average price about 208.12.
-  - Both rows still have `first_entry_filled_at: None` and
+  - PANW filled 217 shares at 16:18 UTC (11:18 AM Eastern), average price
+    511.70, order `2758`.
+  - FTNT filled 533 shares at 17:09 UTC (12:09 PM Eastern), average price
+    208.12, order `2772`.
+  - Both rows had `first_entry_filled_at: None` and
     `first_entry_order_id: None`.
-  - The deployed remote sync logic used a reference price when initializing
-    peak; local `main` has a partial improvement using actual fill metadata,
-    but it is not deployed and can still be defeated by problem 2.
+  - PANW peak was 511.45 despite the 511.70 fill; FTNT peak was 208.02 despite
+    the 208.12 fill.
+  - A remote memory regression exposed one additional subtle bug: even when
+    the allocation initialized peak correctly, the worker could immediately
+    raise that peak using the pre-entry/entry-overlapping hourly bar.
 
-  **Why this matters.** Without first-entry metadata, a new position can be
-  evaluated using a pre-entry or entry-overlapping hourly bar. This recreates
+  **Why this mattered.** Without first-entry metadata, a new position could be
+  evaluated using a pre-entry or entry-overlapping hourly bar. This recreated
   the failure class behind the rapid SN loss on Dec 14. Incorrect peak
-  initialization also makes trailing stops differ from the intended fill-based
-  risk rule.
+  initialization also made trailing stops less protective than intended.
 
-  **Fix direction.**
+  **Resolution — 2026-12-29.**
 
-  - Record actual fill time, order ID, quantity, and weighted-average fill for
-    every capital-plan buy.
-  - Initialize first-entry peak from the actual average fill.
-  - Preserve these fields through worker reloads and later state writes.
-  - Ensure partial fills and later top-ups follow the documented policy.
-  - Add replay tests for the Dec 14 SN case and the Dec 29 PANW/FTNT
-    capital-plan case.
-
-  **Acceptance criteria.**
-
-  - Every flat-to-long allocation fill persists first-entry timestamp/order ID.
-  - Initial peak equals actual weighted-average first fill price.
-  - A trailing sell cannot use a bar whose start is before or equal to the
-    first fill.
-  - Fields survive process restart and at least two subsequent worker cycles.
+  - Repo commits:
+    - `c20ba64` — `Initialize first-entry protection from broker fills`
+    - `19db0bb` — `Freeze first-entry state on pre-entry bars`
+  - Broker order results now carry a best-available first-execution timestamp.
+    IBKR execution timestamps are used when present and plausible; otherwise
+    the broker-confirmed completion time is used. The timestamp is propagated
+    through order execution and written into fill audit events.
+  - Capital-plan flat-to-long fills now persist first-entry timestamp/order ID
+    and initialize peak from actual weighted-average fill price rather than
+    the reference/bar price.
+  - Later top-ups do not overwrite an existing first entry. Flat positions
+    clear stale first-entry operational state.
+  - The worker no longer updates trailing peak/trough state from a bar whose
+    start is before or equal to the first fill. A trailing sell remains blocked
+    until a completed post-entry bar, as before.
+  - Regression coverage includes exact broker fill metadata, allocation
+    top-ups, pre-entry peak freeze, post-entry sell permission, audit repair,
+    and worker integration.
+  - Full local test suite after the final change: 444 passed.
+  - Deployed the committed implementation to the Paper VPS. Remote memory
+    regression using production code passed, including the exact fill timestamp
+    and pre-entry peak freeze.
+  - Repaired existing production state conservatively from audit-fill history.
+    Pre-repair backup:
+    `/home/ubuntu/autonomous-trade-backups/first-entry-20261229T195756Z/state.json.pre-repair`.
+  - Repaired values now present in
+    `/opt/autonomous-trade-alerts/accounts/DUR235447/live/state.json`:
+    - PANW: order `2758`, filled at `2026-12-29T16:18:22.172758+00:00`
+      (11:18 AM Eastern), peak 511.70, 217 shares.
+    - FTNT: order `2772`, filled at `2026-12-29T17:09:09.449075+00:00`
+      (12:09 PM Eastern), peak 208.12, 533 shares.
+  - Four complete post-deployment worker cycles were observed at 20:02, 20:07,
+    20:12, and 20:17 UTC (3:02–3:17 PM Eastern). There were no tracebacks or
+    worker errors. First-entry fields and fill-based peaks survived every
+    process restart/cycle.
+  - No new real capital-plan buy has occurred after deployment; the direct
+    production-code memory regression is the proof for future fills. Existing
+    positions are repaired and protected now.
 
 ---
 
 - [ ] **4. P1 — Rebalance trough tracking is unreliable and not versioned by plan**
 
   **Problem statement.** Allocation bounce gates depend on persisted
-  `rebalance_troughs`, but updates are vulnerable to the worker overwrite in
-  problem 2. The troughs also do not appear to be versioned, reset, or cleared
-  per capital-plan ID, so stale trough state can leak across independent plans.
+  `rebalance_troughs`. The worker-overwrite portion was fixed in problem 2,
+  but the troughs still do not appear to be versioned, reset, or cleared per
+  capital-plan ID, so stale trough state can leak across independent plans.
 
   **Evidence.**
 
-  - Live top-level SN trough remained `249.46` while the allocation price used
-    in the same period was lower at `249.24`.
-  - Asset-level `rebalance_trough` is `None` for all active symbols.
-  - `_bounce_ok_map()` intends to persist `min(old_trough, current_price)`, but
-    the worker can overwrite those writes at the end of the cycle.
+  - Before problem 2 was fixed, live top-level SN trough remained `249.46`
+    while the allocation price used in the same period was lower at `249.24`,
+    and asset-level `rebalance_trough` was `None` for all active symbols.
+  - After problem 2, troughs do ratchet and persist across worker cycles.
+  - The trough keys are still plain symbols such as `SN`; they are not
+    namespaced by the active capital-plan ID.
 
   **Why this matters.** A bounce gate is meaningful only if the trough is a
   true persisted low for the current allocation episode. If troughs reset
