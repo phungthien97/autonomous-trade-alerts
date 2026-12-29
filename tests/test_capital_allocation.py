@@ -224,6 +224,7 @@ def test_worker_preserves_allocation_state_written_during_cycle(tmp_path) -> Non
         datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
         {"AAA": 100.0},
         {"AAA": "2026-09-23T13:00:00+00:00"},
+        {"AAA": [98.0] * 20},
     )
 
     assert broker.get_positions().get("AAA", 0.0) > 0.0
@@ -232,8 +233,8 @@ def test_worker_preserves_allocation_state_written_during_cycle(tmp_path) -> Non
     assert row["first_entry_filled_at"]
     assert row["first_entry_order_id"]
     assert row["peak"] == pytest.approx(100.0)
-    assert state["rebalance_troughs"]["AAA"] == pytest.approx(98.0)
-    assert row["rebalance_trough"] == pytest.approx(98.0)
+    assert "AAA" not in state["rebalance_troughs"]
+    assert "rebalance_trough" not in row
 
 
 def test_partial_allocation_allows_protective_strategy_sell(tmp_path, monkeypatch) -> None:
@@ -315,6 +316,7 @@ def test_allocation_flat_fill_uses_broker_fill_metadata_not_reference(tmp_path) 
         paths=paths,
         pause_worker=False,
         now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        entry_closes={"AAA": [98.0] * 20},
     )
 
     state = json.loads(paths.state_path.read_text(encoding="utf-8"))
@@ -344,6 +346,13 @@ def test_allocation_topup_does_not_reset_existing_first_entry(tmp_path) -> None:
                 }
             },
             "rebalance_troughs": {"AAA": 98.0},
+            "rebalance_trough_meta": {
+                "AAA": {
+                    "plan_id": "plan-1",
+                    "started_at": "2026-09-23T13:00:00+00:00",
+                    "updated_at": "2026-09-23T13:00:00+00:00",
+                }
+            },
         }),
         encoding="utf-8",
     )
@@ -357,6 +366,7 @@ def test_allocation_topup_does_not_reset_existing_first_entry(tmp_path) -> None:
         paths=paths,
         pause_worker=False,
         now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        allocation_id="plan-1",
     )
 
     state = json.loads(paths.state_path.read_text(encoding="utf-8"))
@@ -413,6 +423,7 @@ def test_worker_does_not_update_first_entry_peak_from_pre_entry_bar(tmp_path) ->
         datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
         {"AAA": 100.0},
         {"AAA": "2026-09-23T13:00:00+00:00"},
+        {"AAA": [98.0] * 20},
     )
 
     state = json.loads(paths.state_path.read_text(encoding="utf-8"))
@@ -463,8 +474,327 @@ def test_worker_writes_plain_capital_plan_audit_details(tmp_path, monkeypatch) -
     )
     payload = event["payload"]
     assert payload["symbols"] == ["AAA", "BBB"]
-    assert payload["waiting_detail"] == "waiting for a price bounce: AAA, BBB"
+    assert payload["waiting_detail"] == "waiting for a top-up price bounce: AAA, BBB"
     assert payload["reason"] == (
-        "Capital allocation is still in progress; waiting for a price bounce: AAA, BBB. "
+        "Capital allocation is still in progress; waiting for a top-up price bounce: AAA, BBB. "
         "Budget: $500.00 USD."
     )
+
+
+def test_flat_allocation_entry_uses_rolling_twenty_hour_low(tmp_path) -> None:
+    from app.live.control import execute_rebalance_to_equal
+
+    paths = _paths(tmp_path)
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+
+    result = execute_rebalance_to_equal(
+        broker,
+        symbols=["AAA"],
+        budget_usd=500.0,
+        dry_run=False,
+        paths=paths,
+        pause_worker=False,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        entry_closes={"AAA": [98.0] * 20},
+        allocation_id="plan-1",
+    )
+
+    assert broker.get_positions()["AAA"] > 0
+    assert result["orders"]
+    assert result["gate_details"]["AAA"]["gate"] == "first_entry_20h"
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert "AAA" not in state.get("rebalance_troughs", {})
+    assert "AAA" not in state.get("rebalance_trough_meta", {})
+
+
+def test_flat_allocation_entry_waits_for_enough_hourly_history(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=500.0, currency="USD")
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+
+    result = execute_scheduled_allocation(
+        broker,
+        paths=paths,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        entry_closes={"AAA": [98.0] * 19},
+    )
+
+    assert result is not None and result["status"] == PARTIAL
+    assert not broker.get_positions()
+    assert result["skipped"][0]["reason"] == "entry_history_pending"
+    plan = load_capital_plan(paths.capital_plan_path)
+    assert plan is not None and plan.status == PARTIAL
+    assert "entry_history_pending" in (plan.note or "")
+
+
+def test_flat_allocation_entry_waits_for_bounce_above_rolling_low(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=500.0, currency="USD")
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+
+    result = execute_scheduled_allocation(
+        broker,
+        paths=paths,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        entry_closes={"AAA": [99.5] * 20},
+    )
+
+    assert result is not None and result["status"] == PARTIAL
+    assert not broker.get_positions()
+    assert result["skipped"][0]["reason"] == "entry_bounce_waiting"
+
+
+def test_flat_allocation_entry_ignores_and_removes_stale_topup_trough(tmp_path) -> None:
+    from app.live.control import execute_rebalance_to_equal
+
+    paths = _paths(tmp_path)
+    paths.state_path.write_text(
+        json.dumps({
+            "assets": {"AAA": {"cash": 0.0, "shares": 0.0, "last_price": 100.0}},
+            "rebalance_troughs": {"AAA": 10.0},
+            "rebalance_trough_meta": {"AAA": {"plan_id": "old-plan"}},
+        }),
+        encoding="utf-8",
+    )
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+
+    result = execute_rebalance_to_equal(
+        broker,
+        symbols=["AAA"],
+        budget_usd=500.0,
+        dry_run=False,
+        paths=paths,
+        pause_worker=False,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        entry_closes={"AAA": [99.5] * 20},
+        allocation_id="plan-1",
+    )
+
+    assert not broker.get_positions()
+    assert result["skipped"][0]["reason"] == "entry_bounce_waiting"
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert "AAA" not in state["rebalance_troughs"]
+    assert "AAA" not in state["rebalance_trough_meta"]
+
+
+def test_held_topup_starts_fresh_even_when_rolling_entry_would_pass(tmp_path) -> None:
+    from app.live.control import execute_rebalance_to_equal
+
+    paths = _paths(tmp_path)
+    broker = InMemoryBroker(1000.0, positions={"AAA": 1.0}, last_prices={"AAA": 100.0})
+
+    result = execute_rebalance_to_equal(
+        broker,
+        symbols=["AAA"],
+        budget_usd=500.0,
+        dry_run=False,
+        paths=paths,
+        pause_worker=False,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        entry_closes={"AAA": [90.0] * 20},
+        allocation_id="plan-1",
+    )
+
+    assert broker.get_positions()["AAA"] == 1.0
+    assert result["skipped"][0]["reason"] == "bounce_gate"
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert state["rebalance_troughs"]["AAA"] == pytest.approx(100.0)
+    meta = state["rebalance_trough_meta"]["AAA"]
+    assert meta["plan_id"] == "plan-1"
+    assert meta["price_source"] == "broker_price_book"
+    assert meta["started_at"] == "2026-09-23T14:00:00+00:00"
+
+
+def test_held_topup_ratchets_and_triggers_only_after_same_plan_bounce(tmp_path) -> None:
+    from app.live.control import execute_rebalance_to_equal
+
+    paths = _paths(tmp_path)
+    broker = InMemoryBroker(1000.0, positions={"AAA": 1.0}, last_prices={"AAA": 100.0})
+    kwargs = dict(
+        symbols=["AAA"],
+        budget_usd=500.0,
+        paths=paths,
+        pause_worker=False,
+        allocation_id="plan-1",
+    )
+
+    first = execute_rebalance_to_equal(
+        broker,
+        dry_run=True,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        **kwargs,
+    )
+    broker.last_prices["AAA"] = 98.0
+    second = execute_rebalance_to_equal(
+        broker,
+        dry_run=True,
+        now=datetime(2026, 9, 23, 15, 0, tzinfo=timezone.utc),
+        **kwargs,
+    )
+    broker.last_prices["AAA"] = 100.0
+    third = execute_rebalance_to_equal(
+        broker,
+        dry_run=False,
+        now=datetime(2026, 9, 23, 16, 0, tzinfo=timezone.utc),
+        **kwargs,
+    )
+
+    assert first["skipped"][0]["reason"] == "bounce_gate"
+    assert second["skipped"][0]["reason"] == "bounce_gate"
+    assert third["orders"]
+    assert broker.get_positions()["AAA"] > 1.0
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert state["rebalance_troughs"]["AAA"] == pytest.approx(98.0)
+    meta = state["rebalance_trough_meta"]["AAA"]
+    assert meta["started_at"] == "2026-09-23T14:00:00+00:00"
+    assert meta["updated_at"] == "2026-09-23T16:00:00+00:00"
+
+
+def test_new_allocation_plan_resets_held_topup_trough(tmp_path) -> None:
+    from app.live.control import execute_rebalance_to_equal
+
+    paths = _paths(tmp_path)
+    paths.state_path.write_text(
+        json.dumps({
+            "assets": {"AAA": {"cash": 0.0, "shares": 1.0, "last_price": 100.0}},
+            "rebalance_troughs": {"AAA": 90.0},
+            "rebalance_trough_meta": {
+                "AAA": {
+                    "plan_id": "old-plan",
+                    "started_at": "2026-09-22T14:00:00+00:00",
+                    "updated_at": "2026-09-22T15:00:00+00:00",
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    broker = InMemoryBroker(1000.0, positions={"AAA": 1.0}, last_prices={"AAA": 100.0})
+
+    result = execute_rebalance_to_equal(
+        broker,
+        symbols=["AAA"],
+        budget_usd=500.0,
+        dry_run=False,
+        paths=paths,
+        pause_worker=False,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        entry_closes={"AAA": [90.0] * 20},
+        allocation_id="new-plan",
+    )
+
+    assert broker.get_positions()["AAA"] == 1.0
+    assert result["skipped"][0]["reason"] == "bounce_gate"
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert state["rebalance_troughs"]["AAA"] == pytest.approx(100.0)
+    assert state["rebalance_trough_meta"]["AAA"]["plan_id"] == "new-plan"
+
+
+def test_allocation_entry_can_fetch_close_history_from_broker(tmp_path) -> None:
+    from app.live.control import execute_rebalance_to_equal
+
+    class HistoryBroker(InMemoryBroker):
+        def latest_hourly_closes(self, symbols, use_rth=True):
+            return (
+                {sym: self.last_prices.get(sym, 0.0) for sym in symbols},
+                {},
+                {sym: [98.0] * 20 for sym in symbols},
+            )
+
+    paths = _paths(tmp_path)
+    broker = HistoryBroker(1000.0, last_prices={"AAA": 100.0})
+
+    execute_rebalance_to_equal(
+        broker,
+        symbols=["AAA"],
+        budget_usd=500.0,
+        dry_run=False,
+        paths=paths,
+        pause_worker=False,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        allocation_id="plan-1",
+    )
+
+    assert broker.get_positions()["AAA"] > 0
+
+
+def test_worker_preserves_fresh_topup_trough_written_during_cycle(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    save_live_config(
+        paths.config_path,
+        LiveConfig(
+            mode=TradingMode.broker_paper,
+            symbols=["AAA"],
+            total_cash=1000.0,
+            assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
+            trading_enabled=True,
+        ),
+    )
+    paths.state_path.write_text(
+        json.dumps({
+            "assets": {
+                "AAA": {
+                    "cash": 0.0,
+                    "shares": 1.0,
+                    "peak": 100.0,
+                    "trough": None,
+                    "last_price": 100.0,
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    schedule_allocation(paths, amount=500.0, currency="USD")
+    broker = InMemoryBroker(1000.0, positions={"AAA": 1.0}, last_prices={"AAA": 100.0})
+
+    run_live_once(
+        paths,
+        broker,
+        RiskController(paths.risk_path),
+        AuditLog(paths.audit_log_path),
+        datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        {"AAA": 100.0},
+        {"AAA": "2026-09-23T13:00:00+00:00"},
+        {"AAA": [90.0] * 20},
+    )
+
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert state["rebalance_troughs"]["AAA"] == pytest.approx(100.0)
+    assert state["assets"]["AAA"]["rebalance_trough"] == pytest.approx(100.0)
+    assert state["rebalance_trough_meta"]["AAA"]["plan_id"]
+
+
+def test_rebalance_preview_uses_hybrid_gate_without_mutating_state(tmp_path) -> None:
+    from app.live.control import preview_rebalance_from_broker
+
+    paths = _paths(tmp_path)
+    original_state = {
+        "assets": {"AAA": {"cash": 0.0, "shares": 1.0, "last_price": 100.0}},
+        "rebalance_troughs": {"AAA": 90.0},
+        "rebalance_trough_meta": {
+            "AAA": {
+                "plan_id": "old-plan",
+                "started_at": "2026-09-22T14:00:00+00:00",
+                "updated_at": "2026-09-22T15:00:00+00:00",
+            }
+        },
+    }
+    paths.state_path.write_text(json.dumps(original_state), encoding="utf-8")
+
+    class HistoryBroker(InMemoryBroker):
+        def latest_hourly_closes(self, symbols, use_rth=True):
+            return (
+                {sym: self.last_prices.get(sym, 0.0) for sym in symbols},
+                {},
+                {sym: [90.0] * 20 for sym in symbols},
+            )
+
+    broker = HistoryBroker(1000.0, positions={"AAA": 1.0}, last_prices={"AAA": 100.0})
+    result = preview_rebalance_from_broker(
+        broker,
+        symbols=["AAA"],
+        budget_usd=500.0,
+        paths=paths,
+    )
+
+    assert result["skipped"][0]["reason"] == "bounce_gate"
+    assert json.loads(paths.state_path.read_text(encoding="utf-8")) == original_state

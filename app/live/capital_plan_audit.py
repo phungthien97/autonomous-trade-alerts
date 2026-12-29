@@ -6,7 +6,9 @@ from typing import Any
 
 
 _WAITING_LABELS = {
-    "bounce_gate": "waiting for a price bounce",
+    "bounce_gate": "waiting for a top-up price bounce",
+    "entry_bounce_waiting": "waiting for a first-entry price bounce",
+    "entry_history_pending": "waiting for enough hourly price history",
     "cash_clamp": "waiting for enough available cash",
 }
 _ZERO_QUANTITY = "zero_quantity"

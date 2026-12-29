@@ -347,6 +347,7 @@ def plan_rebalance_to_equal(
     budget_usd: float,
     spendable_usd: float,
     bounce_ok: Mapping[str, bool] | None = None,
+    gate_reasons: Mapping[str, str] | None = None,
     exit_only_invested_usd: float = 0.0,
 ) -> RebalancePlanResult:
     """Whole-share orders so each symbol targets ``deployable / N``.
@@ -380,6 +381,7 @@ def plan_rebalance_to_equal(
     spendable = max(0.0, float(spendable_usd))
     target = 0.0 if budget <= 1e-9 else budget / float(n)
     gate = {str(k).upper(): bool(v) for k, v in (bounce_ok or {}).items()}
+    reasons = {str(k).upper(): str(v) for k, v in (gate_reasons or {}).items()}
 
     skipped: list[RebalanceSkip] = []
     sells: list[RebalanceOrder] = []
@@ -450,7 +452,7 @@ def plan_rebalance_to_equal(
                 skipped.append(
                     RebalanceSkip(
                         symbol=sym,
-                    reason="bounce_gate",
+                        reason=reasons.get(sym, "bounce_gate"),
                         target_usd=target,
                         current_usd=current,
                         price=px,

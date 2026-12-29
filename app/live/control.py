@@ -33,6 +33,7 @@ from app.live.capital_plan import (
 from app.live.session import is_us_equity_rth, next_rth_open
 from app.paths import LivePaths, PickerPaths
 from app.picker.active import clear_entry_pending, load_active, save_active
+from app.picker.trend_gate import seeded_bounce_entry
 from app.risk.escalate import RiskController
 
 # Hard bounds for dashboard edits (paper soak + live safety).
@@ -268,13 +269,18 @@ def preview_reduce_to_budget(
     ]
 
 
-def _broker_prices(broker: Any, symbols: Sequence[str] | None = None) -> dict[str, float]:
-    """Best-effort USD last prices from broker book + portfolio."""
+def _broker_prices_with_sources(
+    broker: Any,
+    symbols: Sequence[str] | None = None,
+) -> tuple[dict[str, float], dict[str, str]]:
+    """Best-effort USD last prices, plus the source used for each price."""
     prices: dict[str, float] = {}
+    sources: dict[str, str] = {}
     price_book = getattr(broker, "last_prices", None) or {}
     for sym, px in price_book.items():
         try:
             prices[str(sym).upper()] = float(px)
+            sources[str(sym).upper()] = "broker_price_book"
         except (TypeError, ValueError):
             continue
     ib = getattr(broker, "ib", None)
@@ -287,8 +293,10 @@ def _broker_prices(broker: Any, symbols: Sequence[str] | None = None) -> dict[st
                 px = float(getattr(p, "marketPrice", 0) or 0)
             except (TypeError, ValueError):
                 px = 0.0
-            if px > 0:
-                prices.setdefault(str(sym).upper(), px)
+            key = str(sym).upper()
+            if px > 0 and key not in prices:
+                prices[key] = px
+                sources[key] = "broker_portfolio_mark"
     if symbols and hasattr(broker, "latest_hourly_closes"):
         try:
             px_map, _bars, _closes = broker.latest_hourly_closes(
@@ -299,45 +307,181 @@ def _broker_prices(broker: Any, symbols: Sequence[str] | None = None) -> dict[st
                     val = float(px)
                 except (TypeError, ValueError):
                     continue
-                if val > 0:
-                    prices.setdefault(str(sym).upper(), val)
+                key = str(sym).upper()
+                if val > 0 and key not in prices:
+                    prices[key] = val
+                    sources[key] = "hourly_close"
         except Exception:  # noqa: BLE001
             pass
-    return prices
+    return prices, sources
 
 
-def _bounce_ok_map(
+def _broker_prices(broker: Any, symbols: Sequence[str] | None = None) -> dict[str, float]:
+    """Best-effort USD last prices from broker book + portfolio."""
+    return _broker_prices_with_sources(broker, symbols)[0]
+
+
+def _entry_close_series(
+    broker: Any,
+    symbols: Sequence[str],
+    provided: Mapping[str, Sequence[float]] | None,
+) -> dict[str, list[float]]:
+    """Completed RTH hourly close series keyed by symbol, best effort."""
+    wanted = [str(sym).upper() for sym in symbols]
+    out: dict[str, list[float]] = {}
+    for sym, series in (provided or {}).items():
+        key = str(sym).upper()
+        if key not in wanted or not isinstance(series, (list, tuple)):
+            continue
+        values: list[float] = []
+        for raw in series:
+            try:
+                values.append(float(raw))
+            except (TypeError, ValueError):
+                continue
+        if values:
+            out[key] = values
+    missing = [sym for sym in wanted if sym not in out]
+    if missing and hasattr(broker, "latest_hourly_closes"):
+        try:
+            result = broker.latest_hourly_closes(missing, use_rth=True)
+            series_map = result[2] if len(result) >= 3 else {}
+            for sym, series in (series_map or {}).items():
+                key = str(sym).upper()
+                values = []
+                for raw in series or []:
+                    try:
+                        values.append(float(raw))
+                    except (TypeError, ValueError):
+                        continue
+                if values:
+                    out[key] = values
+        except Exception:  # noqa: BLE001 - missing history fails closed below
+            pass
+    return out
+
+
+def _allocation_gate_map(
     paths: LivePaths,
     symbols: Sequence[str],
     prices: Mapping[str, float],
+    positions: Mapping[str, float],
     *,
+    broker: Any = None,
     state: dict[str, Any] | None = None,
-) -> dict[str, bool]:
-    """Gate retained-stock top-ups from a fresh persisted trough, not an SMA."""
+    entry_closes: Mapping[str, Sequence[float]] | None = None,
+    allocation_id: str | None = None,
+    price_sources: Mapping[str, str] | None = None,
+    now: datetime | None = None,
+    persist: bool = True,
+) -> tuple[dict[str, bool], dict[str, str], dict[str, dict[str, Any]]]:
+    """Hybrid allocation-entry gate.
+
+    Flat symbols use the documented rolling 20-completed-hour first-entry seed.
+    Already-held symbols use a fresh persisted top-up trough for the current
+    allocation episode. The trough is versioned by allocation ID so a later
+    list/budget change cannot accidentally inherit an older episode's low.
+    """
     raw = _state_for_update(paths, state)
     assets = raw.setdefault("assets", {})
     troughs = raw.setdefault("rebalance_troughs", {})
+    trough_meta = raw.setdefault("rebalance_trough_meta", {})
     cfg = load_live_config(paths.config_path) if paths.config_path.exists() else None
     pct = {row.symbol.upper(): float(row.buy_rise_pct) / 100.0 for row in (cfg.assets if cfg else [])}
+    closes = _entry_close_series(broker, symbols, entry_closes)
+    moment = (now or datetime.now(timezone.utc)).isoformat()
+    context = str(allocation_id or "manual")
     out: dict[str, bool] = {}
+    reasons: dict[str, str] = {}
+    details: dict[str, dict[str, Any]] = {}
+
     for sym in symbols:
         key = str(sym).upper()
-        px = float(prices.get(key) or 0.0)
+        try:
+            px = float(prices.get(key) or 0.0)
+        except (TypeError, ValueError):
+            px = 0.0
         if px <= 0:
             out[key] = False
+            reasons[key] = "missing_price"
             continue
-        trough = troughs.get(key)
-        if trough is None or float(trough) <= 0:
-            troughs[key] = px
-            out[key] = False
+        threshold = pct.get(key, 0.02)
+        held = float(positions.get(key, 0.0) or 0.0) > 1e-9
+        source = str((price_sources or {}).get(key) or "unknown")
+
+        if not held:
+            # First entries do not use the persisted top-up trough at all.
+            troughs.pop(key, None)
+            trough_meta.pop(key, None)
+            row = assets.get(key)
+            if isinstance(row, dict):
+                row.pop("rebalance_trough", None)
+                row.pop("rebalance_trough_plan_id", None)
+                row.pop("rebalance_trough_updated_at", None)
+            ready, seed_low, qualifies = seeded_bounce_entry(
+                closes.get(key) or [],
+                price=px,
+                buy_rise=threshold,
+            )
+            if not ready:
+                out[key] = False
+                reasons[key] = "entry_history_pending"
+            elif not qualifies:
+                out[key] = False
+                reasons[key] = "entry_bounce_waiting"
+            else:
+                out[key] = True
+            details[key] = {
+                "gate": "first_entry_20h",
+                "price": px,
+                "seed_low": seed_low,
+                "threshold": threshold,
+                "ready": ready,
+                "price_source": source,
+            }
+            continue
+
+        existing = troughs.get(key)
+        meta = trough_meta.get(key) if isinstance(trough_meta.get(key), dict) else {}
+        try:
+            existing_value = float(existing)
+        except (TypeError, ValueError):
+            existing_value = 0.0
+        same_episode = str(meta.get("plan_id") or "") == context
+        if existing_value <= 0 or not same_episode:
+            trough = px
+            started_at = moment
         else:
-            troughs[key] = min(float(trough), px)
-            threshold = pct.get(key, 0.02)
-            out[key] = px >= float(troughs[key]) * (1.0 + threshold)
-        if key in assets:
-            assets[key]["rebalance_trough"] = troughs[key]
-    _write_state(paths, raw)
-    return out
+            trough = min(existing_value, px)
+            started_at = str(meta.get("started_at") or moment)
+        troughs[key] = trough
+        trough_meta[key] = {
+            "plan_id": context,
+            "started_at": started_at,
+            "updated_at": moment,
+            "price_source": source,
+        }
+        row = assets.setdefault(key, {})
+        if isinstance(row, dict):
+            row["rebalance_trough"] = trough
+            row["rebalance_trough_plan_id"] = context
+            row["rebalance_trough_updated_at"] = moment
+        allowed = bool(same_episode and existing_value > 0 and px >= trough * (1.0 + threshold))
+        out[key] = allowed
+        if not allowed:
+            reasons[key] = "bounce_gate"
+        details[key] = {
+            "gate": "held_topup_fresh",
+            "price": px,
+            "trough": trough,
+            "threshold": threshold,
+            "plan_id": context,
+            "price_source": source,
+        }
+
+    if persist:
+        _write_state(paths, raw)
+    return out, reasons, details
 
 
 def _exit_only_symbols(paths: LivePaths) -> set[str]:
@@ -395,6 +539,7 @@ def preview_rebalance_to_equal(
     budget_usd: float,
     spendable_usd: float,
     bounce_ok: Mapping[str, bool] | None = None,
+    gate_reasons: Mapping[str, str] | None = None,
     exit_only_invested_usd: float = 0.0,
 ) -> dict[str, Any]:
     """Dry-run equal-sleeve rebalance (no orders)."""
@@ -405,6 +550,7 @@ def preview_rebalance_to_equal(
         budget_usd=float(budget_usd),
         spendable_usd=float(spendable_usd),
         bounce_ok=bounce_ok,
+        gate_reasons=gate_reasons,
         exit_only_invested_usd=float(exit_only_invested_usd),
     )
     return _rebalance_summary(plan, dry_run=True, budget_usd=float(budget_usd))
@@ -427,7 +573,7 @@ def preview_rebalance_from_broker(
         positions.setdefault(sym, 0.0)
     exit_syms = _exit_only_symbols(chosen)
     price_syms = list(dict.fromkeys([*syms, *sorted(exit_syms)]))
-    prices = _broker_prices(broker, price_syms)
+    prices, price_sources = _broker_prices_with_sources(broker, price_syms)
     for sym, px in (fallback_prices or {}).items():
         key = str(sym).upper()
         try:
@@ -436,7 +582,16 @@ def preview_rebalance_from_broker(
             continue
         if key not in prices and val > 0:
             prices[key] = val
-    bounce_ok = _bounce_ok_map(chosen, syms, prices)
+            price_sources[key] = "fallback_price"
+    bounce_ok, gate_reasons, _details = _allocation_gate_map(
+        chosen,
+        syms,
+        prices,
+        positions,
+        broker=broker,
+        price_sources=price_sources,
+        persist=False,
+    )
     if spendable_usd is None:
         snap = broker.get_account_snapshot()
         spendable = float(getattr(snap, "spendable_usd", 0.0) or 0.0)
@@ -450,6 +605,7 @@ def preview_rebalance_from_broker(
         budget_usd=float(budget_usd),
         spendable_usd=spendable,
         bounce_ok=bounce_ok,
+        gate_reasons=gate_reasons,
         exit_only_invested_usd=exit_only_inv,
     )
 
@@ -584,6 +740,8 @@ def execute_rebalance_to_equal(
     now: datetime | None = None,
     sell_targets: Mapping[str, float] | None = None,
     state: dict[str, Any] | None = None,
+    entry_closes: Mapping[str, Sequence[float]] | None = None,
+    allocation_id: str | None = None,
 ) -> dict[str, Any]:
     """Equal-sleeve rebalance: SELL overweight, BUY underweight after a bounce.
 
@@ -610,7 +768,7 @@ def execute_rebalance_to_equal(
         }
         exit_syms = _exit_only_symbols(chosen)
         price_syms = list(dict.fromkeys([*syms, *sorted(exit_syms)]))
-        prices = _broker_prices(broker, price_syms)
+        prices, price_sources = _broker_prices_with_sources(broker, price_syms)
         # State last_price fallback.
         if state is not None or chosen.state_path.exists():
             raw = _state_for_update(chosen, state)
@@ -624,8 +782,20 @@ def execute_rebalance_to_equal(
                     continue
                 if px > 0:
                     prices[key] = px
+                    price_sources[key] = "state_last_price"
 
-        bounce_ok = _bounce_ok_map(chosen, syms, prices, state=state)
+        bounce_ok, gate_reasons, gate_details = _allocation_gate_map(
+            chosen,
+            syms,
+            prices,
+            positions,
+            broker=broker,
+            state=state,
+            entry_closes=entry_closes,
+            allocation_id=allocation_id,
+            price_sources=price_sources,
+            now=now,
+        )
         snap = broker.get_account_snapshot()
         spendable = float(getattr(snap, "spendable_usd", 0.0) or 0.0)
         exit_only_inv = _exit_only_invested_usd(chosen, positions, prices)
@@ -637,6 +807,7 @@ def execute_rebalance_to_equal(
             budget_usd=float(budget_usd),
             spendable_usd=spendable,
             bounce_ok=bounce_ok,
+            gate_reasons=gate_reasons,
             exit_only_invested_usd=exit_only_inv,
         )
         if sell_targets is not None:
@@ -659,6 +830,7 @@ def execute_rebalance_to_equal(
                 exit_only_invested_usd=plan.exit_only_invested_usd,
             )
         summary = _rebalance_summary(plan, dry_run=dry_run, budget_usd=float(budget_usd))
+        summary["gate_details"] = gate_details
         if dry_run or not plan.orders:
             return summary
 
@@ -716,6 +888,7 @@ def execute_rebalance_to_equal(
             budget_usd=float(budget_usd),
             spendable_usd=spendable_after,
             bounce_ok=bounce_ok,
+            gate_reasons=gate_reasons,
             exit_only_invested_usd=exit_only_inv_after,
         )
         bought_syms: list[str] = []
@@ -771,6 +944,7 @@ def execute_rebalance_to_equal(
         out = _rebalance_summary(
             final_plan, dry_run=False, budget_usd=float(budget_usd), executed=True
         )
+        out["gate_details"] = gate_details
         if sell_targets is None:
             out["sell_targets"] = {
                 o.symbol: max(0.0, float(positions.get(o.symbol, 0.0) or 0.0) - float(o.shares))
@@ -793,6 +967,7 @@ def execute_scheduled_allocation(
     paths: LivePaths | None = None,
     now: datetime | None = None,
     state: dict[str, Any] | None = None,
+    entry_closes: Mapping[str, Sequence[float]] | None = None,
 ) -> dict[str, Any] | None:
     """Execute one queued allocation request from inside the live worker.
 
@@ -855,10 +1030,13 @@ def execute_scheduled_allocation(
                 now=now,
                 sell_targets=plan.sell_targets,
                 state=state,
+                entry_closes=entry_closes,
+                allocation_id=plan.id,
             )
         skipped = list(result.get("skipped") or [])
-        retryable = [row for row in skipped if row.get("reason") in {"bounce_gate", "cash_clamp"}]
-        blocking = [row for row in skipped if row.get("reason") not in {"bounce_gate", "cash_clamp", "zero_quantity"}]
+        retryable_reasons = {"bounce_gate", "cash_clamp", "entry_history_pending", "entry_bounce_waiting"}
+        retryable = [row for row in skipped if row.get("reason") in retryable_reasons]
+        blocking = [row for row in skipped if row.get("reason") not in retryable_reasons | {"zero_quantity"}]
         plan.result = {**result, "budget_usd": budget_usd}
         if plan.symbols is None:
             plan.symbols = list(symbols)

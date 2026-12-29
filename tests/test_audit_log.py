@@ -89,7 +89,7 @@ def test_capital_plan_history_rows_explain_waiting_symbols(tmp_path) -> None:
     assert rows[0]["Stock"] == "SN, CRWD"
     assert rows[0]["Source"] == "Capital Plan"
     assert rows[0]["Sleeve"] == "Portfolio"
-    assert "waiting for a price bounce: SN, CRWD" in rows[0]["Reason"]
+    assert "waiting for a top-up price bounce: SN, CRWD" in rows[0]["Reason"]
     assert "Budget: $1,000.00 USD" in rows[0]["Reason"]
     assert len(load_decision_history(tmp_path, account_id="U123", symbol="crwd")) == 1
 

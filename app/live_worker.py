@@ -627,7 +627,13 @@ def run_live_once(
                     "queue_dropped",
                     {"symbol": row.symbol, "side": row.side, "bar_ts": row.bar_ts, "reason": "capital_plan"},
                 )
-        allocation = execute_scheduled_allocation(broker, paths=paths, now=now_utc, state=raw)
+        allocation = execute_scheduled_allocation(
+            broker,
+            paths=paths,
+            now=now_utc,
+            state=raw,
+            entry_closes=closes_by_symbol,
+        )
         allocation_status = (allocation or {}).get("status")
         capital_action_ran = bool(
             allocation is not None
