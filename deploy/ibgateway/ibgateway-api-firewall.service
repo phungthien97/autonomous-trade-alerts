@@ -1,0 +1,17 @@
+[Unit]
+Description=Restrict IB Gateway API port on public network interface
+DefaultDependencies=no
+Before=network-pre.target
+Wants=network-pre.target local-fs.target
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=IBGW_PUBLIC_IFACE=ens3
+Environment=IBGW_API_PORT=4002
+ExecStart=/usr/local/sbin/ibgateway-api-firewall start
+ExecStop=/usr/local/sbin/ibgateway-api-firewall stop
+
+[Install]
+WantedBy=multi-user.target

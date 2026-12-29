@@ -1,0 +1,699 @@
+# Live Trading Problem Backlog
+
+Created: 2026-12-29
+
+Evidence baseline: direct read-only inspection of the OVH Paper deployment at
+`15.235.62.2:/opt/autonomous-trade-alerts`, account `DUR235447`, around
+2026-12-29 17:30 UTC. This included systemd state, worker journals, live state,
+capital-plan state, audit events, picker files, a read-only IBKR API connection,
+and a direct TCP connectivity check.
+
+## How to use this backlog
+
+- Work on one numbered problem at a time.
+- Do not edit the remote deployment directly as the primary fix workflow.
+  Reproduce locally, add tests, commit, then deploy deliberately.
+- Check off a problem only after its acceptance criteria pass in the Paper
+  deployment and the relevant regression tests are committed.
+- If a fix changes order behavior, validate first in an after-hours/no-order
+  cycle and then in a supervised Paper regular-hours cycle.
+
+Priority meanings:
+
+- **P0 — Critical:** security exposure or trading-state correctness problem.
+- **P1 — High:** can cause wrong orders, unmanaged risk, or unsafe operations.
+- **P2 — Medium:** design/economic/observability problem that should be fixed
+  before real-money use.
+- **P3 — Low:** operational hygiene or maintainability issue.
+
+---
+
+## Ranked problem checklist
+
+- [x] **1. P0 — IBKR API port is reachable from the public internet**
+
+  **Problem statement.** The IB Gateway API is listening on all interfaces
+  (`*:4002`) on the remote host. A direct TCP connection from the local Windows
+  machine to `15.235.62.2:4002` succeeded. Even though the current deployment is
+  Paper, the Gateway session is logged in and the API port is not restricted to
+  localhost.
+
+  **Evidence.**
+
+  - Remote listener: `*:4002` owned by the Java/IB Gateway process.
+  - External TCP probe to `15.235.62.2:4002` succeeded.
+  - The successful probe used the laptop's normal Wi-Fi/LAN source address
+    (`192.168.18.3`), not its Tailscale address (`100.114.123.53`), so this was
+    not Tailscale-only access.
+  - `ufw` is inactive on the VPS.
+  - The VPS firewall `INPUT` policy is `ACCEPT`; Tailscale's rules accept and
+    anti-spoof tailnet traffic but do not block public traffic to port 4002.
+  - `/home/ubuntu/Jts/jts.ini` has `TrustedIPs=127.0.0.1`, but
+    `/home/ubuntu/ibc/config.ini` has `AcceptIncomingConnectionAction=accept`.
+    IBC documentation in that same file recommends `reject` plus explicit
+    trusted API IPs because `accept` automatically accepts incoming API
+    connection dialogs.
+  - Control test after disconnecting Tailscale on the laptop:
+    `15.235.62.2:4002` still connected successfully through the normal network,
+    while `100.89.255.114:4002` timed out. This confirms that public access does
+    not depend on Tailscale.
+  - Dashboard port `8501` is correctly localhost-only, unlike the IBKR API port.
+
+  **Why this matters.** Anyone who can reach this port may be able to attempt
+  API client interaction with the logged-in Gateway. This is unacceptable for a
+  future real-money deployment and is still dangerous operational exposure even
+  in Paper.
+
+  **Fix direction.**
+
+  - Restrict port 4002 with host firewall/cloud firewall to localhost or a
+    small trusted source set.
+  - Prefer localhost-only access plus SSH port forwarding for manual access.
+  - Review IBC/Gateway API settings for trusted IPs and API client restrictions.
+
+  **Acceptance criteria.**
+
+  - External connection to `15.235.62.2:4002` fails or times out.
+  - `127.0.0.1:4002` on the VPS still works for the worker.
+  - IB Gateway, worker timer, dashboard, and health checks remain active.
+  - The firewall/security configuration is documented and reproducible.
+
+  **Resolution — 2026-12-29.**
+
+  - Applied IPv4 and IPv6 `DROP` rules scoped specifically to public interface
+    `ens3` TCP/4002. localhost and `tailscale0` are not matched by these rules.
+  - Installed and enabled `/etc/systemd/system/ibgateway-api-firewall.service`,
+    which runs `/usr/local/sbin/ibgateway-api-firewall` at boot.
+  - Restarted the firewall service as an idempotence test; exactly one IPv4 and
+    one IPv6 rule remained installed.
+  - Verification after the fix: public `15.235.62.2:4002` timed out; VPS TCP
+    checks to `127.0.0.1:4002` and `100.89.255.114:4002` succeeded; a real
+    localhost IBKR API smoke test returned account `DUR235447`; `xvfb`,
+    `ibgateway`, `live-worker.timer`, and `streamlit-dashboard` remained active;
+    localhost dashboard returned HTTP 200.
+  - Reproducible repo artifacts were added under `deploy/ibgateway/`:
+    `ibgateway-api-firewall.sh`, `ibgateway-api-firewall.service`, and README
+    installation instructions.
+  - End-to-end phone/laptop dashboard retest is still recommended after
+    re-enabling Tailscale locally, but that access path uses Tailscale Serve to
+    localhost dashboard port 8501 and does not use public port 4002.
+  - `AcceptIncomingConnectionAction=accept` remains a defense-in-depth concern
+    tracked separately in item 14.
+
+---
+
+- [x] **2. P0 — Worker state overwrite can discard allocation-time state updates**
+
+  **Problem statement.** The worker loaded `state.json` into memory near the
+  start of a cycle. Capital allocation then wrote its own updates to the same
+  file. The worker continued with the old in-memory object and wrote it back at
+  the end of the cycle. This could discard allocation-time mutations such as
+  first-entry fields, rebalance trough updates, and other state written by
+  `execute_rebalance_to_equal`. In addition, the worker rebuilt each asset row
+  as a fixed new dictionary before saving, which discarded unknown/new keys
+  added by the allocation path.
+
+  **Evidence.**
+
+  - `app/live_worker.py` loaded state before allocation (`raw = _load_state(...)`).
+  - `execute_scheduled_allocation()` ran later in the same cycle.
+  - `app/live/control.py` separately read and wrote `state.json` inside
+    `_bounce_ok_map()` and `_sync_state_after_rebalance()`.
+  - The worker eventually called `_save_state(paths.state_path, raw)` using the
+    stale pre-allocation object.
+  - Live evidence before the fix: PANW and FTNT allocation fills occurred on
+    2026-12-29, but their state rows had no first-entry fields.
+  - Live evidence before the fix: top-level `rebalance_troughs` did not survive
+    into per-asset `rebalance_trough` fields; those asset fields were `null`.
+
+  **Why this mattered.** Correct allocation-side logic could not be trusted if
+  the worker later overwrote it. This was a root cause for several other
+  symptoms and made state behavior nondeterministic and hard to test.
+
+  **Resolution — 2026-12-29.**
+
+  - Repo fix committed locally as `a30babb` (`Preserve allocation state during
+    worker cycles`).
+  - `execute_scheduled_allocation()` now receives the worker's in-memory state;
+    allocation helpers mutate that shared object instead of independently
+    loading a second copy.
+  - Allocation-path state writes use atomic replace semantics.
+  - The worker now merges updates into each existing asset row instead of
+    replacing the row with a fixed key set, preserving allocation-time keys.
+  - Regression coverage added: `test_worker_preserves_allocation_state_written_during_cycle`.
+    The test failed before the fix with a filled allocation still leaving
+    `first_entry_filled_at` as `None`, then passed after the fix.
+  - Full local test suite after the fix: 433 passed.
+  - Deployed the committed `app/live/control.py` and `app/live_worker.py` to the
+    VPS on 2026-12-29 around 19:14:53 UTC. Pre-deployment backup:
+    `/home/ubuntu/autonomous-trade-backups/state-fix-20261229T191453Z`.
+  - Remote memory-broker regression passed using the deployed production code.
+  - Correct account-scoped state file verified at
+    `/opt/autonomous-trade-alerts/accounts/DUR235447/live/state.json`; the older
+    `/opt/autonomous-trade-alerts/state_live/state.json` is stale legacy state
+    from Dec 3 and is not evidence for this deployment.
+  - Two complete post-deployment Paper worker cycles were observed at
+    approximately 19:16:45 UTC and 19:21:55 UTC. Both completed normally with
+    `allocation:partial` and no traceback.
+  - After the first fixed cycle, top-level `rebalance_troughs` and per-asset
+    `rebalance_trough` values matched for SN/CRWD/FTNT/ACN/PANW, proving that
+    allocation-time trough fields survived the worker's final save.
+  - After the second fixed cycle, CRWD moved 263.34 -> 263.24 and ACN moved
+    228.92 -> 228.82 while top-level and per-asset trough values still matched,
+    confirming that ratcheting trough updates persist across consecutive cycles.
+    SN/FTNT/PANW correctly remained unchanged because their newer prices were
+    not lower than their stored troughs.
+  - No new real capital-plan buy fill has occurred since deployment, so the
+    regression test is the direct proof for preserving future first-entry
+    metadata. Existing FTNT/PANW first-entry fields remain `null` because they
+    were created before this fix; initialization/backfill is tracked in item 3.
+  - This fix covers the worker/allocation state flow. It does not solve the
+    broader remote-deployment provenance problem tracked in item 6.
+
+---
+
+- [ ] **3. P0 — Capital-plan entries do not reliably initialize first-entry protection**
+
+  **Problem statement.** The trailing-sell protection added after the December
+  incidents depends on `first_entry_filled_at` and `first_entry_order_id`.
+  Current PANW and FTNT positions were opened by capital-plan orders on
+  2026-12-29, but both fields are still `null` in live state. Their peaks also
+  appear to be based on reference/bar marks rather than actual weighted-average
+  fills.
+
+  **Evidence.**
+
+  - PANW filled 217 shares at 16:18 UTC, average price about 511.70.
+  - FTNT filled 533 shares at 17:09 UTC, average price about 208.12.
+  - Both rows still have `first_entry_filled_at: None` and
+    `first_entry_order_id: None`.
+  - The deployed remote sync logic used a reference price when initializing
+    peak; local `main` has a partial improvement using actual fill metadata,
+    but it is not deployed and can still be defeated by problem 2.
+
+  **Why this matters.** Without first-entry metadata, a new position can be
+  evaluated using a pre-entry or entry-overlapping hourly bar. This recreates
+  the failure class behind the rapid SN loss on Dec 14. Incorrect peak
+  initialization also makes trailing stops differ from the intended fill-based
+  risk rule.
+
+  **Fix direction.**
+
+  - Record actual fill time, order ID, quantity, and weighted-average fill for
+    every capital-plan buy.
+  - Initialize first-entry peak from the actual average fill.
+  - Preserve these fields through worker reloads and later state writes.
+  - Ensure partial fills and later top-ups follow the documented policy.
+  - Add replay tests for the Dec 14 SN case and the Dec 29 PANW/FTNT
+    capital-plan case.
+
+  **Acceptance criteria.**
+
+  - Every flat-to-long allocation fill persists first-entry timestamp/order ID.
+  - Initial peak equals actual weighted-average first fill price.
+  - A trailing sell cannot use a bar whose start is before or equal to the
+    first fill.
+  - Fields survive process restart and at least two subsequent worker cycles.
+
+---
+
+- [ ] **4. P1 — Rebalance trough tracking is unreliable and not versioned by plan**
+
+  **Problem statement.** Allocation bounce gates depend on persisted
+  `rebalance_troughs`, but updates are vulnerable to the worker overwrite in
+  problem 2. The troughs also do not appear to be versioned, reset, or cleared
+  per capital-plan ID, so stale trough state can leak across independent plans.
+
+  **Evidence.**
+
+  - Live top-level SN trough remained `249.46` while the allocation price used
+    in the same period was lower at `249.24`.
+  - Asset-level `rebalance_trough` is `None` for all active symbols.
+  - `_bounce_ok_map()` intends to persist `min(old_trough, current_price)`, but
+    the worker can overwrite those writes at the end of the cycle.
+
+  **Why this matters.** A bounce gate is meaningful only if the trough is a
+  true persisted low for the current allocation episode. If troughs reset
+  upward or leak from old plans, the bot can buy without a genuine bounce or
+  wait for the wrong threshold.
+
+  **Fix direction.**
+
+  - Namespace troughs by capital-plan ID or otherwise reset them when a new
+    plan is scheduled.
+  - Clear or archive them when a plan completes, is cancelled, or is superseded.
+  - Persist updates atomically as part of the fixed state transaction from
+    problem 2.
+  - Record the price source and timestamp used for each trough update.
+
+  **Acceptance criteria.**
+
+  - Troughs ratchet downward and never reset upward within the same plan.
+  - A new plan starts with fresh trough state.
+  - Completed/cancelled plans cannot influence later plans.
+  - Regression tests cover price down-then-up sequences across worker restarts.
+
+---
+
+- [ ] **5. P1 — Capital-plan orders bypass daily order accounting/cap semantics**
+
+  **Problem statement.** The daily order cap and `orders_today` accounting are
+  updated in the ordinary worker order path. Capital-plan orders are submitted
+  directly through the allocation control path and do not appear in those
+  counters.
+
+  **Evidence.**
+
+  - Two capital-plan buys filled on 2026-12-29: PANW x217 and FTNT x533.
+  - `last_cycle.json` still reported `orders_today: 0` and an empty
+    `orders_today_by_symbol` object after those fills.
+  - `execute_rebalance_to_equal()` places orders directly rather than through
+    the ordinary intent execution path.
+
+  **Why this matters.** Either the daily cap is a risk control, in which case
+  allocation orders can bypass it, or it is intentionally only for ordinary
+  strategy orders, in which case the dashboard/state labels are misleading.
+  A partial allocation retrying every five minutes should not have ambiguous
+  risk-control semantics.
+
+  **Fix direction.**
+
+  - Decide explicitly whether the cap applies to all bot orders or only
+    ordinary signal orders.
+  - If it applies to all orders, enforce and count allocation orders.
+  - If it does not, expose separate ordinary/allocation order counters and
+    document the policy.
+  - Consider a separate allocation retry/order budget.
+
+  **Acceptance criteria.**
+
+  - Order counters accurately distinguish ordinary and allocation orders.
+  - The enforcement behavior matches the documented policy.
+  - Tests cover repeated partial allocation retries and per-symbol caps.
+
+---
+
+- [ ] **6. P1 — Remote deployment is not reproducible from git**
+
+  **Problem statement.** The remote host is checked out at an old October commit
+  but is running a heavily modified working tree. Core modules are untracked or
+  modified. Local/origin `main` is dozens of commits ahead. There is no clean
+  git object representing the exact code currently running in Paper.
+
+  **Evidence.**
+
+  - Remote HEAD: `7843652` from 2026-10-26.
+  - Local `main` is about 57 commits ahead of that commit.
+  - Remote status roughly: 89 modified, 20 deleted, and 72 untracked entries.
+  - Important running modules such as account isolation, allocation,
+    capital-plan, audit fills, and picker modules are untracked remotely.
+
+  **Why this matters.** We cannot reliably audit, reproduce, roll back, or
+  safely deploy fixes. Any direct remote hotfix increases divergence further.
+
+  **Fix direction.**
+
+  - Snapshot the exact remote tree before changing it.
+  - Compare remote running files with local `main` and identify which diffs are
+    already committed, which are hotfixes, and which are accidental artifacts.
+  - Commit the intended baseline, deploy from a clean reference, and remove ad
+    hoc backup files from the runtime tree.
+  - Use a repeatable deployment process going forward.
+
+  **Acceptance criteria.**
+
+  - The deployed host reports a clean git status at a known commit or a clearly
+    versioned release artifact.
+  - Local tests correspond to the deployed code.
+  - Rollback instructions are documented and tested.
+
+---
+
+- [ ] **7. P1 — Historical strategy economics show repeated whipsaw losses**
+
+  **Problem statement.** Independent of implementation defects, the current
+  strategy configuration has produced rapid round trips and meaningful losses.
+  Tight 1% bands, hourly-bar latency, opening-period gaps, and market orders
+  combine poorly.
+
+  **Evidence.**
+
+  - Since rich audit records began around Dec 3, 12 closed flat-to-flat cycles
+    net approximately **−$22,433**, with 4 winners and 8 losers.
+  - Examples: GNRC −$7,609; PANW −$7,385; CHTR −$4,891; SN −$3,878 in five
+    minutes; CRWD −$3,034 in ten minutes; ACN −$2,423 in five minutes.
+  - NAV fell from about 924,386 CAD at the early-December peak to about
+    886,300–886,600 CAD on Dec 29.
+
+  **Why this matters.** Even perfectly correct code can lose money if the
+  trading rule is economically fragile. Implementation fixes alone do not prove
+  the strategy should be traded.
+
+  **Fix direction.**
+
+  - Treat this as a strategy-validation problem, not merely a coding bug.
+  - Re-test wider buy/sell bands, opening-range exclusions, completed-bar-only
+    behavior, and alternative exit policies.
+  - Separate true execution slippage from stale-reference market movement in
+    reports.
+  - Run forward Paper validation after correctness fixes before changing
+    parameters again.
+
+  **Acceptance criteria.**
+
+  - A written forward-test plan exists with start/end dates and success/failure
+    thresholds.
+  - The bot reports round-trip P&L, slippage versus decision reference, and
+    market-move components separately.
+  - No real-money enablement occurs without a passing forward-test review.
+
+---
+
+- [ ] **8. P1 — Conflicting dollar-based and share-based allocation targets**
+
+  **Problem statement.** The capital plan allocates fixed dollar amounts per
+  sleeve, while the ordinary worker state uses whole-share `base_target_shares`
+  calculated at a different time and under different price inputs. These two
+  target models do not always agree.
+
+  **Evidence.**
+
+  - Current capital-plan target is about $111,379 per sleeve.
+  - FTNT has 533 shares, while `base_target_shares` is 539. The live dollar
+    deficit is closer to 1–2 shares, not 6.
+  - PANW has 217 shares, while `base_target_shares` is 220.
+
+  **Why this matters.** After the capital plan completes, ordinary top-up logic
+  can continue chasing a different share target, causing over- or
+  under-allocation relative to the user-approved dollar plan.
+
+  **Fix direction.**
+
+  - Choose one authoritative allocation model: fixed-dollar sleeve or fixed
+    share sleeve.
+  - If fixed-dollar is authoritative, derive share targets only at execution
+    time and do not let stale share targets outlive the plan.
+  - If fixed-share is authoritative, make the capital plan explicitly freeze
+    and report those share targets.
+  - Store target provenance: plan ID, calculation time, price, FX rate, and
+    rounding rule.
+
+  **Acceptance criteria.**
+
+  - One target model is documented and enforced consistently.
+  - Capital-plan completion and ordinary top-up state agree.
+  - Tests cover price movement between target calculation and execution.
+
+---
+
+- [ ] **9. P1 — Allocation uses mixed price sources without a unified freshness contract**
+
+  **Problem statement.** Allocation pricing can use broker portfolio marks for
+  held symbols and completed hourly bars for flat symbols. These inputs have
+  different timestamp and freshness semantics, but they are treated as a single
+  price map.
+
+  **Evidence.**
+
+  - `_broker_prices()` first uses broker/portfolio prices when available.
+  - For missing symbols, it falls back to `latest_hourly_closes()`.
+  - Capital-plan results record a price but not enough source/freshness metadata
+    to compare decisions consistently.
+
+  **Why this matters.** Bounce gates, sizing, and expected prices should be
+  based on a clearly defined price source. Mixing live-ish portfolio marks and
+  completed hourly bars can produce inconsistent decisions across symbols.
+
+  **Fix direction.**
+
+  - Define a single allocation price oracle with explicit source, timestamp,
+    freshness, and fallback rules.
+  - Persist source/timestamp for every sizing and bounce decision.
+  - If live quotes are desired, implement them as a deliberate quote source
+    rather than an implicit side effect of portfolio position status.
+
+  **Acceptance criteria.**
+
+  - Every allocation decision records price source and timestamp.
+  - All symbols in the same plan use a consistent freshness policy.
+  - Tests cover held versus flat symbols and stale/missing price cases.
+
+---
+
+- [ ] **10. P2 — Bounce gate is evaluated before zero-quantity completion**
+
+  **Problem statement.** In `plan_rebalance_to_equal`, the code checks the
+  bounce gate before calculating whether the dollar deficit is large enough to
+  buy one whole share. A nearly complete sleeve can therefore remain stuck as
+  `bounce_gate` even when no additional share is needed or affordable.
+
+  **Evidence.**
+
+  - `app/live/budget.py` checks `if not gate.get(sym, False)` before computing
+    `deficit` and `buy_shares`.
+  - Current FTNT/PANW gaps are small relative to their sleeve targets.
+
+  **Why this matters.** Plans can remain in `partial` longer than necessary and
+  ordinary buys can remain blocked even though the allocation is economically
+  complete within whole-share rounding.
+
+  **Fix direction.**
+
+  - Compute whole-share deficit first.
+  - Treat `zero_quantity` or within-one-share deficits as complete/non-blocking
+    before applying the bounce gate.
+  - Define an explicit completion tolerance in dollars or percent if desired.
+
+  **Acceptance criteria.**
+
+  - A sleeve with deficit below one share does not keep a plan partial.
+  - A sleeve with a real whole-share deficit still respects the bounce gate.
+  - Tests cover both cases.
+
+---
+
+- [ ] **11. P2 — Picker can select names where the strategy underperforms buy-and-hold**
+
+  **Problem statement.** Current picker rules require positive strategy return
+  but do not require positive edge versus buy-and-hold. As a result, several
+  selected names have negative edge in the picker’s own latest-month metrics.
+
+  **Evidence from the latest selection.**
+
+  - CRWD edge about −3.6%.
+  - FTNT edge about −10.8%.
+  - PANW edge about −5.6%.
+  - SN and ACN have positive edge.
+
+  **Why this matters.** A positive-returning but negative-edge strategy may be
+  worse than simply holding the stock. If the picker’s purpose is to find names
+  where active trading adds value, negative edge is a warning sign.
+
+  **Fix direction.**
+
+  - Decide whether selection should require positive edge, a minimum edge
+    threshold, or only positive absolute return.
+  - Document the decision and expose edge prominently in selection review.
+  - Backtest the effect of adding an edge gate before changing production rules.
+
+  **Acceptance criteria.**
+
+  - Selection policy is explicitly documented.
+  - Picker reports show pass/fail reasons for edge, not just return.
+  - Tests cover negative-edge candidates under the chosen policy.
+
+---
+
+- [ ] **12. P2 — Currency labels and legacy equity artifacts are misleading**
+
+  **Problem statement.** Several fields use `_usd` names even when they contain
+  native account-currency amounts, often CAD. Separately, legacy `equity.csv`
+  rows represent per-sleeve accounting artifacts rather than clean account NAV.
+
+  **Evidence.**
+
+  - Account `DUR235447` is CAD-denominated.
+  - `cash_usd` and `gross_position_value_usd` often contain CAD-native values.
+  - `trading_budget_usd` is genuinely USD, while `spendable_usd` is a converted
+    USD figure.
+  - `account_nav.csv` is the useful account-level equity series; legacy
+    `equity.csv` has different semantics.
+
+  **Why this matters.** Operators can easily misread cash, equity, budget, and
+  exposure. This increases the chance of incorrect manual intervention.
+
+  **Fix direction.**
+
+  - Introduce accurately named native/USD fields while preserving backward
+    compatibility.
+  - Label dashboard values explicitly as CAD, USD, or converted USD.
+  - Deprecate or clearly annotate legacy per-symbol equity artifacts.
+
+  **Acceptance criteria.**
+
+  - Dashboard and state labels unambiguously identify currency.
+  - A sample CAD-account reconciliation can be followed without insider
+    knowledge.
+  - Tests cover CAD base currency conversion and display semantics.
+
+---
+
+- [ ] **13. P2 — Audit/event semantics are noisy or misleading**
+
+  **Problem statement.** Some audit events do not accurately describe their
+  cause, and high-frequency repeated events make important events harder to
+  find.
+
+  **Evidence.**
+
+  - On Dec 3, tiny FX-driven budget changes were repeatedly logged as
+    `User changed the account budget` even though they appear system-generated.
+  - `capital_plan_result` is written every five minutes while a partial plan
+    waits, producing hundreds of repetitive rows.
+  - Overnight IBKR/Gateway restart windows produce regular outage events; many
+    are expected but not distinguished clearly from abnormal outages.
+
+  **Why this matters.** The audit log should support incident reconstruction.
+  Misleading actor labels and repetitive noise make real problems harder to
+  diagnose.
+
+  **Fix direction.**
+
+  - Record actor/cause explicitly: user, scheduler, FX revaluation, picker
+    apply, worker retry, or system recovery.
+  - Coalesce repeated unchanged `capital_plan_result` events or log only state
+    transitions plus periodic heartbeats.
+  - Classify expected maintenance outages separately from unexpected outages.
+
+  **Acceptance criteria.**
+
+  - Historical events can answer who/what caused a budget or plan change.
+  - Repeated unchanged partial-plan cycles do not dominate the audit log.
+  - Expected and abnormal outages are visibly distinct.
+
+---
+
+- [ ] **14. P2 — IBC automatically accepts incoming API connection dialogs**
+
+  **Problem statement.** The public firewall exposure in item 1 is fixed, but
+  IBC is still configured to accept incoming API connection dialogs
+  automatically. If the API port is ever exposed again through misconfiguration,
+  a future Live deployment, or an untrusted device on an allowed network, this
+  setting weakens the Gateway's trusted-IP protection.
+
+  **Evidence.**
+
+  - `/home/ubuntu/ibc/config.ini` currently has
+    `AcceptIncomingConnectionAction=accept`.
+  - Comments in that same configuration file recommend `reject` and explicit
+    trusted API client IPs as the more secure configuration.
+  - `/home/ubuntu/Jts/jts.ini` currently has `TrustedIPs=127.0.0.1`.
+
+  **Why this matters.** Firewall rules are the primary network control, but
+  application-level rejection is important defense in depth. The local worker
+  connects from `127.0.0.1`, which is already trusted, so automatic acceptance
+  of arbitrary incoming API dialogs should not be necessary.
+
+  **Fix direction.**
+
+  - Change `AcceptIncomingConnectionAction` to `reject` in the IBC config.
+  - Restart Gateway/IBC only during an approved maintenance window because this
+    briefly interrupts API connectivity.
+  - If direct API access from Tailscale devices is intentionally needed,
+    explicitly configure those client IPs as trusted rather than auto-accepting
+    all unknown clients.
+  - Add the setting to the hardening script/configuration so it persists across
+    host rebuilds.
+
+  **Acceptance criteria.**
+
+  - IBC config persists `AcceptIncomingConnectionAction=reject` after restart.
+  - Local worker API connectivity continues to function.
+  - An untrusted/non-local API connection is not silently accepted.
+  - The operational runbook documents any intentionally trusted Tailscale client
+    IPs.
+
+---
+
+- [ ] **15. P3 — Deployment shell scripts have CRLF line endings and some tools are broken**
+
+  **Problem statement.** Deployment shell scripts in the repo and on the remote
+  host use CRLF line endings. `status.sh` fails with shell syntax errors when
+  run directly on Linux.
+
+  **Evidence.**
+
+  - Remote `deploy/ibgateway/*.sh` files are reported as CRLF scripts.
+  - `status.sh` is CRLF and crashes on the remote host.
+  - There is no `.gitattributes` enforcing shell-script line endings.
+
+  **Why this matters.** Operational tools should work when needed during an
+  incident. Line-ending inconsistency also creates noisy git diffs.
+
+  **Fix direction.**
+
+  - Normalize `.sh` files to LF.
+  - Add `.gitattributes` rules for shell scripts and other text file types.
+  - Re-deploy or re-copy scripts using a method that preserves LF.
+
+  **Acceptance criteria.**
+
+  - `status.sh` and health/deploy scripts run on Linux without CRLF errors.
+  - Git no longer shows line-ending-only churn for these files.
+
+---
+
+- [ ] **16. P3 — Picker ranking artifacts are very large and retention is uncontrolled**
+
+  **Problem statement.** Weekly picker ranking files are now tens of megabytes
+  each. Retention/pruning is not obvious.
+
+  **Evidence.**
+
+  - Recent files in `accounts/DUR235447/picker/ranking_runs/` are roughly
+    63–70 MB each.
+  - Multiple weekly files are retained on the VPS.
+
+  **Why this matters.** This is not urgent, but unbounded growth can eventually
+  create disk pressure and makes backups/transfers slower.
+
+  **Fix direction.**
+
+  - Compress old ranking artifacts or store large monthly detail separately
+    from compact selection summaries.
+  - Define retention and pruning policy.
+  - Keep enough detail for audit while avoiding unbounded growth.
+
+  **Acceptance criteria.**
+
+  - Ranking artifact size is bounded or compressed.
+  - Retention policy is documented and automated.
+  - Selection audit remains reproducible.
+
+---
+
+## Verified non-problems / do not chase these first
+
+- `live-worker.service` showing `inactive` between timer runs is normal; it is
+  a `oneshot` service triggered every five minutes.
+- Regular overnight IBKR/Gateway interruptions followed by `outage_recovered`
+  are expected maintenance behavior unless they fail to recover or occur during
+  regular trading hours.
+- The current IBKR positions and bot state do reconcile for FTNT and PANW; the
+  main concern is correctness of protection/state metadata, not current share
+  counts.
+- The current capital plan being `partial` is not inherently a bug. It is
+  intentionally waiting on bounce gates, though the trough/zero-quantity issues
+  above can make that behavior incorrect or unnecessarily prolonged.
+
+## Suggested first implementation order
+
+Although the list is ranked by importance, a practical repair order is:
+
+1. Secure port 4002 immediately.
+2. Snapshot/reconcile the deployment enough to create a safe baseline.
+3. Fix the state overwrite problem.
+4. Fix first-entry allocation metadata.
+5. Fix rebalance trough lifecycle.
+6. Clarify/enforce order-cap semantics.
+7. Only then run forward Paper validation of strategy economics.

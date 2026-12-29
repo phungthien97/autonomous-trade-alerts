@@ -12,6 +12,28 @@ The dashboard displays the environment configured for its deployment. It is not 
 
 Before any Live setup, complete [`docs/release_checklist.md`](../../docs/release_checklist.md). No Live Gateway or account is configured by this code change.
 
+## Gateway API firewall
+
+The Gateway API listener can bind all interfaces even though workers normally connect through localhost. Use [`ibgateway-api-firewall.sh`](ibgateway-api-firewall.sh) and [`ibgateway-api-firewall.service`](ibgateway-api-firewall.service) to block TCP access to the Paper API port on the public interface. The rule is intentionally scoped to the public interface only; localhost and `tailscale0` remain available.
+
+Install on the VPS with:
+
+```bash
+sudo install -m 0755 deploy/ibgateway/ibgateway-api-firewall.sh /usr/local/sbin/ibgateway-api-firewall
+sudo install -m 0644 deploy/ibgateway/ibgateway-api-firewall.service /etc/systemd/system/ibgateway-api-firewall.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now ibgateway-api-firewall.service
+```
+
+Verify with:
+
+```bash
+sudo /usr/local/sbin/ibgateway-api-firewall status
+systemctl is-active ibgateway-api-firewall.service
+```
+
+From outside the VPS, a TCP connection to the public IP on port 4002 should time out. On the VPS, `127.0.0.1:4002` must still connect. A future Live Gateway API port must receive the same treatment before real-money use.
+
 ## Existing host notes
 
 The OVH host below currently represents the Paper installation. Details such as IP address, installed Gateway version, service status, and credentials can change; verify them on the host before operational use. Keep credentials outside the repository and restrict Gateway API ports to localhost.
