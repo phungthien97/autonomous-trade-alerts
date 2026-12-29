@@ -26,6 +26,29 @@ Priority meanings:
   before real-money use.
 - **P3 — Low:** operational hygiene or maintainability issue.
 
+## Quick status summary
+
+| # | Priority | Status | Problem | Current note |
+|---:|---|---|---|---|
+| 1 | P0 | Done | Public IBKR API exposure | Firewall fixed, persistent, and verified. |
+| 2 | P0 | Done | Worker state overwrite | Allocation-time state now survives worker saves. |
+| 3 | P0 | Done | First-entry protection initialization | Fixed for future fills; FTNT/PANW repaired. |
+| 4 | P1 | In progress | Allocation first-entry vs top-up bounce logic | Implemented and deployed; awaiting supervised regular-hours cycle. |
+| 5 | P1 | Open | Capital-plan order counting/cap semantics | Policy and implementation still undecided. |
+| 6 | P1 | Open | Remote deployment not reproducible from git | Still hot-deploying targeted files; no clean remote baseline yet. |
+| 7 | P1 | Open | Strategy economics/whipsaw losses | Requires separate economic validation before real money. |
+| 8 | P1 | Open | Dollar targets conflict with share targets | Design not yet fixed. |
+| 9 | P1 | Open | Mixed allocation price-source freshness | Design not yet fixed. |
+| 10 | P2 | Done | Bounce gate before zero-quantity completion | Fixed, deployed, verified, and closed. |
+| 11 | P2 | Open | Picker may select negative-edge names | Needs policy decision and backtest review. |
+| 12 | P2 | Open | Misleading currency/equity labels | Not yet fixed. |
+| 13 | P2 | Open | Audit/event noise and misleading semantics | Capital-plan rows are clearer now, but noise/coalescing/causality remain open. |
+| 14 | P2 | Open | IBC auto-accepts incoming API dialogs | Optional hardening; needs approved Gateway restart. |
+| 15 | P3 | Open | CRLF deployment scripts | Not yet fixed. |
+| 16 | P3 | Open | Large picker artifacts/no retention control | Not yet fixed. |
+
+Keep this table synchronized whenever a numbered item changes state.
+
 ---
 
 ## Ranked problem checklist
