@@ -212,3 +212,23 @@ def test_bot_account_status_uses_live_budget_and_shows_pending_allocation(tmp_pa
         "status": "scheduled",
         "note": None,
     }
+
+
+def test_load_live_status_exposes_capital_gate_preview(tmp_path: Path) -> None:
+    live = tmp_path / "state_live"
+    live.mkdir()
+    (live / "state.json").write_text(
+        json.dumps({
+            "assets": {},
+            "capital_allocation_gate_preview": {
+                "plan_id": "plan-1",
+                "details": {"AAA": {"gate": "first_entry_20h"}},
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    status = load_live_status(live)
+
+    assert status["capital_allocation_gate_preview"]["plan_id"] == "plan-1"
+    assert status["capital_allocation_gate_preview"]["details"]["AAA"]["gate"] == "first_entry_20h"

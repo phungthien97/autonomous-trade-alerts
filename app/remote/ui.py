@@ -755,7 +755,7 @@ def _allocation_target_usd(
 ) -> float | None:
     """Pending allocation target in USD sizing units, if safely convertible."""
     plan = status.get("capital_plan")
-    if not isinstance(plan, dict) or plan.get("status") not in {"scheduled", "deferred"}:
+    if not isinstance(plan, dict) or plan.get("status") not in {"scheduled", "running", "partial", "deferred"}:
         return None
     try:
         amount = float(plan["amount"])
@@ -999,7 +999,6 @@ def _account_next_plan(
 ) -> str:
     """Dollar trigger + planned whole-share size for the next action."""
     shares = float(row.get("shares") or 0.0)
-    reason = str(row.get("reason") or "")
 
     def _money(val: Any) -> str:
         return _fmt_fx(
@@ -1011,23 +1010,40 @@ def _account_next_plan(
             account_currency=account_currency,
         )
 
+    def _capital_gate_text() -> str:
+        gate = row.get("capital_gate")
+        if not isinstance(gate, dict):
+            return "capital allocation gate recalculating"
+        gate_type = str(gate.get("gate") or "")
+        if gate_type == "first_entry_20h":
+            label = "Capital entry"
+        elif gate_type == "held_topup_fresh":
+            label = "Capital top-up"
+        else:
+            label = "Capital gate"
+        reason = str(gate.get("reason") or "")
+        if gate_type == "held_topup_fresh" and bool(gate.get("fresh_start")):
+            return f"{label}: trough starts at next allocation execution"
+        if reason == "entry_history_pending":
+            return f"{label}: waiting for 20 hourly closes"
+        if reason == "missing_price":
+            return f"{label}: waiting for a price"
+        trigger = gate.get("trigger")
+        if trigger is not None:
+            try:
+                gate_price = float(gate.get("price") or 0.0)
+                ready = gate_price >= float(trigger)
+            except (TypeError, ValueError):
+                ready = bool(gate.get("allowed"))
+            if ready:
+                return f"{label}: ready now (trigger ≥ {_money(trigger)})"
+            return f"{label}: waiting for ≥ {_money(trigger)}"
+        if reason:
+            return f"{label}: {reason.replace('_', ' ')}"
+        return f"{label}: recalculating"
+
     if shares > 0:
         bits: list[str] = []
-        if row.get("allocation_pending"):
-            bits.append("Pending allocation rebalance; exact orders set at market open")
-            try:
-                target = float(row["equal_target_usd"]) if row.get("equal_target_usd") is not None else None
-                value = row.get("stock_value", row.get("mkt_value"))
-                value_f = float(value) if value is not None else None
-            except (TypeError, ValueError):
-                target = value_f = None
-            if target is not None and value_f is not None:
-                gap = value_f - target
-                if gap > 1.0:
-                    bits.append(f"over pending equal target ({_money(value_f)} / {_money(target)})")
-                elif gap < -1.0:
-                    bits.append(f"under pending equal target ({_money(value_f)} / {_money(target)})")
-            return " · ".join(bits)
         if row.get("sell_trigger") is not None:
             bits.append(f"Sell at {_money(row.get('sell_trigger'))}")
         bits.append(f"all {_fmt_whole_shares(shares)} sh")
@@ -1047,12 +1063,16 @@ def _account_next_plan(
             gap = value_f - target
             if gap < -1.0:
                 bits.append(f"under equal target ({_money(value_f)} / {_money(target)})")
-                bits.append(
-                    "top-up via Save & rebalance after the configured bounce"
-                )
+                if row.get("allocation_pending"):
+                    bits.append(_capital_gate_text())
+                else:
+                    bits.append("top-up via Save & rebalance after the configured bounce")
             elif gap > 1.0:
                 bits.append(f"over equal target ({_money(value_f)} / {_money(target)})")
+        elif row.get("allocation_pending"):
+            bits.append("capital allocation active; exact orders set at market open")
         return " · ".join(bits)
+
     planned = row.get("planned_shares")
     budget = row.get("buy_budget")
     bits = []
@@ -1069,8 +1089,10 @@ def _account_next_plan(
         bits.append("no buy-pool room (over budget)")
     elif budget_f is not None:
         bits.append(f"can't afford 1 sh (pool {_money(budget_f)})")
-    if row.get("buy_trigger") is not None:
-        bits.append(f"when ≥ {_money(row.get('buy_trigger'))}")
+    if row.get("allocation_pending"):
+        bits.append(_capital_gate_text())
+    elif row.get("buy_trigger") is not None:
+        bits.append(f"ordinary re-entry when ≥ {_money(row.get('buy_trigger'))}")
     return " · ".join(bits) if bits else "—"
 
 
@@ -1117,8 +1139,8 @@ def _account_holdings_table(
                     row.get("stock_value") if row.get("stock_value") is not None else row.get("mkt_value")
                 ),
                 "Orders today": orders_txt,
-                "Low": _cell(row.get("trough")) if row.get("trough") is not None else "—",
-                "High": _cell(row.get("peak")) if row.get("peak") is not None else "—",
+                "Strategy low": _cell(row.get("trough")) if row.get("trough") is not None else "—",
+                "Strategy high": _cell(row.get("peak")) if row.get("peak") is not None else "—",
                 "Next buy/sell": _account_next_plan(
                     row,
                     native_currency=native,
@@ -2700,8 +2722,11 @@ def render_live_tab(
         allocation_target_usd=_allocation_target_usd(status, fx_map, acct_ccy),
         allocation_pending=bool(
             isinstance(status.get("capital_plan"), dict)
-            and status["capital_plan"].get("status") in {"scheduled", "deferred"}
+            and status["capital_plan"].get("status") in {"scheduled", "running", "partial", "deferred"}
         ),
+        capital_gate_preview=status.get("capital_allocation_gate_preview")
+        if isinstance(status.get("capital_allocation_gate_preview"), dict)
+        else None,
     )
     acct_ccy = str(money.get("account_currency") or acct_ccy).upper()
 
@@ -2773,11 +2798,13 @@ def render_live_tab(
             "Signal buys use **buy pool**; equal sleeves use **Save & rebalance**."
         )
         plan = status.get("capital_plan")
-        if isinstance(plan, dict) and plan.get("status") in {"scheduled", "running", "deferred"}:
+        if isinstance(plan, dict) and plan.get("status") in {"scheduled", "running", "partial", "deferred"}:
             st.caption(
                 "Buy sizes below are estimates using the current bot budget. "
-                "The scheduled allocation will recalculate share amounts with fresh "
-                "prices and FX at the next market open."
+                "While an allocation is active, Next buy/sell uses the capital-plan gate; "
+                "ordinary re-entry triggers are paused. Strategy low/high are the separate "
+                "trailing-strategy memory. The allocation recalculates share amounts with "
+                "fresh prices and FX during market hours."
             )
         _show_table(
             st,

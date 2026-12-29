@@ -8,6 +8,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import json
 import os
@@ -24,7 +25,7 @@ from app.broker.gateway import BrokerGateway
 from app.live.config import bootstrap_live_state, load_live_config, save_live_config
 from app.live.capital_plan import DEFERRED, PARTIAL, PENDING, load_capital_plan
 from app.live.capital_plan_audit import capital_plan_summary
-from app.live.control import execute_scheduled_allocation
+from app.live.control import execute_scheduled_allocation, preview_allocation_gate
 from app.live.executor import execute_intent, flush_pending_queue
 from app.notifier import clear_alert_cooldown, notify_live_event
 from app.live.idempotency import IdempotencyStore
@@ -1885,6 +1886,71 @@ def run_live_once(
     raw["accrued_cash_usd"] = float(accrued) if accrued is not None else None
     if synced_positions_at_utc is not None:
         raw["positions_synced_at_utc"] = synced_positions_at_utc
+
+    end_capital_plan = load_capital_plan(paths.capital_plan_path)
+    if end_capital_plan is not None and end_capital_plan.status in {PENDING, PARTIAL}:
+        try:
+            gate_symbols = [
+                str(symbol).upper()
+                for symbol in (end_capital_plan.symbols or allocation_symbols)
+            ]
+            gate_positions = {
+                str(symbol).upper(): float(shares or 0.0)
+                for symbol, shares in end_pos.items()
+            }
+            gate_prices: dict[str, float] = {}
+            gate_sources: dict[str, str] = {}
+            for symbol in gate_symbols:
+                raw_price = price_by_symbol.get(symbol) or price_by_symbol.get(str(symbol).upper())
+                try:
+                    price = float(raw_price)
+                except (TypeError, ValueError):
+                    continue
+                if price > 0:
+                    gate_prices[symbol] = price
+                    gate_sources[symbol] = "worker_hourly_price"
+            price_book = getattr(getattr(broker, "inner", broker), "last_prices", None) or {}
+            for symbol, raw_price in price_book.items():
+                key = str(symbol).upper()
+                if key not in gate_symbols or key in gate_prices:
+                    continue
+                try:
+                    price = float(raw_price)
+                except (TypeError, ValueError):
+                    continue
+                if price > 0:
+                    gate_prices[key] = price
+                    gate_sources[key] = "broker_price_book"
+            allowed, reasons, details = preview_allocation_gate(
+                paths,
+                gate_symbols,
+                gate_prices,
+                gate_positions,
+                broker=getattr(broker, "inner", broker),
+                state=copy.deepcopy(raw),
+                entry_closes=closes_by_symbol,
+                allocation_id=end_capital_plan.id,
+                price_sources=gate_sources,
+                now=now_utc,
+            )
+            raw["capital_allocation_gate_preview"] = {
+                "at_utc": now_utc.astimezone(timezone.utc).isoformat(),
+                "plan_id": end_capital_plan.id,
+                "symbols": gate_symbols,
+                "allowed": allowed,
+                "reasons": reasons,
+                "details": details,
+                "price_basis": "worker_hourly_price_snapshot",
+            }
+        except Exception as exc:  # noqa: BLE001 - display preview must not stop trading
+            raw["capital_allocation_gate_preview"] = {
+                "at_utc": now_utc.astimezone(timezone.utc).isoformat(),
+                "plan_id": end_capital_plan.id,
+                "error": str(exc),
+            }
+    else:
+        raw.pop("capital_allocation_gate_preview", None)
+
     _save_state(paths.state_path, raw)
     if equity_for_nav > 0:
         upsert_account_nav(paths.account_nav_path, equity=equity_for_nav, at=now_utc)

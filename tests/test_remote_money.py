@@ -373,3 +373,107 @@ def test_account_mode_subtracts_accrued_when_gross_missing() -> None:
     )
     assert snap["invested"] == 0.0
     assert snap["accrued_cash"] == 793.33
+
+
+def test_capital_gate_preview_is_used_for_positions_table_text() -> None:
+    from app.remote.ui import _account_next_plan
+
+    preview = {
+        "at_utc": "2026-09-23T21:00:00+00:00",
+        "details": {
+            "AAA": {
+                "gate": "first_entry_20h",
+                "price": 100.0,
+                "seed_low": 98.0,
+                "threshold": 0.01,
+                "ready": True,
+            },
+            "BBB": {
+                "gate": "held_topup_fresh",
+                "price": 50.0,
+                "trough": 50.0,
+                "persisted_trough": 50.0,
+                "threshold": 0.01,
+                "plan_id": "plan-1",
+                "fresh_start": False,
+            },
+        },
+        "allowed": {"AAA": True, "BBB": False},
+        "reasons": {"BBB": "bounce_gate"},
+    }
+    rows = position_rows(
+        [
+            {"symbol": "AAA", "shares": 0.0, "cash": 0.0, "last_price": 100.0, "trough": 99.0},
+            {"symbol": "BBB", "shares": 1.0, "cash": 0.0, "last_price": 50.0, "peak": 55.0},
+        ],
+        use_account_cash=True,
+        available_cash=100.0,
+        trading_budget_usd=200.0,
+        allocation_pending=True,
+        capital_gate_preview=preview,
+        picker_active=[
+            {"symbol": "AAA", "buy_rise": 0.01, "sell_drop": 0.02},
+            {"symbol": "BBB", "buy_rise": 0.01, "sell_drop": 0.02},
+        ],
+    )
+
+    by = {row["symbol"]: row for row in rows}
+    assert by["AAA"]["capital_gate"]["trigger"] == pytest.approx(98.98)
+    assert by["AAA"]["capital_gate"]["allowed"] is True
+    flat_text = _account_next_plan(by["AAA"])
+    assert "Capital entry: ready now" in flat_text
+    assert "98.98 USD" in flat_text
+    assert "ordinary re-entry" not in flat_text
+
+    assert by["BBB"]["capital_gate"]["trigger"] == pytest.approx(50.5)
+    held_text = _account_next_plan(by["BBB"])
+    assert "Sell at 53.90 USD" in held_text
+    assert "Capital top-up: waiting for ≥ 50.50 USD" in held_text
+
+
+def test_positions_table_labels_ordinary_trigger_when_no_capital_plan() -> None:
+    from app.remote.ui import _account_next_plan
+
+    row = position_rows(
+        [{"symbol": "AAA", "shares": 0.0, "cash": 0.0, "last_price": 100.0, "trough": 98.0}],
+        use_account_cash=True,
+        available_cash=100.0,
+        trading_budget_usd=100.0,
+        picker_active=[{"symbol": "AAA", "buy_rise": 0.01, "sell_drop": 0.02}],
+    )[0]
+
+    text = _account_next_plan(row)
+    assert "ordinary re-entry when ≥ 98.98 USD" in text
+    assert "Capital entry" not in text
+
+
+def test_unstarted_topup_preview_does_not_show_a_fake_trigger() -> None:
+    from app.remote.ui import _account_next_plan
+
+    preview = {
+        "at_utc": "2026-09-23T21:00:00+00:00",
+        "details": {
+            "AAA": {
+                "gate": "held_topup_fresh",
+                "price": 100.0,
+                "trough": 100.0,
+                "threshold": 0.01,
+                "fresh_start": True,
+            }
+        },
+        "allowed": {"AAA": False},
+        "reasons": {"AAA": "bounce_gate"},
+    }
+    row = position_rows(
+        [{"symbol": "AAA", "shares": 1.0, "cash": 0.0, "last_price": 100.0, "peak": 110.0}],
+        use_account_cash=True,
+        available_cash=100.0,
+        trading_budget_usd=300.0,
+        allocation_pending=True,
+        capital_gate_preview=preview,
+        picker_active=[{"symbol": "AAA", "buy_rise": 0.01, "sell_drop": 0.02}],
+    )[0]
+
+    text = _account_next_plan(row)
+    assert "Capital top-up: trough starts at next allocation execution" in text
+    assert "101.00 USD" not in text

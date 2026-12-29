@@ -179,11 +179,17 @@ def test_after_hours_plan_is_saved_without_submitting_orders(tmp_path) -> None:
         datetime(2026, 9, 23, 22, 0, tzinfo=timezone.utc),
         {"AAA": 100.0},
         {"AAA": "after-hours-bar"},
+        {"AAA": [98.0] * 20},
     )
 
     plan = load_capital_plan(paths.capital_plan_path)
     assert plan is not None and plan.status == PENDING
     assert broker.orders == []
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    preview = state["capital_allocation_gate_preview"]
+    assert preview["details"]["AAA"]["gate"] == "first_entry_20h"
+    assert preview["allowed"]["AAA"] is True
+    assert "AAA" not in state.get("rebalance_troughs", {})
 
 
 def test_worker_preserves_allocation_state_written_during_cycle(tmp_path) -> None:
@@ -798,3 +804,52 @@ def test_rebalance_preview_uses_hybrid_gate_without_mutating_state(tmp_path) -> 
 
     assert result["skipped"][0]["reason"] == "bounce_gate"
     assert json.loads(paths.state_path.read_text(encoding="utf-8")) == original_state
+
+
+def test_worker_topup_gate_preview_does_not_seed_persistent_trough_after_hours(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    save_live_config(
+        paths.config_path,
+        LiveConfig(
+            mode=TradingMode.broker_paper,
+            symbols=["AAA"],
+            total_cash=1000.0,
+            assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
+            trading_enabled=True,
+        ),
+    )
+    paths.state_path.write_text(
+        json.dumps({
+            "assets": {
+                "AAA": {
+                    "cash": 0.0,
+                    "shares": 1.0,
+                    "peak": 100.0,
+                    "trough": None,
+                    "last_price": 100.0,
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    schedule_allocation(paths, amount=500.0, currency="USD")
+    broker = InMemoryBroker(1000.0, positions={"AAA": 1.0}, last_prices={"AAA": 100.0})
+
+    run_live_once(
+        paths,
+        broker,
+        RiskController(paths.risk_path),
+        AuditLog(paths.audit_log_path),
+        datetime(2026, 9, 23, 22, 0, tzinfo=timezone.utc),
+        {"AAA": 100.0},
+        {"AAA": "after-hours-bar"},
+        {"AAA": [90.0] * 20},
+    )
+
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    preview = state["capital_allocation_gate_preview"]
+    detail = preview["details"]["AAA"]
+    assert detail["gate"] == "held_topup_fresh"
+    assert detail["fresh_start"] is True
+    assert "AAA" not in state.get("rebalance_troughs", {})
+    assert "AAA" not in state.get("rebalance_trough_meta", {})

@@ -94,6 +94,9 @@ def live_status(paths: LivePaths | None = None) -> dict:
         status["orders_today"] = int(state.get("orders_today") or 0)
         by_sym = state.get("orders_today_by_symbol")
         status["orders_today_by_symbol"] = dict(by_sym) if isinstance(by_sym, dict) else {}
+        gate_preview = state.get("capital_allocation_gate_preview")
+        if isinstance(gate_preview, dict):
+            status["capital_allocation_gate_preview"] = gate_preview
     plan = load_capital_plan(chosen.capital_plan_path)
     if plan is not None:
         status["capital_plan"] = {
@@ -477,11 +480,43 @@ def _allocation_gate_map(
             "threshold": threshold,
             "plan_id": context,
             "price_source": source,
+            "fresh_start": not (existing_value > 0 and same_episode),
+            "persisted_trough": existing_value if existing_value > 0 and same_episode else None,
+            "would_ratchet": bool(existing_value > 0 and same_episode and px < existing_value),
         }
 
     if persist:
         _write_state(paths, raw)
     return out, reasons, details
+
+
+def preview_allocation_gate(
+    paths: LivePaths,
+    symbols: Sequence[str],
+    prices: Mapping[str, float],
+    positions: Mapping[str, float],
+    *,
+    broker: Any = None,
+    state: dict[str, Any] | None = None,
+    entry_closes: Mapping[str, Sequence[float]] | None = None,
+    allocation_id: str | None = None,
+    price_sources: Mapping[str, str] | None = None,
+    now: datetime | None = None,
+) -> tuple[dict[str, bool], dict[str, str], dict[str, dict[str, Any]]]:
+    """Read-only hybrid allocation-gate evaluation for worker/dashboard display."""
+    return _allocation_gate_map(
+        paths,
+        symbols,
+        prices,
+        positions,
+        broker=broker,
+        state=state,
+        entry_closes=entry_closes,
+        allocation_id=allocation_id,
+        price_sources=price_sources,
+        now=now,
+        persist=False,
+    )
 
 
 def _exit_only_symbols(paths: LivePaths) -> set[str]:
@@ -583,14 +618,13 @@ def preview_rebalance_from_broker(
         if key not in prices and val > 0:
             prices[key] = val
             price_sources[key] = "fallback_price"
-    bounce_ok, gate_reasons, _details = _allocation_gate_map(
+    bounce_ok, gate_reasons, _details = preview_allocation_gate(
         chosen,
         syms,
         prices,
         positions,
         broker=broker,
         price_sources=price_sources,
-        persist=False,
     )
     if spendable_usd is None:
         snap = broker.get_account_snapshot()

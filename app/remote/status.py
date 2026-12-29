@@ -168,6 +168,9 @@ def load_live_status(state_live_dir: Path, *, project_root: Path | None = None) 
             else (last_cycle or {}).get("daily_order_cap") or 5
         ),
         "positions": _positions_from_assets(state.get("assets") or {}),
+        "capital_allocation_gate_preview": state.get("capital_allocation_gate_preview")
+        if isinstance(state.get("capital_allocation_gate_preview"), dict)
+        else None,
         "positions_synced_at_utc": state.get("positions_synced_at_utc"),
         "positions_snapshot_age_minutes": _snapshot_age_minutes(state.get("positions_synced_at_utc")),
         "last_cycle": last_cycle,

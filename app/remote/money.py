@@ -276,6 +276,7 @@ def position_rows(
     trading_budget_usd: float | None = None,
     allocation_target_usd: float | None = None,
     allocation_pending: bool = False,
+    capital_gate_preview: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Enrich positions with mkt_value, weight_pct, and buy/sell distance cues."""
     flags = {str(row.get("symbol")): row for row in (picker_active or []) if row.get("symbol")}
@@ -315,6 +316,26 @@ def position_rows(
         if n_eq > 0:
             deployable = max(0.0, float(target_budget_usd) - exit_only_inv)
             equal_target = deployable / float(n_eq)
+    gate_details: dict[str, dict[str, Any]] = {}
+    gate_allowed: dict[str, bool] = {}
+    gate_reasons: dict[str, str] = {}
+    gate_evaluated_at = None
+    if allocation_pending and isinstance(capital_gate_preview, dict):
+        gate_details = {
+            str(k).upper(): dict(v)
+            for k, v in (capital_gate_preview.get("details") or {}).items()
+            if isinstance(v, dict)
+        }
+        gate_allowed = {
+            str(k).upper(): bool(v)
+            for k, v in (capital_gate_preview.get("allowed") or {}).items()
+        }
+        gate_reasons = {
+            str(k).upper(): str(v)
+            for k, v in (capital_gate_preview.get("reasons") or {}).items()
+        }
+        gate_evaluated_at = capital_gate_preview.get("at_utc")
+
     buy_budget = None
     if use_account_cash and available_cash is not None and flat_n > 0:
         # available_cash is already flat_buy_pool (underweight longs reserved).
@@ -368,6 +389,26 @@ def position_rows(
         if sleeve_budget is not None and price is not None and price > 0:
             planned_shares = int(floor(sleeve_budget / float(price)))
 
+        capital_gate = None
+        detail = gate_details.get(sym.upper())
+        if allocation_pending and (detail is not None or sym.upper() in gate_reasons):
+            capital_gate = dict(detail or {})
+            capital_gate["allowed"] = gate_allowed.get(sym.upper(), False)
+            capital_gate["reason"] = gate_reasons.get(sym.upper())
+            capital_gate["evaluated_at"] = gate_evaluated_at
+            trigger = None
+            try:
+                rise = float(capital_gate.get("threshold") or 0.0)
+                if str(capital_gate.get("gate") or "") == "first_entry_20h":
+                    low = float(capital_gate.get("seed_low") or 0.0)
+                else:
+                    low = float(capital_gate.get("persisted_trough") or capital_gate.get("trough") or 0.0)
+                if low > 0 and rise >= 0:
+                    trigger = low * (1.0 + rise)
+            except (TypeError, ValueError):
+                trigger = None
+            capital_gate["trigger"] = round(trigger, 4) if trigger is not None else None
+
         out.append(
             {
                 "symbol": sym,
@@ -394,6 +435,7 @@ def position_rows(
                 "reason": reasons.get(sym) or "",
                 "last_action": row.get("last_action"),
                 "orders_today": int(orders_by_sym.get(sym) or 0),
+                "capital_gate": capital_gate,
             }
         )
     return out
@@ -487,6 +529,7 @@ def live_money_snapshot(
     trading_budget_usd: float | None = None,
     allocation_target_usd: float | None = None,
     allocation_pending: bool = False,
+    capital_gate_preview: dict[str, Any] | None = None,
     cycle_reasons: dict[str, str] | None = None,
     orders_today_by_symbol: dict[str, int] | None = None,
     now: datetime | None = None,
@@ -703,6 +746,7 @@ def live_money_snapshot(
         trading_budget_usd=trading_budget_usd,
         allocation_target_usd=allocation_target_usd,
         allocation_pending=allocation_pending,
+        capital_gate_preview=capital_gate_preview,
     )
     # Live IBKR Canada paper is CAD; never invent USD when the broker tag is missing.
     if account_currency:
