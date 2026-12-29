@@ -258,6 +258,20 @@ def test_rebalance_bounce_gate_blocks_underweight_buy() -> None:
     assert any(s.symbol == "B" and s.reason == "bounce_gate" for s in plan.skipped)
 
 
+def test_rebalance_zero_quantity_is_detected_before_bounce_gate() -> None:
+    plan = plan_rebalance_to_equal(
+        ["A"],
+        {"A": 3.0},
+        {"A": 30.0},
+        budget_usd=100.0,
+        spendable_usd=100.0,
+        bounce_ok={"A": False},
+    )
+    assert not plan.buys
+    assert any(s.symbol == "A" and s.reason == "zero_quantity" for s in plan.skipped)
+    assert not any(s.symbol == "A" and s.reason == "bounce_gate" for s in plan.skipped)
+
+
 def test_rebalance_cash_clamp() -> None:
     positions = {"A": 0.0, "B": 0.0}
     prices = {"A": 1.0, "B": 1.0}

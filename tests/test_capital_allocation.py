@@ -487,6 +487,28 @@ def test_worker_writes_plain_capital_plan_audit_details(tmp_path, monkeypatch) -
     )
 
 
+def test_zero_quantity_allocation_completes_even_when_topup_gate_waits(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=100.0, currency="USD")
+    broker = InMemoryBroker(
+        1000.0,
+        positions={"AAA": 3.0},
+        last_prices={"AAA": 30.0},
+    )
+
+    result = execute_scheduled_allocation(
+        broker,
+        paths=paths,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+    )
+
+    assert result is not None and result["status"] == COMPLETED
+    assert result["skipped"][0]["reason"] == "zero_quantity"
+    assert not broker.orders
+    plan = load_capital_plan(paths.capital_plan_path)
+    assert plan is not None and plan.status == COMPLETED
+
+
 def test_flat_allocation_entry_uses_rolling_twenty_hour_low(tmp_path) -> None:
     from app.live.control import execute_rebalance_to_equal
 

@@ -359,6 +359,8 @@ def plan_rebalance_to_equal(
     - Overweight → SELL down toward target (never below 0).
     - Underweight → BUY up toward target only when ``bounce_ok[sym]`` is True
       (missing key treated as False — fail closed). Never buy above target.
+      A sub-one-share remaining deficit is ``zero_quantity`` completion even
+      when the bounce gate is still waiting.
     - Total buy notional clamped to ``spendable_usd + sell proceeds``.
     - Missing / non-positive price → skip that symbol.
     Caller must pass non-``exit_only`` symbols only.
@@ -448,17 +450,6 @@ def plan_rebalance_to_equal(
             continue
 
         if current < target - 1e-6:
-            if not gate.get(sym, False):
-                skipped.append(
-                    RebalanceSkip(
-                        symbol=sym,
-                        reason=reasons.get(sym, "bounce_gate"),
-                        target_usd=target,
-                        current_usd=current,
-                        price=px,
-                    )
-                )
-                continue
             deficit = target - current
             buy_shares = float(floor(deficit / px))
             if buy_shares < 1:
@@ -466,6 +457,17 @@ def plan_rebalance_to_equal(
                     RebalanceSkip(
                         symbol=sym,
                         reason="zero_quantity",
+                        target_usd=target,
+                        current_usd=current,
+                        price=px,
+                    )
+                )
+                continue
+            if not gate.get(sym, False):
+                skipped.append(
+                    RebalanceSkip(
+                        symbol=sym,
+                        reason=reasons.get(sym, "bounce_gate"),
                         target_usd=target,
                         current_usd=current,
                         price=px,
