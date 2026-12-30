@@ -119,6 +119,61 @@ def test_flush_pending_queue_executes(tmp_path) -> None:
     assert queue.list_pending() == []
 
 
+def test_queued_fill_preserves_price_provenance(tmp_path) -> None:
+    from app.live.executor import flush_pending_queue
+
+    intent = OrderIntent(
+        "AAPL", "BUY", 1.0, 0.4, "hourly-bar-1", "bounce",
+        expected_price=100.0, source="Automatic", sleeve="Base",
+        sizing_budget_usd=2000.0,
+        sizing_context={"slot": 1},
+        price_source="ibkr_confirmed_minute_trade_close",
+        price_bar_start="minute-start", price_bar_end="minute-end",
+        price_captured_at="captured", price_age_after_end_seconds=61.0,
+        price_confirmation="later_bar_present",
+        price_data_delay_class="realtime_like",
+        decision_price=99.5,
+        decision_price_source="ibkr_confirmed_hourly_trade_close",
+        decision_price_bar_ts="hour-start",
+        decision_price_bar_end="hour-end",
+        decision_price_captured_at="hour-captured",
+        decision_price_age_after_end_seconds=301.0,
+        decision_price_confirmation="later_bar_present",
+        decision_price_data_delay_class="delayed_accepted",
+        signal_reason="Bounce reached after confirmed close",
+    )
+    broker = InMemoryBroker(1000.0, last_prices={"AAPL": 100.0})
+    queue = PendingIntentStore(tmp_path / "q.json")
+    audit = AuditLog(tmp_path / "a.jsonl")
+    idem = IdempotencyStore(tmp_path / "id.json")
+    assert execute_intent(intent, broker, idem, audit, TradingMode.live, False, queue).status == "queued"
+    queued = queue.list_pending()[0]
+    assert queued.price_source == "ibkr_confirmed_minute_trade_close"
+    assert queued.price_bar_start == "minute-start"
+    assert queued.sizing_budget_usd == 2000.0
+
+    results = flush_pending_queue(queue, broker=broker, idempotency=idem, audit=audit, mode=TradingMode.live)
+    assert results[0]["status"] == "filled"
+    fill = next(row for row in audit.read_all() if row["event_type"] == "fill")
+    payload = fill["payload"]
+    assert payload["price_source"] == "ibkr_confirmed_minute_trade_close"
+    assert payload["price_bar_ts"] == "minute-start"
+    assert payload["price_bar_end"] == "minute-end"
+    assert payload["price_captured_at"] == "captured"
+    assert payload["price_age_after_end_seconds"] == 61.0
+    assert payload["price_confirmation"] == "later_bar_present"
+    assert payload["price_data_delay_class"] == "realtime_like"
+    assert payload["sizing_budget_usd"] == 2000.0
+    assert payload["sizing_context"] == {"slot": 1}
+    assert payload["decision_price"] == 99.5
+    assert payload["decision_price_source"] == "ibkr_confirmed_hourly_trade_close"
+    assert payload["decision_price_bar_ts"] == "hour-start"
+    assert payload["decision_price_bar_end"] == "hour-end"
+    assert payload["decision_price_age_after_end_seconds"] == 301.0
+    assert payload["decision_price_data_delay_class"] == "delayed_accepted"
+    assert payload["signal_reason"] == "Bounce reached after confirmed close"
+
+
 def test_flush_respects_gate(tmp_path) -> None:
     from app.live.executor import flush_pending_queue
 

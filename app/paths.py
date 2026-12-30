@@ -46,6 +46,16 @@ class LivePaths:
         return self.state_dir / "account_nav.csv"
 
     @property
+    def baseline_validation_path(self) -> Path:
+        """Metadata for the measured item-#7 baseline experiment."""
+        return self.state_dir / "baseline_validation.json"
+
+    @property
+    def baseline_value_path(self) -> Path:
+        """Virtual-wallet valuation snapshots for the measured baseline."""
+        return self.state_dir / "baseline_value.csv"
+
+    @property
     def audit_dir(self) -> Path:
         return self.state_dir / "audit"
 

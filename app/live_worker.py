@@ -58,6 +58,11 @@ from app.picker.apply import maybe_apply_pending
 from app.picker.apply_live import remove_symbol_from_live_config
 from app.picker.pending import load_pending
 from app.live.account_nav import upsert_account_nav
+from app.live.baseline_validation import (
+    append_baseline_value,
+    baseline_value_snapshot,
+    load_baseline_metadata,
+)
 from app.live.allocation_targets import (
     TargetGenerationError,
     allocation_price_policy,
@@ -1418,6 +1423,16 @@ def run_live_once(
             sizing_context=buy_sizing_context,
             price_metadata=order_reference_meta,
         )
+        if intent is not None:
+            intent.signal_reason = signal_reason
+            intent.decision_price = float(price)
+            intent.decision_price_source = hourly_price_meta.get("price_source") or "hourly_close"
+            intent.decision_price_bar_ts = bar_ts_by_symbol.get(symbol)
+            intent.decision_price_bar_end = hourly_price_meta.get("bar_end_at")
+            intent.decision_price_captured_at = hourly_price_meta.get("captured_at_utc")
+            intent.decision_price_age_after_end_seconds = hourly_price_meta.get("age_after_bar_end_seconds")
+            intent.decision_price_confirmation = hourly_price_meta.get("confirmation_method")
+            intent.decision_price_data_delay_class = hourly_price_meta.get("data_delay_class")
         if gate_reason and intent is None and plan_why == "no signal":
             if gate_reason == "entry_history_pending":
                 plan_why = "waiting on 20 regular-hours hourly closes"
@@ -2185,6 +2200,25 @@ def run_live_once(
             }
     else:
         raw.pop("capital_allocation_gate_preview", None)
+
+    try:
+        baseline_meta = load_baseline_metadata(paths.baseline_validation_path)
+        if baseline_meta and str(baseline_meta.get("status") or "") == "active":
+            baseline_snapshot = baseline_value_snapshot(
+                events_path=paths.audit_log_path,
+                metadata=baseline_meta,
+                positions=end_pos,
+                marks=valuation_marks,
+                at_utc=now_utc,
+                usd_cad_rate=raw.get("usd_cad_rate"),
+            )
+            if baseline_snapshot is not None:
+                append_baseline_value(paths.baseline_value_path, baseline_snapshot)
+                raw["baseline_value_usd"] = baseline_snapshot.get("baseline_value_usd")
+                raw["baseline_value_cad"] = baseline_snapshot.get("baseline_value_cad")
+                raw["baseline_value_missing_marks"] = baseline_snapshot.get("missing_mark_count")
+    except Exception as exc:  # noqa: BLE001 - measurement must not block trading safety paths
+        raw["baseline_value_error"] = str(exc)
 
     _save_state(paths.state_path, raw)
     if equity_for_nav > 0:

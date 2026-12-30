@@ -651,12 +651,80 @@ Keep this table synchronized whenever a numbered item changes state.
   - Run forward Paper validation after correctness fixes before changing
     parameters again.
 
+  **Decision framework agreed 2026-12-30.**
+
+  - Primary objective: beat ZSP CAD total return, including distributions,
+    after costs. ZSP is the passive alternative; it is not the picker's stock
+    selection benchmark.
+  - Loss constraint: losses need not be zero, but rapid or large whipsaws must
+    be controlled. Small controlled losses are acceptable when they are part
+    of a measured strategy.
+  - Capital accountability: measure the capital assigned to the active
+    strategy, including time spent in cash. Do not allow the bot to look good
+    merely by avoiding bad periods or missing rallies.
+  - Currency measurement: separate strategy performance in USD from investor
+    outcome in CAD. Final pass/fail is investor outcome in CAD versus ZSP CAD
+    total return; USD results are diagnostics.
+  - Validation scale: target a $10,000 real-money-sized account. Because the
+    current IBKR API path does not reliably support fractional US equity
+    orders, validation uses whole-share sizing. If the eventual funding is CAD
+    10,000 rather than USD 10,000, the USD budget will be lower and the sizing
+    conclusion must be rechecked.
+  - Stock-selection standard: prefer the best cost-adjusted, consistent
+    opportunity rather than maximum raw simulated return. Profitability should
+    persist across multiple independent windows, avoid unstable/extreme
+    parameter choices, limit turnover, and remain positive after estimated
+    costs. Own-stock buy-and-hold edge is a diagnostic of whether active
+    trading is adding value, not an automatic exclusion rule during the
+    current-system baseline.
+  - Baseline policy: analyze the current strategy and current five-position
+    structure first. Do not change thresholds or picker rules merely because
+    preliminary offline analysis suggests wider bands may help.
+
+  **Measured baseline plan.**
+
+  - Reset the Paper experiment before the next regular session after
+    2026-12-30: archive existing state/audit history, flatten current bot
+    positions, clear queued orders, and start a clean $10,000 whole-share
+    baseline. The expected first baseline session is 2026-12-31, subject to
+    the NYSE calendar and successful pre-open validation.
+  - Stage 1 safety gate: the first 10 regular trading sessions after reset.
+    Expected completion is around 2027-01-14 if the baseline starts
+    2026-12-31; the exact date is recorded in the baseline metadata.
+  - Stage 2 economic validation: the following 30 regular trading sessions.
+    Expected completion is around late February 2027; exact completion depends
+    on market holidays and any halted/invalid sessions.
+  - Stage 1 hard-fail rules:
+    - rapid whipsaw loss: any round trip closed within two trading hours with
+      loss greater than 1% of that position's intended sleeve value (about
+      $20 on a $2,000 sleeve);
+    - large single-cycle loss: any round-trip loss greater than 3% of that
+      sleeve (about $60 on a $2,000 sleeve);
+    - aggregate loss: total signal-only net loss greater than 2% of assigned
+      strategy capital (about $200 on $10,000);
+    - provenance failure: any fill missing decision/order-reference metadata,
+      or any decision made from an unconfirmed/forming bar.
+  - Stage 2 pass rule: measured investor outcome in CAD, including cash time,
+    must beat ZSP CAD total return after costs while satisfying the loss and
+    provenance constraints. If too few closed signal cycles occur, the result
+    is inconclusive rather than a pass.
+  - Negative-edge reporting: report total performance and performance
+    excluding negative-own-buy-hold-edge names side by side. This diagnoses
+    whether active trading adds value without silently rewriting the baseline.
+
   **Acceptance criteria.**
 
-  - A written forward-test plan exists with start/end dates and success/failure
-    thresholds.
-  - The bot reports round-trip P&L, slippage versus decision reference, and
-    market-move components separately.
+  - This written forward-test plan is kept current with exact start/end dates
+    and success/failure thresholds.
+  - The bot reports round-trip P&L, decision-reference P&L,
+    decision-to-order market movement, order-reference-to-fill execution gap,
+    actual commissions, and estimated/modelled cost separately.
+  - Queued orders preserve the same price-oracle provenance as immediately
+    submitted orders.
+  - Baseline reports show whole-share cash-use efficiency and cases where a
+    signal could not buy even one share.
+  - A ZSP CAD total-return comparison exists and includes benchmark
+    distributions rather than using price return alone.
   - No real-money enablement occurs without a passing forward-test review.
 
 ---

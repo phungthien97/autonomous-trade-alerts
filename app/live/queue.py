@@ -21,6 +21,25 @@ class PendingIntent:
     sleeve: str | None = None
     buy_setting: float | None = None
     sell_setting: float | None = None
+    limit_price: float | None = None
+    sizing_budget_usd: float | None = None
+    sizing_context: dict | None = None
+    price_source: str | None = None
+    price_bar_start: str | None = None
+    price_bar_end: str | None = None
+    price_captured_at: str | None = None
+    price_age_after_end_seconds: float | None = None
+    price_confirmation: str | None = None
+    price_data_delay_class: str | None = None
+    decision_price: float | None = None
+    decision_price_source: str | None = None
+    decision_price_bar_ts: str | None = None
+    decision_price_bar_end: str | None = None
+    decision_price_captured_at: str | None = None
+    decision_price_age_after_end_seconds: float | None = None
+    decision_price_confirmation: str | None = None
+    decision_price_data_delay_class: str | None = None
+    signal_reason: str | None = None
 
 
 class PendingIntentStore:
@@ -48,6 +67,31 @@ class PendingIntentStore:
                     source=row.get("source"), sleeve=row.get("sleeve"),
                     buy_setting=float(row["buy_setting"]) if row.get("buy_setting") is not None else None,
                     sell_setting=float(row["sell_setting"]) if row.get("sell_setting") is not None else None,
+                    limit_price=float(row["limit_price"]) if row.get("limit_price") is not None else None,
+                    sizing_budget_usd=float(row["sizing_budget_usd"]) if row.get("sizing_budget_usd") is not None else None,
+                    sizing_context=row.get("sizing_context") if isinstance(row.get("sizing_context"), dict) else None,
+                    price_source=row.get("price_source"),
+                    price_bar_start=row.get("price_bar_start"),
+                    price_bar_end=row.get("price_bar_end"),
+                    price_captured_at=row.get("price_captured_at"),
+                    price_age_after_end_seconds=(
+                        float(row["price_age_after_end_seconds"])
+                        if row.get("price_age_after_end_seconds") is not None else None
+                    ),
+                    price_confirmation=row.get("price_confirmation"),
+                    price_data_delay_class=row.get("price_data_delay_class"),
+                    decision_price=float(row["decision_price"]) if row.get("decision_price") is not None else None,
+                    decision_price_source=row.get("decision_price_source"),
+                    decision_price_bar_ts=row.get("decision_price_bar_ts"),
+                    decision_price_bar_end=row.get("decision_price_bar_end"),
+                    decision_price_captured_at=row.get("decision_price_captured_at"),
+                    decision_price_age_after_end_seconds=(
+                        float(row["decision_price_age_after_end_seconds"])
+                        if row.get("decision_price_age_after_end_seconds") is not None else None
+                    ),
+                    decision_price_confirmation=row.get("decision_price_confirmation"),
+                    decision_price_data_delay_class=row.get("decision_price_data_delay_class"),
+                    signal_reason=row.get("signal_reason"),
                 )
             )
         return out

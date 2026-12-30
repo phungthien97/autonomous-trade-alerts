@@ -33,6 +33,15 @@ class OrderIntent:
     price_age_after_end_seconds: float | None = None
     price_confirmation: str | None = None
     price_data_delay_class: str | None = None
+    decision_price: float | None = None
+    decision_price_source: str | None = None
+    decision_price_bar_ts: str | None = None
+    decision_price_bar_end: str | None = None
+    decision_price_captured_at: str | None = None
+    decision_price_age_after_end_seconds: float | None = None
+    decision_price_confirmation: str | None = None
+    decision_price_data_delay_class: str | None = None
+    signal_reason: str | None = None
 
 
 def plan_from_signal(
