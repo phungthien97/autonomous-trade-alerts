@@ -80,10 +80,11 @@ journalctl -u live-worker.service -n 80 --no-pager
 
 ## One-time split-layout migration
 
-The migration from the historical mixed checkout/state layout is performed by:
+The migration from the historical mixed checkout/state layout is performed from a temporary clean clone, because the old checkout does not contain the migration script:
 
 ```bash
-bash /opt/autonomous-trade-alerts/deploy/ibgateway/migrate_paper_layout.sh --execute [git-ref]
+git clone https://github.com/phungthien97/autonomous-trade-alerts.git /tmp/autonomous-migration-bootstrap
+bash /tmp/autonomous-migration-bootstrap/deploy/ibgateway/migrate_paper_layout.sh --execute [git-ref]
 ```
 
 The script defaults to a dry run without `--execute`. It stops app timers, snapshots state, moves active state to `/var/lib/autonomous-trade-alerts/paper`, writes `/etc/autonomous-trade-alerts/paper.env`, moves the old checkout intact into a restricted backup, replaces it with a fresh full clone, and prints the deployment command to run next. It deliberately does not reactivate legacy root `state_live/` as active state.
