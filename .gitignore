@@ -25,6 +25,7 @@ state_live/queue.json
 state_live/idempotency.json
 state_live/risk.json
 state_live/last_cycle.json
+state_live/outage.json
 # Runtime book — never overwrite on deploy (was wiped by git reset --hard once).
 state_live/config.json
 state_live/state.json

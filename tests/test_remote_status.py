@@ -6,7 +6,6 @@ from app.accounts import AccountRegistry, BotAccount
 from app.remote.status import (
     last_cycle_age_minutes,
     load_live_status,
-    load_paper_status,
     load_picker_status,
     load_bot_accounts_status,
     next_picker_rank_at,
@@ -95,27 +94,6 @@ def test_load_live_status_reads_account_registry_from_project_root(tmp_path: Pat
 
     assert status["bot_accounts"]["configured"] is True
     assert [row["account_id"] for row in status["bot_accounts"]["accounts"]] == [account_id]
-
-
-def test_load_paper_status(tmp_path: Path) -> None:
-    state = tmp_path / "state"
-    state.mkdir()
-    (state / "config.json").write_text(json.dumps({"symbols": ["VOO"]}), encoding="utf-8")
-    (state / "state.json").write_text(
-        json.dumps(
-            {
-                "cash": 0.0,
-                "portfolio_value": 1400.0,
-                "last_run_at": "2026-10-05T00:00:00+00:00",
-                "assets": {"VOO": {"shares": 1.0, "cash": 0.0, "last_price": 400}},
-            }
-        ),
-        encoding="utf-8",
-    )
-    status = load_paper_status(state)
-    assert status["exists"] is True
-    assert status["portfolio_value"] == 1400.0
-    assert status["positions"][0]["symbol"] == "VOO"
 
 
 def test_load_picker_status_ranking_meta(tmp_path: Path) -> None:

@@ -33,11 +33,10 @@ from app.picker.active import load_active
 from app.paths import LivePaths, PickerPaths, ROOT
 from app.remote.health import build_health_strip
 from app.remote.marks import dashboard_ib_client_id, overlay_ibkr_marks
-from app.remote.money import cash_and_invested, live_money_snapshot, position_rows
+from app.remote.money import live_money_snapshot
 from app.remote.status import (
     load_bot_accounts_status,
     load_live_status,
-    load_paper_status,
     load_picker_status,
 )
 
@@ -2990,39 +2989,6 @@ def render_live_tab(
     # --- Safety (bottom) ---
     st.divider()
     _render_live_safety_controls(st, live_paths, status)
-
-
-def render_paper_tab(st: Any, version: str, project_root: Path | None = None) -> None:
-    root = project_root or ROOT
-    label = "V1" if version == "v1" else "V2"
-    state_dir = root / ("state" if version == "v1" else "state_v2")
-    _tab_chrome(
-        st,
-        f"Paper {label} · file-sim experiment (not IBKR paper)",
-        refresh_key=f"remote_paper_refresh_{version}",
-    )
-    status = load_paper_status(state_dir)
-    if not status["exists"]:
-        st.warning(f"No `{state_dir.name}/` on this host yet.")
-        return
-
-    positions = status.get("positions") or []
-    pv = status.get("portfolio_value")
-    cash, invested = cash_and_invested(positions)
-    nav = float(pv) if isinstance(pv, (int, float)) else (cash + invested)
-
-    st.subheader("Portfolio")
-    c1, c2, c3 = st.columns(3)
-    c1.metric("NAV", _fmt_money(nav))
-    c2.metric("Cash", _fmt_money(cash))
-    c3.metric("Invested", _fmt_money(invested))
-    if status.get("last_run_at"):
-        st.caption(f"Last worker run · {_fmt_eastern(str(status['last_run_at']))}")
-    else:
-        st.caption("Last worker run · —")
-
-    holdings = position_rows(positions, nav=nav)
-    _show_table(st, _holdings_table(holdings), "No positions.")
 
 
 def render_picker_tab(st: Any, project_root: Path | None = None) -> None:

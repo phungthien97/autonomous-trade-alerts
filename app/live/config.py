@@ -133,7 +133,7 @@ def load_live_config(path: Path) -> LiveConfig:
 
 
 def bootstrap_live_state(state_dir: Path) -> None:
-    """Create default live files if missing. Does not touch state/ or state_v2/."""
+    """Create default live files if missing."""
     state_dir = Path(state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
     config_path = state_dir / "config.json"

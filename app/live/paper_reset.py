@@ -1,6 +1,6 @@
 """One-time paper flatten + whole-account sleeve redistrib (ops helper).
 
-Keeps current live symbols. Does not touch state/ or state_v2/.
+Keeps current live symbols.
 """
 
 from __future__ import annotations

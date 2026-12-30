@@ -242,42 +242,6 @@ def load_bot_accounts_status(project_root: Path) -> dict[str, Any]:
     }
 
 
-def load_paper_status(state_dir: Path) -> dict[str, Any]:
-    """Build paper V1/V2 snapshot from a ``state/`` or ``state_v2/`` dir."""
-    root = Path(state_dir)
-    config = _read_json(root / "config.json") or {}
-    state = _read_json(root / "state.json") or {}
-    assets = state.get("assets") or {}
-    if not assets and isinstance(state.get("symbol"), str):
-        # Legacy single-symbol shape
-        sym = str(state["symbol"])
-        assets = {sym: state}
-    positions = _positions_from_assets(assets if isinstance(assets, dict) else {})
-    cash = state.get("cash_usd")
-    if cash is None:
-        cash = state.get("cash")
-    # Prefer explicit portfolio_value; else cash + mark-to-market.
-    portfolio = state.get("portfolio_value")
-    if portfolio is None:
-        total = float(cash or 0.0)
-        for row in positions:
-            shares = float(row.get("shares") or 0.0)
-            px = row.get("last_price")
-            if shares and isinstance(px, (int, float)):
-                total += shares * float(px)
-            else:
-                total += float(row.get("cash") or 0.0)
-        portfolio = total
-    return {
-        "symbols": list(config.get("symbols") or list(assets.keys())),
-        "cash_usd": cash,
-        "portfolio_value": portfolio,
-        "last_run_at": state.get("last_run_at"),
-        "positions": positions,
-        "exists": (root / "state.json").is_file() or (root / "config.json").is_file(),
-    }
-
-
 def _latest_ranking_meta(runs_dir: Path) -> dict[str, Any] | None:
     if not runs_dir.is_dir():
         return None
