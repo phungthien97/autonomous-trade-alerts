@@ -34,7 +34,7 @@ Priority meanings:
 | 2 | P0 | Done | Worker state overwrite | Allocation-time state now survives worker saves. |
 | 3 | P0 | Done | First-entry protection initialization | Fixed for future fills; FTNT/PANW repaired. |
 | 4 | P1 | In progress | Allocation first-entry vs top-up bounce logic | Implemented and deployed; awaiting supervised regular-hours cycle. |
-| 5 | P1 | Open | Capital-plan order counting/cap semantics | Policy and implementation still undecided. |
+| 5 | P1 | In progress | Capital-plan order counting/cap semantics | Shared-cap policy implemented/deployed; awaiting supervised regular-hours cycle. |
 | 6 | P1 | Open | Remote deployment not reproducible from git | Still hot-deploying targeted files; no clean remote baseline yet. |
 | 7 | P1 | Open | Strategy economics/whipsaw losses | Requires separate economic validation before real money. |
 | 8 | P1 | Open | Dollar targets conflict with share targets | Design not yet fixed. |
@@ -441,20 +441,63 @@ Keep this table synchronized whenever a numbered item changes state.
   A partial allocation retrying every five minutes should not have ambiguous
   risk-control semantics.
 
-  **Fix direction.**
+  **Policy decision.** On 2026-12-30 the user chose one shared per-symbol
+  daily cap for automated bot orders rather than separate ordinary/allocation
+  budgets. Orders with broker results `filled`, `partial`, `submitted`, or
+  `cancelled` count because they reached the wire; `rejected` results keep the
+  pre-existing non-counting behavior. The pre-existing exemption for required
+  ordinary rebalance sells remains unchanged.
 
-  - Decide explicitly whether the cap applies to all bot orders or only
-    ordinary signal orders.
-  - If it applies to all orders, enforce and count allocation orders.
-  - If it does not, expose separate ordinary/allocation order counters and
-    document the policy.
-  - Consider a separate allocation retry/order budget.
+  **Implemented.**
 
-  **Acceptance criteria.**
+  - Added shared Eastern-day order-counter helpers used by both the ordinary
+    worker path and allocation control path.
+  - Capital-plan rebalance buys/sells now update `orders_today` and
+    `orders_today_by_symbol` immediately after broker submission results.
+  - Capital-plan rebalance/reduce orders are skipped with reason `order_cap`
+    once that symbol's shared daily cap is reached.
+  - Zero/allocation reduce fallback flattening uses the same counted submitter
+    instead of bypassing the counter.
+  - Hitting the cap opens the same `max_orders` risk incident and risk-alert
+    notification path for allocation/control orders.
+  - `order_cap` is retryable for a partial allocation, so the plan remains
+    visibly incomplete instead of silently disappearing or deferring forever.
+  - Dashboard positions now label the column `Orders today`; the caption states
+    that ordinary strategy and capital-allocation/reduce orders share the cap.
+  - Capital-gate preview/status shows `order_cap` when an otherwise executable
+    allocation order is blocked by the shared cap.
+  - Rebalance dry-run previews remove cap-blocked orders from the executable
+    order list and show them as skipped.
+  - The risk-alert wording no longer falsely claims that acknowledging the
+    incident resets the daily cap.
 
-  - Order counters accurately distinguish ordinary and allocation orders.
-  - The enforcement behavior matches the documented policy.
-  - Tests cover repeated partial allocation retries and per-symbol caps.
+  **Verification so far.**
+
+  - Regression coverage includes allocation counting, pre-existing shared-cap
+    blocking, repeated partial-allocation retries, reduce counting/blocking,
+    dry-run preview filtering, worker integration, dashboard status wording,
+    and the existing ordinary per-symbol cap behavior.
+  - Full local suite after implementation: **482 passed**.
+  - Implementation commit: `a877f91` (`Share daily order cap across allocation
+    orders`), plus test hygiene commit `4753917`.
+  - Deployed targeted files to Paper around 2026-12-30 00:24 UTC. Pre-copy
+    backup: `/home/ubuntu/autonomous-trade-backups/shared-order-cap-20261230T002316Z`.
+  - Remote SHA-256 hashes matched the committed local files for
+    `app/live/control.py`, `app/live/paper_reset.py`,
+    `app/live/order_counters.py`, `app/live_worker.py`, and `app/remote/ui.py`.
+  - Remote `.venv` compile check and isolated shared-cap smoke test passed:
+    one allocation buy incremented the shared counter; an already-capped symbol
+    produced an `order_cap` skip without submitting.
+  - Dashboard restarted successfully and returned HTTP 200.
+  - Observed a complete post-deployment after-hours/no-order worker cycle at
+    about 2026-12-30 00:27 UTC with exit status 0 and no traceback. It
+    correctly remained no-order because `rth_ok` was false.
+
+  **Remaining acceptance step.**
+
+  - Watch a supervised regular-hours Paper cycle before checking this item off,
+    confirming that ordinary and allocation activity share the same counter and
+    that any cap-blocked allocation row is understandable in the dashboard.
 
 ---
 
