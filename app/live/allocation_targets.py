@@ -71,13 +71,14 @@ def _positions_upper(positions: Mapping[str, float]) -> dict[str, float]:
     return {str(k).upper(): float(v) for k, v in (positions or {}).items()}
 
 
-def broker_target_price_snapshot(
+def broker_target_price_snapshot_details(
     broker: Any,
     symbols: Sequence[str],
     *,
     timeout_sec: float = 3.0,
-) -> dict[str, float]:
-    """Collect one dedicated positive-price snapshot for target generation.
+    captured_at: str | None = None,
+) -> tuple[dict[str, float], dict[str, str], dict[str, str]]:
+    """Collect one dedicated positive-price snapshot plus provenance.
 
     The function never mixes price sources inside one target set. It prefers a
     complete in-memory/test price book, then complete live broker quotes, then
@@ -87,6 +88,7 @@ def broker_target_price_snapshot(
     wanted = clean_symbols(symbols)
     if not wanted:
         raise TargetGenerationError("no active allocation symbols")
+    captured = captured_at or utc_now_iso()
     quote_broker = getattr(broker, "inner", broker)
 
     price_book = getattr(quote_broker, "last_prices", None) or {}
@@ -99,11 +101,15 @@ def broker_target_price_snapshot(
         if value > 0:
             book_prices[symbol] = value
     if len(book_prices) == len(wanted):
-        return {symbol: float(book_prices[symbol]) for symbol in wanted}
+        return (
+            {symbol: float(book_prices[symbol]) for symbol in wanted},
+            {symbol: "broker_price_book" for symbol in wanted},
+            {symbol: captured for symbol in wanted},
+        )
 
+    live_prices: dict[str, float] = {}
     quote = getattr(quote_broker, "get_last_price", None)
     if callable(quote):
-        live_prices: dict[str, float] = {}
         for symbol in wanted:
             try:
                 value = quote(symbol, timeout_sec=timeout_sec)
@@ -118,7 +124,11 @@ def broker_target_price_snapshot(
             if px > 0:
                 live_prices[symbol] = px
         if len(live_prices) == len(wanted):
-            return {symbol: float(live_prices[symbol]) for symbol in wanted}
+            return (
+                {symbol: float(live_prices[symbol]) for symbol in wanted},
+                {symbol: "broker_live_quote" for symbol in wanted},
+                {symbol: captured for symbol in wanted},
+            )
 
     intraday = getattr(quote_broker, "latest_intraday_closes", None)
     if callable(intraday):
@@ -127,24 +137,44 @@ def broker_target_price_snapshot(
             price_map = result[0] if len(result) >= 1 else {}
             bar_map = result[1] if len(result) >= 2 else {}
             historical: dict[str, float] = {}
+            bars: dict[str, str] = {}
             for symbol in wanted:
                 try:
                     px = float((price_map or {}).get(symbol, 0.0) or 0.0)
                 except (TypeError, ValueError):
                     px = 0.0
-                if px > 0 and (bar_map or {}).get(symbol):
+                bar_ts = str((bar_map or {}).get(symbol) or "")
+                if px > 0 and bar_ts:
                     historical[symbol] = px
+                    bars[symbol] = bar_ts
             if len(historical) == len(wanted):
-                return {symbol: float(historical[symbol]) for symbol in wanted}
+                return (
+                    {symbol: float(historical[symbol]) for symbol in wanted},
+                    {symbol: "broker_intraday_bar_snapshot" for symbol in wanted},
+                    {symbol: bars[symbol] for symbol in wanted},
+                )
         except Exception:  # noqa: BLE001
             pass
 
-    available = sorted(set(book_prices) | set(locals().get("live_prices", {}) or {}))
+    available = sorted(set(book_prices) | set(live_prices))
     missing = [symbol for symbol in wanted if symbol not in available]
     detail = ", ".join(missing or wanted)
     raise TargetGenerationError(
         "target generation requires one complete fresh broker price snapshot; missing: " + detail
     )
+
+
+def broker_target_price_snapshot(
+    broker: Any,
+    symbols: Sequence[str],
+    *,
+    timeout_sec: float = 3.0,
+) -> dict[str, float]:
+    """Collect only the price mapping from ``broker_target_price_snapshot_details``."""
+    prices, _sources, _bar_timestamps = broker_target_price_snapshot_details(
+        broker, symbols, timeout_sec=timeout_sec
+    )
+    return prices
 
 
 def calculate_allocation_target_set(

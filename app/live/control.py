@@ -23,6 +23,7 @@ from app.live.config import load_live_config, save_live_config
 from app.live.allocation_targets import (
     TargetGenerationError,
     broker_target_price_snapshot,
+    broker_target_price_snapshot_details,
     calculate_allocation_target_set,
     clean_symbols,
     ensure_allocation_target_set,
@@ -1148,27 +1149,49 @@ def execute_rebalance_to_equal(
             str(k).upper(): float(v) for k, v in (broker.get_positions() or {}).items()
         }
         exit_syms = _exit_only_symbols(chosen)
-        price_syms = list(dict.fromkeys([*syms, *sorted(exit_syms)]))
-        prices, price_sources = _broker_prices_with_sources(broker, price_syms)
-        # State last_price fallback.
-        if state is not None or chosen.state_path.exists():
-            for sym, row in (counter_state.get("assets") or {}).items():
-                key = str(sym).upper()
-                if key in prices:
-                    continue
-                try:
-                    px = float(row.get("last_price"))
-                except (TypeError, ValueError):
-                    continue
-                if px > 0:
-                    prices[key] = px
-                    price_sources[key] = "state_last_price"
-
         configured_symbols, active_symbols, entry_pending_symbols, context_exit_syms = _allocation_symbol_context(
             chosen, syms
         )
         if set(context_exit_syms) != set(exit_syms):
             exit_syms = set(context_exit_syms)
+        price_syms = list(dict.fromkeys([*active_symbols, *sorted(exit_syms)]))
+        capital_snapshot_details: tuple[dict[str, float], dict[str, str], dict[str, str]] | None = None
+        if allocation_id:
+            # Scheduled allocations use one complete, internally consistent
+            # price snapshot for target conversion, gates, drift evaluation,
+            # and order sizing. A partial mixed book must not silently become
+            # the execution basis for a user-approved allocation.
+            target_created_at = (now or datetime.now(timezone.utc)).isoformat()
+            try:
+                capital_snapshot_details = broker_target_price_snapshot_details(
+                    broker,
+                    price_syms,
+                    captured_at=target_created_at,
+                )
+            except TargetGenerationError as exc:
+                return _target_generation_summary(
+                    exc,
+                    symbols=syms,
+                    budget_usd=float(budget_usd),
+                    dry_run=dry_run,
+                )
+            prices, price_sources, _price_bar_timestamps = capital_snapshot_details
+        else:
+            prices, price_sources = _broker_prices_with_sources(broker, price_syms)
+            # State last_price fallback.
+            if state is not None or chosen.state_path.exists():
+                for sym, row in (counter_state.get("assets") or {}).items():
+                    key = str(sym).upper()
+                    if key in prices:
+                        continue
+                    try:
+                        px = float(row.get("last_price"))
+                    except (TypeError, ValueError):
+                        continue
+                    if px > 0:
+                        prices[key] = px
+                        price_sources[key] = "state_last_price"
+
         exit_only_inv = _exit_only_invested_usd(chosen, positions, prices)
         target_snapshot = broker.get_account_snapshot()
         target_fx_rates = getattr(target_snapshot, "fx_rates", None) or {}
@@ -1185,9 +1208,24 @@ def execute_rebalance_to_equal(
             target_created_at = (now or datetime.now(timezone.utc)).isoformat()
             if not target_set_is_current(existing_target_set, active_symbols, float(budget_usd)):
                 target_price_symbols = list(dict.fromkeys([*active_symbols, *sorted(exit_syms)]))
-                target_prices = broker_target_price_snapshot(broker, target_price_symbols)
-                target_price_sources = {symbol: "broker_target_price_snapshot" for symbol in target_price_symbols}
-                target_price_bar_timestamps = {symbol: target_created_at for symbol in target_price_symbols}
+                if capital_snapshot_details is not None and all(
+                    symbol in capital_snapshot_details[0] for symbol in target_price_symbols
+                ):
+                    (
+                        target_prices,
+                        target_price_sources,
+                        target_price_bar_timestamps,
+                    ) = capital_snapshot_details
+                else:
+                    (
+                        target_prices,
+                        target_price_sources,
+                        target_price_bar_timestamps,
+                    ) = broker_target_price_snapshot_details(
+                        broker,
+                        target_price_symbols,
+                        captured_at=target_created_at,
+                    )
                 target_exit_positions = {
                     symbol: float(positions.get(symbol, 0.0) or 0.0) for symbol in exit_syms
                 }

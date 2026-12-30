@@ -359,3 +359,23 @@ def test_broker_target_price_snapshot_falls_back_to_common_intraday_bar() -> Non
 
     prices = broker_target_price_snapshot(HistoricalOnlyBroker(), ["AAA", "BBB"])
     assert prices == {"AAA": 100.0, "BBB": 101.0}
+
+
+def test_broker_target_price_snapshot_details_preserves_intraday_provenance() -> None:
+    from app.live.allocation_targets import broker_target_price_snapshot_details
+
+    class HistoricalOnlyBroker:
+        def get_last_price(self, symbol: str, *, timeout_sec: float = 3.0):
+            return None
+
+        def latest_intraday_closes(self, symbols, use_rth=True):
+            return (
+                {symbol: 100.0 for symbol in symbols},
+                {symbol: "2026-09-23T14:01:00+00:00" for symbol in symbols},
+                {},
+            )
+
+    prices, sources, bars = broker_target_price_snapshot_details(HistoricalOnlyBroker(), ["AAA"])
+    assert prices == {"AAA": 100.0}
+    assert sources == {"AAA": "broker_intraday_bar_snapshot"}
+    assert bars == {"AAA": "2026-09-23T14:01:00+00:00"}

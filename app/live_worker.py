@@ -62,6 +62,7 @@ from app.live.allocation_targets import (
     TargetGenerationError,
     allocation_signature as build_allocation_signature,
     broker_target_price_snapshot,
+    broker_target_price_snapshot_details,
     ensure_allocation_target_set,
     evaluate_target_budget_drift,
     rows_match_target_set,
@@ -550,13 +551,15 @@ def run_live_once(
             try:
                 if not target_set_is_current(raw.get("allocation_target_set"), active_symbols, wallet_usd):
                     target_price_symbols = list(dict.fromkeys([*active_symbols, *exit_symbols]))
-                    target_prices = broker_target_price_snapshot(broker, target_price_symbols)
-                    target_price_sources = {
-                        symbol: "broker_target_price_snapshot" for symbol in target_price_symbols
-                    }
-                    target_price_bar_timestamps = {
-                        symbol: target_created_at for symbol in target_price_symbols
-                    }
+                    (
+                        target_prices,
+                        target_price_sources,
+                        target_price_bar_timestamps,
+                    ) = broker_target_price_snapshot_details(
+                        broker,
+                        target_price_symbols,
+                        captured_at=target_created_at,
+                    )
                     exit_only_invested = invested_usd(exit_positions, target_prices)
                 target_set, targets_changed = ensure_allocation_target_set(
                     raw,

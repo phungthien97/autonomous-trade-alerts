@@ -895,7 +895,7 @@ def test_held_topup_starts_fresh_even_when_rolling_entry_would_pass(tmp_path) ->
     assert state["rebalance_troughs"]["AAA"] == pytest.approx(100.0)
     meta = state["rebalance_trough_meta"]["AAA"]
     assert meta["plan_id"] == "plan-1"
-    assert meta["price_source"] == "broker_target_price_snapshot"
+    assert meta["price_source"] == "broker_price_book"
     assert meta["started_at"] == "2026-09-23T14:00:00+00:00"
 
 
@@ -1292,7 +1292,7 @@ def test_capital_allocation_retries_atomically_after_missing_target_price(tmp_pa
     assert broker.orders
     target_set = second["allocation_target_set"]
     assert set(target_set["target_shares"]) == {"AAA", "BBB"}
-    assert target_set["symbols"]["AAA"]["price_source"] == "broker_target_price_snapshot"
+    assert target_set["symbols"]["AAA"]["price_source"] == "broker_price_book"
 
 
 def test_hard_budget_drift_blocks_then_explicit_approval_allows_allocation(tmp_path) -> None:
