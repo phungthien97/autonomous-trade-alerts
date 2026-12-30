@@ -10,6 +10,7 @@ from typing import Any, Mapping, Sequence
 from app.live.budget import (
     RebalanceOrder,
     RebalancePlanResult,
+    RebalanceSkip,
     invested_usd,
     plan_rebalance_to_equal,
     plan_reduce_to_budget,
@@ -19,6 +20,13 @@ from app.broker.base import order_fill_timestamp
 from app.audit.fills import record_broker_order
 from app.fees import default_ibkr_us_stock_schedule, estimate_equity_order_fees
 from app.live.config import load_live_config, save_live_config
+from app.live.order_counters import (
+    COUNTED_ORDER_STATUSES,
+    orders_today_for_symbol,
+    record_order_submission,
+    reset_order_counters_if_new_day,
+)
+from app.notifier import notify_live_event
 from app.live.capital_plan import (
     COMPLETED,
     DEFERRED,
@@ -64,6 +72,79 @@ def _write_state(paths: LivePaths, state: Mapping[str, Any]) -> None:
     temp = paths.state_path.with_suffix(paths.state_path.suffix + ".tmp")
     temp.write_text(json.dumps(state, indent=2), encoding="utf-8")
     temp.replace(paths.state_path)
+
+
+def _configured_daily_order_cap(paths: LivePaths) -> int:
+    if not paths.config_path.exists():
+        return 5
+    return max(1, int(load_live_config(paths.config_path).daily_order_cap or 5))
+
+
+def _trigger_order_cap_incident(
+    paths: LivePaths,
+    now: datetime | None,
+    *,
+    symbol: str,
+    count: int,
+    order_cap: int,
+) -> None:
+    _, created = RiskController(paths.risk_path).trigger(
+        "max_orders", now or datetime.now(timezone.utc)
+    )
+    if not created:
+        return
+    alerts = {}
+    if paths.config_path.exists():
+        alerts = load_live_config(paths.config_path).alerts
+    body = "\n".join(
+        [
+            f"Daily order cap hit — {symbol}",
+            "",
+            "What happened",
+            f"  {symbol} orders today: {count} (cap is {order_cap} per symbol).",
+            "  This symbol is blocked until the counter resets next Eastern day or you raise the cap. Ack only prevents auto-stop.",
+            "  Other symbols can still trade under their own caps.",
+            "  Raise the per-symbol cap in Live → Controls if you need more room today.",
+            "  Trading will auto-stop in 2 hours if you do not acknowledge.",
+        ]
+    )
+    try:
+        notify_live_event("risk_alert", body, alerts)
+    except Exception as exc:  # noqa: BLE001
+        print(f"notify risk_alert failed: {exc}")
+
+
+def _order_cap_skip(order: RebalanceOrder) -> RebalanceSkip:
+    return RebalanceSkip(
+        symbol=order.symbol,
+        reason="order_cap",
+        target_usd=order.target_usd,
+        current_usd=order.current_usd,
+        price=order.price,
+    )
+
+
+def _record_counted_control_order(
+    paths: LivePaths,
+    state: dict[str, Any],
+    *,
+    symbol: str,
+    status: str,
+    order_cap: int,
+    now: datetime | None,
+) -> int:
+    count = record_order_submission(state, symbol, status, now)
+    if str(status) in COUNTED_ORDER_STATUSES:
+        _write_state(paths, state)
+    if count >= order_cap:
+        _trigger_order_cap_incident(
+            paths,
+            now,
+            symbol=symbol,
+            count=count,
+            order_cap=order_cap,
+        )
+    return count
 
 
 def live_status(paths: LivePaths | None = None) -> dict:
@@ -566,6 +647,35 @@ def _skip_row(s: Any) -> dict[str, Any]:
     }
 
 
+def _apply_order_cap_preview(
+    summary: dict[str, Any],
+    state: dict[str, Any],
+    order_cap: int,
+) -> dict[str, Any]:
+    cap_rows: list[dict[str, Any]] = []
+    for key in ("sells", "buys"):
+        kept: list[dict[str, Any]] = []
+        for row in list(summary.get(key) or []):
+            symbol = str(row.get("symbol") or "").upper()
+            if orders_today_for_symbol(state, symbol) >= order_cap:
+                cap_rows.append({
+                    "symbol": symbol,
+                    "reason": "order_cap",
+                    "target_usd": row.get("target_usd"),
+                    "current_usd": row.get("current_usd"),
+                    "price": row.get("price"),
+                })
+            else:
+                kept.append(row)
+        summary[key] = kept
+    if cap_rows:
+        summary["skipped"] = list(summary.get("skipped") or []) + cap_rows
+    summary["sell_notional"] = round(sum(float(s["notional"]) for s in summary.get("sells") or []), 2)
+    summary["buy_notional"] = round(sum(float(b["notional"]) for b in summary.get("buys") or []), 2)
+    summary["orders"] = list(summary.get("sells") or []) + list(summary.get("buys") or [])
+    return summary
+
+
 def preview_rebalance_to_equal(
     *,
     symbols: Sequence[str],
@@ -632,7 +742,7 @@ def preview_rebalance_from_broker(
     else:
         spendable = float(spendable_usd)
     exit_only_inv = _exit_only_invested_usd(chosen, positions, prices)
-    return preview_rebalance_to_equal(
+    summary = preview_rebalance_to_equal(
         symbols=syms,
         positions=positions,
         prices=prices,
@@ -641,6 +751,13 @@ def preview_rebalance_from_broker(
         bounce_ok=bounce_ok,
         gate_reasons=gate_reasons,
         exit_only_invested_usd=exit_only_inv,
+    )
+    counter_state = _state_for_update(chosen)
+    reset_order_counters_if_new_day(counter_state)
+    return _apply_order_cap_preview(
+        summary,
+        counter_state,
+        _configured_daily_order_cap(chosen),
     )
 
 
@@ -796,7 +913,11 @@ def execute_rebalance_to_equal(
         worker_paused = True
 
     try:
-        set_trading_budget_usd(chosen, float(budget_usd), state=state)
+        counter_state = _state_for_update(chosen, state)
+        reset_order_counters_if_new_day(counter_state, now)
+        order_cap = _configured_daily_order_cap(chosen)
+        cap_skips: list[RebalanceSkip] = []
+        set_trading_budget_usd(chosen, float(budget_usd), state=counter_state)
         positions = {
             str(k).upper(): float(v) for k, v in (broker.get_positions() or {}).items()
         }
@@ -805,8 +926,7 @@ def execute_rebalance_to_equal(
         prices, price_sources = _broker_prices_with_sources(broker, price_syms)
         # State last_price fallback.
         if state is not None or chosen.state_path.exists():
-            raw = _state_for_update(chosen, state)
-            for sym, row in (raw.get("assets") or {}).items():
+            for sym, row in (counter_state.get("assets") or {}).items():
                 key = str(sym).upper()
                 if key in prices:
                     continue
@@ -824,7 +944,7 @@ def execute_rebalance_to_equal(
             prices,
             positions,
             broker=broker,
-            state=state,
+            state=counter_state,
             entry_closes=entry_closes,
             allocation_id=allocation_id,
             price_sources=price_sources,
@@ -864,14 +984,38 @@ def execute_rebalance_to_equal(
                 exit_only_invested_usd=plan.exit_only_invested_usd,
             )
         summary = _rebalance_summary(plan, dry_run=dry_run, budget_usd=float(budget_usd))
+        if dry_run:
+            summary = _apply_order_cap_preview(summary, counter_state, order_cap)
         summary["gate_details"] = gate_details
         if dry_run or not plan.orders:
             return summary
 
         ib = getattr(broker, "ib", None)
         sold_syms: list[str] = []
+        submitted_sells: list[RebalanceOrder] = []
         for o in plan.sells:
+            order_count = orders_today_for_symbol(counter_state, o.symbol)
+            if order_count >= order_cap:
+                cap_skips.append(_order_cap_skip(o))
+                _trigger_order_cap_incident(
+                    chosen,
+                    now,
+                    symbol=o.symbol,
+                    count=order_count,
+                    order_cap=order_cap,
+                )
+                print(f"rebalance: SELL {o.symbol} x {o.shares} -> order_cap")
+                continue
             result = broker.place_market_order(o.symbol, "SELL", o.shares)
+            submitted_sells.append(o)
+            _record_counted_control_order(
+                chosen,
+                counter_state,
+                symbol=o.symbol,
+                status=str(getattr(result, "status", "")),
+                order_cap=order_cap,
+                now=now,
+            )
             record_broker_order(AuditLog(chosen.audit_log_path), result, symbol=o.symbol,
                                 side="SELL", quantity=o.shares, expected_price=o.price,
                                 reason="User rebalance", sleeve="Base",
@@ -885,7 +1029,7 @@ def execute_rebalance_to_equal(
                 ib.sleep(1)
 
         # Wait briefly for sell proceeds / position update.
-        if plan.sells:
+        if submitted_sells:
             deadline = time.time() + 90.0
             while time.time() < deadline:
                 if ib is not None and hasattr(ib, "sleep"):
@@ -897,7 +1041,7 @@ def execute_rebalance_to_equal(
                     for k, v in (broker.get_positions() or {}).items()
                 }
                 done = True
-                for o in plan.sells:
+                for o in submitted_sells:
                     before = float(positions.get(o.symbol, 0.0) or 0.0)
                     now_sh = float(live.get(o.symbol, 0.0) or 0.0)
                     if now_sh > before - float(o.shares) + 0.5:
@@ -926,9 +1070,31 @@ def execute_rebalance_to_equal(
             exit_only_invested_usd=exit_only_inv_after,
         )
         bought_syms: list[str] = []
+        submitted_buys: list[RebalanceOrder] = []
         buy_fill_state: dict[str, dict[str, Any]] = {}
         for o in plan_buys.buys:
+            order_count = orders_today_for_symbol(counter_state, o.symbol)
+            if order_count >= order_cap:
+                cap_skips.append(_order_cap_skip(o))
+                _trigger_order_cap_incident(
+                    chosen,
+                    now,
+                    symbol=o.symbol,
+                    count=order_count,
+                    order_cap=order_cap,
+                )
+                print(f"rebalance: BUY {o.symbol} x {o.shares} -> order_cap")
+                continue
             result = broker.place_market_order(o.symbol, "BUY", o.shares)
+            submitted_buys.append(o)
+            _record_counted_control_order(
+                chosen,
+                counter_state,
+                symbol=o.symbol,
+                status=str(getattr(result, "status", "")),
+                order_cap=order_cap,
+                now=now,
+            )
             record_broker_order(AuditLog(chosen.audit_log_path), result, symbol=o.symbol,
                                 side="BUY", quantity=o.shares, expected_price=o.price,
                                 reason="User rebalance", sleeve="Base",
@@ -961,13 +1127,13 @@ def execute_rebalance_to_equal(
             bought=bought_syms,
             sold=sold_syms,
             buy_fills=buy_fill_state,
-            state=state,
+            state=counter_state,
         )
-        # Refresh summary with actual buy legs submitted.
-        final_orders = list(plan.sells) + list(plan_buys.buys)
+        # Refresh summary with actual order legs submitted.
+        final_orders = list(submitted_sells) + list(submitted_buys)
         final_plan = RebalancePlanResult(
             orders=final_orders,
-            skipped=list(plan.skipped) + [
+            skipped=list(plan.skipped) + cap_skips + [
                 s for s in plan_buys.skipped if s.reason == "cash_clamp"
             ],
             target_per_sleeve=plan_buys.target_per_sleeve,
@@ -982,7 +1148,7 @@ def execute_rebalance_to_equal(
         if sell_targets is None:
             out["sell_targets"] = {
                 o.symbol: max(0.0, float(positions.get(o.symbol, 0.0) or 0.0) - float(o.shares))
-                for o in plan.sells
+                for o in submitted_sells
             }
         else:
             out["sell_targets"] = {str(k).upper(): float(v) for k, v in sell_targets.items()}
@@ -1068,7 +1234,7 @@ def execute_scheduled_allocation(
                 allocation_id=plan.id,
             )
         skipped = list(result.get("skipped") or [])
-        retryable_reasons = {"bounce_gate", "cash_clamp", "entry_history_pending", "entry_bounce_waiting"}
+        retryable_reasons = {"bounce_gate", "cash_clamp", "entry_history_pending", "entry_bounce_waiting", "order_cap"}
         retryable = [row for row in skipped if row.get("reason") in retryable_reasons]
         blocking = [row for row in skipped if row.get("reason") not in retryable_reasons | {"zero_quantity"}]
         plan.result = {**result, "budget_usd": budget_usd}
@@ -1132,6 +1298,9 @@ def execute_reduce_to_budget(
         worker_paused = True
 
     try:
+        counter_state = _state_for_update(chosen, state)
+        reset_order_counters_if_new_day(counter_state, now)
+        order_cap = _configured_daily_order_cap(chosen)
         raw_positions = {
             str(k).upper(): float(v) for k, v in (broker.get_positions() or {}).items()
         }
@@ -1139,8 +1308,7 @@ def execute_reduce_to_budget(
         prices = _broker_prices(broker, list(dict.fromkeys([*book, *positions])))
         # State last_price fallback for marks.
         if state is not None or chosen.state_path.exists():
-            raw = _state_for_update(chosen, state)
-            for sym, row in (raw.get("assets") or {}).items():
+            for sym, row in (counter_state.get("assets") or {}).items():
                 key = str(sym).upper()
                 if key in prices:
                     continue
@@ -1166,13 +1334,69 @@ def execute_reduce_to_budget(
                 for s in plan
             ],
             "notional": round(sum(s.notional for s in plan), 2),
+            "skipped": [],
         }
         if dry_run or not plan:
+            if dry_run:
+                summary["skipped"] = [
+                    {
+                        "symbol": s.symbol,
+                        "reason": "order_cap",
+                        "shares": s.shares,
+                        "price": s.price,
+                        "notional": s.notional,
+                    }
+                    for s in plan
+                    if orders_today_for_symbol(counter_state, s.symbol) >= order_cap
+                ]
             return summary
 
         ib = getattr(broker, "ib", None)
+
+        def submit_counted_reduce_order(symbol: str, side: str, quantity: float):
+            if str(side).upper() != "SELL":
+                raise ValueError("reduce order submitter only supports SELL")
+            order_count = orders_today_for_symbol(counter_state, symbol)
+            if order_count >= order_cap:
+                raise RuntimeError(f"{symbol} daily order cap reached")
+            result = broker.place_market_order(symbol, "SELL", quantity)
+            _record_counted_control_order(
+                chosen,
+                counter_state,
+                symbol=symbol,
+                status=str(getattr(result, "status", "")),
+                order_cap=order_cap,
+                now=now,
+            )
+            return result
+
+        submitted_reduce_sells: list[dict[str, Any]] = []
         for s in plan:
-            result = broker.place_market_order(s.symbol, "SELL", s.shares)
+            order_count = orders_today_for_symbol(counter_state, s.symbol)
+            if order_count >= order_cap:
+                summary["skipped"].append({
+                    "symbol": s.symbol,
+                    "reason": "order_cap",
+                    "shares": s.shares,
+                    "price": s.price,
+                    "notional": s.notional,
+                })
+                _trigger_order_cap_incident(
+                    chosen,
+                    now,
+                    symbol=s.symbol,
+                    count=order_count,
+                    order_cap=order_cap,
+                )
+                print(f"reduce: SELL {s.symbol} x {s.shares} -> order_cap")
+                continue
+            result = submit_counted_reduce_order(s.symbol, "SELL", s.shares)
+            submitted_reduce_sells.append({
+                "symbol": s.symbol,
+                "shares": s.shares,
+                "price": s.price,
+                "notional": s.notional,
+            })
             record_broker_order(AuditLog(chosen.audit_log_path), result, symbol=s.symbol,
                                 side="SELL", quantity=s.shares, expected_price=s.price,
                                 reason="User reduce budget", sleeve="Both",
@@ -1187,14 +1411,46 @@ def execute_reduce_to_budget(
         if float(budget_usd) <= 1e-9:
             # Urgent full exit of bot book only — never flatten unmanaged longs.
             left = scoped_bot_positions(chosen, broker.get_positions() or {})
-            if left:
-                flatten_longs(broker, left, dry_run=False, audit=AuditLog(chosen.audit_log_path))
+            flattenable: dict[str, float] = {}
+            already_cap_skipped = {
+                str(row.get("symbol") or "").upper()
+                for row in summary["skipped"]
+                if row.get("reason") == "order_cap"
+            }
+            for sym, qty in left.items():
+                order_count = orders_today_for_symbol(counter_state, sym)
+                if order_count >= order_cap:
+                    if sym not in already_cap_skipped:
+                        summary["skipped"].append({
+                            "symbol": sym,
+                            "reason": "order_cap",
+                            "shares": float(qty),
+                        })
+                    _trigger_order_cap_incident(
+                        chosen,
+                        now,
+                        symbol=sym,
+                        count=order_count,
+                        order_cap=order_cap,
+                    )
+                    continue
+                flattenable[sym] = qty
+            if flattenable:
+                flatten_longs(
+                    broker,
+                    flattenable,
+                    dry_run=False,
+                    audit=AuditLog(chosen.audit_log_path),
+                    order_submitter=submit_counted_reduce_order,
+                )
         elif ib is not None and hasattr(ib, "sleep"):
             ib.sleep(3)
 
+        summary["sells"] = submitted_reduce_sells
+        summary["notional"] = round(sum(float(row["notional"]) for row in submitted_reduce_sells), 2)
         summary["executed"] = True
         if state is not None or chosen.state_path.exists():
-            raw = _state_for_update(chosen, state)
+            raw = counter_state
             raw["trading_budget_usd"] = float(budget_usd)
             live_pos = {
                 str(k).upper(): float(v)

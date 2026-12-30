@@ -9,7 +9,7 @@ from app.account_snapshot import AccountSnapshot
 from app.audit.log import AuditLog
 from app.broker import InMemoryBroker
 from app.live.capital_plan import COMPLETED, DEFERRED, PARTIAL, PENDING, load_capital_plan
-from app.live.config import LiveConfig, SymbolParams, save_live_config
+from app.live.config import LiveConfig, SymbolParams, load_live_config, save_live_config
 from app.live.control import execute_scheduled_allocation, schedule_allocation
 from app.live.modes import TradingMode
 from app.live.capital_plan import save_capital_plan
@@ -436,6 +436,68 @@ def test_worker_does_not_update_first_entry_peak_from_pre_entry_bar(tmp_path) ->
     row = state["assets"]["AAA"]
     assert row["first_entry_filled_at"] == "2026-09-23T13:37:11+00:00"
     assert row["peak"] == pytest.approx(99.5)
+    assert state["orders_today"] == 1
+    assert state["orders_today_by_symbol"] == {"AAA": 1}
+
+
+def test_worker_allocation_order_cap_is_shared_and_visible(tmp_path) -> None:
+    from zoneinfo import ZoneInfo
+
+    paths = _paths(tmp_path)
+    save_live_config(
+        paths.config_path,
+        LiveConfig(
+            mode=TradingMode.broker_paper,
+            symbols=["AAA"],
+            total_cash=1000.0,
+            daily_order_cap=1,
+            assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
+            trading_enabled=True,
+        ),
+    )
+    now = datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc)
+    day = now.astimezone(ZoneInfo("America/Toronto")).date().isoformat()
+    paths.state_path.write_text(
+        json.dumps({
+            "orders_day": day,
+            "orders_today": 1,
+            "orders_today_by_symbol": {"AAA": 1},
+            "assets": {
+                "AAA": {
+                    "cash": 0.0,
+                    "shares": 0.0,
+                    "peak": None,
+                    "trough": None,
+                    "last_price": 100.0,
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    schedule_allocation(paths, amount=500.0, currency="USD")
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+
+    run_live_once(
+        paths,
+        broker,
+        RiskController(paths.risk_path),
+        AuditLog(paths.audit_log_path),
+        now,
+        {"AAA": 100.0},
+        {"AAA": "2026-09-23T13:00:00+00:00"},
+        {"AAA": [98.0] * 20},
+    )
+
+    assert not broker.orders
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert state["orders_today"] == 1
+    assert state["orders_today_by_symbol"] == {"AAA": 1}
+    preview = state["capital_allocation_gate_preview"]
+    assert preview["allowed"]["AAA"] is False
+    assert preview["reasons"]["AAA"] == "order_cap"
+    plan = load_capital_plan(paths.capital_plan_path)
+    assert plan is not None and plan.status == PARTIAL
+    assert "order_cap" in (plan.note or "")
 
 
 def test_worker_writes_plain_capital_plan_audit_details(tmp_path, monkeypatch) -> None:
@@ -485,6 +547,198 @@ def test_worker_writes_plain_capital_plan_audit_details(tmp_path, monkeypatch) -
         "Capital allocation is still in progress; waiting for a top-up price bounce: AAA, BBB. "
         "Budget: $500.00 USD."
     )
+
+
+def test_allocation_orders_increment_shared_daily_order_counter(tmp_path) -> None:
+    from app.live.control import execute_rebalance_to_equal
+
+    paths = _paths(tmp_path)
+    config = load_live_config(paths.config_path)
+    config.daily_order_cap = 1
+    save_live_config(paths.config_path, config)
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+    now = datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc)
+
+    result = execute_rebalance_to_equal(
+        broker,
+        symbols=["AAA"],
+        budget_usd=500.0,
+        dry_run=False,
+        paths=paths,
+        pause_worker=False,
+        now=now,
+        entry_closes={"AAA": [98.0] * 20},
+        allocation_id="plan-1",
+    )
+
+    assert result["orders"]
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert state["orders_today"] == 1
+    assert state["orders_today_by_symbol"] == {"AAA": 1}
+    assert state["orders_day"] == "2026-09-23"
+    risk = json.loads(paths.risk_path.read_text(encoding="utf-8"))
+    assert risk["open_incident"]["kind"] == "max_orders"
+
+
+def test_allocation_respects_existing_shared_daily_order_cap(tmp_path) -> None:
+    from zoneinfo import ZoneInfo
+
+    paths = _paths(tmp_path)
+    config = load_live_config(paths.config_path)
+    config.daily_order_cap = 1
+    save_live_config(paths.config_path, config)
+    now = datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc)
+    day = now.astimezone(ZoneInfo("America/Toronto")).date().isoformat()
+    paths.state_path.write_text(
+        json.dumps({
+            "orders_day": day,
+            "orders_today": 1,
+            "orders_today_by_symbol": {"AAA": 1},
+            "assets": {},
+        }),
+        encoding="utf-8",
+    )
+    schedule_allocation(paths, amount=500.0, currency="USD")
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+
+    result = execute_scheduled_allocation(
+        broker,
+        paths=paths,
+        now=now,
+        entry_closes={"AAA": [98.0] * 20},
+    )
+
+    assert result is not None
+    assert result["status"] == PARTIAL
+    assert not broker.orders
+    assert any(row["reason"] == "order_cap" for row in result["skipped"])
+
+    retry = execute_scheduled_allocation(
+        broker,
+        paths=paths,
+        now=now,
+        entry_closes={"AAA": [98.0] * 20},
+    )
+    assert retry is not None
+    assert retry["status"] == PARTIAL
+    assert not broker.orders
+    assert any(row["reason"] == "order_cap" for row in retry["skipped"])
+
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert state["orders_today"] == 1
+    assert state["orders_today_by_symbol"] == {"AAA": 1}
+
+
+def test_rebalance_dry_run_preview_shows_shared_order_cap(tmp_path) -> None:
+    from zoneinfo import ZoneInfo
+
+    from app.live.control import execute_rebalance_to_equal
+
+    paths = _paths(tmp_path)
+    config = load_live_config(paths.config_path)
+    config.daily_order_cap = 1
+    save_live_config(paths.config_path, config)
+    now = datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc)
+    day = now.astimezone(ZoneInfo("America/Toronto")).date().isoformat()
+    paths.state_path.write_text(
+        json.dumps({
+            "orders_day": day,
+            "orders_today": 1,
+            "orders_today_by_symbol": {"AAA": 1},
+            "assets": {},
+        }),
+        encoding="utf-8",
+    )
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+
+    result = execute_rebalance_to_equal(
+        broker,
+        symbols=["AAA"],
+        budget_usd=500.0,
+        dry_run=True,
+        paths=paths,
+        pause_worker=False,
+        now=now,
+        entry_closes={"AAA": [98.0] * 20},
+        allocation_id="plan-1",
+    )
+
+    assert result["orders"] == []
+    assert any(row["reason"] == "order_cap" for row in result["skipped"])
+    assert not broker.orders
+
+
+def test_reduce_orders_increment_shared_daily_order_counter(tmp_path) -> None:
+    from app.live.control import execute_reduce_to_budget
+
+    paths = _paths(tmp_path)
+    broker = InMemoryBroker(
+        0.0,
+        positions={"AAA": 5.0},
+        last_prices={"AAA": 100.0},
+    )
+    now = datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc)
+
+    result = execute_reduce_to_budget(
+        broker,
+        budget_usd=0.0,
+        dry_run=False,
+        paths=paths,
+        pause_worker=False,
+        now=now,
+    )
+
+    assert result["executed"] is True
+    assert len(broker.orders) == 1
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert state["orders_today"] == 1
+    assert state["orders_today_by_symbol"] == {"AAA": 1}
+
+
+def test_reduce_respects_existing_shared_daily_order_cap(tmp_path) -> None:
+    from zoneinfo import ZoneInfo
+
+    from app.live.control import execute_reduce_to_budget
+
+    paths = _paths(tmp_path)
+    config = load_live_config(paths.config_path)
+    config.daily_order_cap = 1
+    save_live_config(paths.config_path, config)
+    now = datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc)
+    day = now.astimezone(ZoneInfo("America/Toronto")).date().isoformat()
+    paths.state_path.write_text(
+        json.dumps({
+            "orders_day": day,
+            "orders_today": 1,
+            "orders_today_by_symbol": {"AAA": 1},
+            "assets": {},
+        }),
+        encoding="utf-8",
+    )
+    broker = InMemoryBroker(
+        0.0,
+        positions={"AAA": 5.0},
+        last_prices={"AAA": 100.0},
+    )
+
+    result = execute_reduce_to_budget(
+        broker,
+        budget_usd=0.0,
+        dry_run=False,
+        paths=paths,
+        pause_worker=False,
+        now=now,
+    )
+
+    assert not broker.orders
+    assert result["sells"] == []
+    assert result["notional"] == 0
+    assert any(row["reason"] == "order_cap" for row in result["skipped"])
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert state["orders_today"] == 1
+    assert state["orders_today_by_symbol"] == {"AAA": 1}
+    risk = json.loads(paths.risk_path.read_text(encoding="utf-8"))
+    assert risk["open_incident"]["kind"] == "max_orders"
 
 
 def test_zero_quantity_allocation_completes_even_when_topup_gate_waits(tmp_path) -> None:

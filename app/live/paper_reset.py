@@ -166,17 +166,19 @@ def flatten_longs(
     timeout_sec: float = 180.0,
     sleep_fn=time.sleep,
     audit=None,
+    order_submitter=None,
 ) -> None:
     """Market-sell each long and poll until those symbols are flat."""
     if not to_sell:
         print("flatten: nothing to sell")
         return
+    submit_order = order_submitter or broker.place_market_order
     for sym, qty in to_sell.items():
         q = float(qty)
         print(f"flatten: SELL {sym} x {q}")
         if dry_run:
             continue
-        result = broker.place_market_order(sym, "SELL", q)
+        result = submit_order(sym, "SELL", q)
         if audit is not None:
             from app.audit.fills import record_broker_order
             from app.fees import default_ibkr_us_stock_schedule, estimate_equity_order_fees

@@ -26,6 +26,11 @@ from app.live.config import bootstrap_live_state, load_live_config, save_live_co
 from app.live.capital_plan import DEFERRED, PARTIAL, PENDING, load_capital_plan
 from app.live.capital_plan_audit import capital_plan_summary
 from app.live.control import execute_scheduled_allocation, preview_allocation_gate
+from app.live.order_counters import (
+    orders_today_for_symbol,
+    record_order_submission,
+    reset_order_counters_if_new_day,
+)
 from app.live.executor import execute_intent, flush_pending_queue
 from app.notifier import clear_alert_cooldown, notify_live_event
 from app.live.idempotency import IdempotencyStore
@@ -90,13 +95,7 @@ def _daily_order_cap(config) -> int:
 
 
 def _orders_today_for_symbol(raw: dict, symbol: str) -> int:
-    by_sym = raw.get("orders_today_by_symbol") or {}
-    if not isinstance(by_sym, dict):
-        return 0
-    try:
-        return int(by_sym.get(symbol) or 0)
-    except (TypeError, ValueError):
-        return 0
+    return orders_today_for_symbol(raw, symbol)
 
 
 def _broker_open_order_ids(broker) -> set[str] | None:
@@ -401,13 +400,7 @@ def run_live_once(
 
     raw = _load_state(paths.state_path)
     # Reset daily order counters on Eastern calendar day change.
-    orders_day = now_utc.astimezone(ZoneInfo("America/Toronto")).date().isoformat()
-    if raw.get("orders_day") != orders_day:
-        raw["orders_today"] = 0
-        raw["orders_today_by_symbol"] = {}
-        raw["orders_day"] = orders_day
-    if not isinstance(raw.get("orders_today_by_symbol"), dict):
-        raw["orders_today_by_symbol"] = {}
+    reset_order_counters_if_new_day(raw, now_utc)
     assets = raw.setdefault("assets", {})
     position_checkpoint = _position_sync_checkpoint(raw, paths.state_path, now_utc)
     saved_shares = {
@@ -1275,7 +1268,7 @@ def run_live_once(
                             "",
                             "What happened",
                             f"  {symbol} orders today: {orders_for_sym} (cap is {order_cap} per symbol).",
-                            "  This symbol is blocked until you ack (counter also resets next Eastern day).",
+                            "  This symbol is blocked until the counter resets next Eastern day or you raise the cap. Ack only prevents auto-stop.",
                             "  Other symbols can still trade under their own caps.",
                             "  Raise the per-symbol cap in Live → Controls if you need more room today.",
                             "  Trading will auto-stop in 2 hours if you do not acknowledge.",
@@ -1355,12 +1348,7 @@ def run_live_once(
             if result.status in {"filled", "partial", "submitted", "cancelled"}:
                 # Cancelled still hit the wire (wait-timeout cancel). Count it so
                 # a stuck flatten cannot spam IBKR every 5m without bound.
-                raw["orders_today"] = int(raw.get("orders_today", 0)) + 1
-                by_sym = raw.setdefault("orders_today_by_symbol", {})
-                if not isinstance(by_sym, dict):
-                    by_sym = {}
-                    raw["orders_today_by_symbol"] = by_sym
-                by_sym[symbol] = int(by_sym.get(symbol) or 0) + 1
+                record_order_submission(raw, symbol, result.status, now_utc)
             if result.status == "rejected":
                 raw["reject_streak"] = int(raw.get("reject_streak", 0)) + 1
             else:
@@ -1395,7 +1383,7 @@ def run_live_once(
                                 "",
                                 "What happened",
                                 f"  {symbol} orders today: {used_sym} (cap is {order_cap} per symbol).",
-                                "  This symbol is blocked until you ack (counter also resets next Eastern day).",
+                                "  This symbol is blocked until the counter resets next Eastern day or you raise the cap. Ack only prevents auto-stop.",
                                 "  Other symbols can still trade under their own caps.",
                                 "  Raise the per-symbol cap in Live → Controls if you need more room today.",
                                 "  Trading will auto-stop in 2 hours if you do not acknowledge.",
@@ -1933,6 +1921,19 @@ def run_live_once(
                 price_sources=gate_sources,
                 now=now_utc,
             )
+            order_cap = _daily_order_cap(config)
+            for symbol in gate_symbols:
+                key = str(symbol).upper()
+                if not bool((allowed or {}).get(key)):
+                    continue
+                if orders_today_for_symbol(raw, key) < order_cap:
+                    continue
+                allowed[key] = False
+                reasons[key] = "order_cap"
+                detail = details.setdefault(key, {})
+                if isinstance(detail, dict):
+                    detail["reason"] = "order_cap"
+                    detail["allowed"] = False
             raw["capital_allocation_gate_preview"] = {
                 "at_utc": now_utc.astimezone(timezone.utc).isoformat(),
                 "plan_id": end_capital_plan.id,

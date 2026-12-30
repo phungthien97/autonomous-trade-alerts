@@ -1040,6 +1040,8 @@ def _account_next_plan(
             return f"{label}: waiting for 20 hourly closes"
         if reason == "missing_price":
             return f"{label}: waiting for a price"
+        if reason == "order_cap":
+            return f"{label}: blocked by daily order cap"
         trigger = gate.get("trigger")
         if trigger is not None:
             try:
@@ -1158,6 +1160,8 @@ def _account_row_status(row: dict[str, Any]) -> str:
             blocker_text = "waiting for valid price"
         elif gate_reason == "entry_history_pending":
             blocker_text = "waiting for hourly history"
+        elif gate_reason == "order_cap":
+            blocker_text = "blocked by daily order cap"
         else:
             blocker_text = "ordinary buys paused"
         return f"Capital allocation · {phase} · {blocker_text}"
@@ -1225,7 +1229,7 @@ def _account_holdings_table(
                 "Value": _cell(
                     row.get("stock_value") if row.get("stock_value") is not None else row.get("mkt_value")
                 ),
-                "Strategy orders today": orders_txt,
+                "Orders today": orders_txt,
                 "Strategy low": _cell(row.get("trough")) if row.get("trough") is not None else "—",
                 "Strategy high": _cell(row.get("peak")) if row.get("peak") is not None else "—",
                 "Next buy/sell": _account_next_plan(
@@ -2888,9 +2892,9 @@ def render_live_tab(
             fx_note = f"Amounts in {stock_ccy}. "
         st.caption(
             fx_note
-            + f"Strategy orders today are capped at **{cap}/symbol** (Safety & limits). "
-            "Capital-plan allocation orders are currently tracked in decision history rather than "
-            "this per-row strategy-order counter. Signal buys use **buy pool**; equal sleeves use "
+            + f"Orders today are capped at **{cap}/symbol** (Safety & limits). "
+            "The shared counter includes ordinary strategy and capital-allocation/reduce orders "
+            "that reach the broker. Signal buys use **buy pool**; equal sleeves use "
             "**Save & rebalance**."
         )
         if status.get("marks_source") == "ibkr":

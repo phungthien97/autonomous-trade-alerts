@@ -461,8 +461,27 @@ def test_positions_table_status_uses_controlled_phase_language() -> None:
     table = _account_holdings_table([capital_row])[0]
     assert "Status" in table
     assert "Why" not in table
-    assert "Strategy orders today" in table
+    assert "Orders today" in table
     assert table["Status"] == "Capital allocation · first entry · ordinary buys paused"
+
+    capped_row = {
+        "symbol": "CAP",
+        "shares": 0.0,
+        "price": 100.0,
+        "allocation_pending": True,
+        "capital_gate": {
+            "gate": "first_entry_20h",
+            "reason": "order_cap",
+            "trigger": 101.0,
+            "price": 102.0,
+        },
+    }
+    assert _account_row_status(capped_row) == (
+        "Capital allocation · first entry · blocked by daily order cap"
+    )
+    from app.remote.ui import _account_next_plan
+
+    assert "blocked by daily order cap" in _account_next_plan(capped_row)
 
 
 def test_positions_table_status_prioritizes_safety_and_rotation() -> None:
