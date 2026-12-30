@@ -9,6 +9,8 @@ LOG=/home/ubuntu/ibc/logs/gateway-health.log
 RESTART_STAMP=/home/ubuntu/ibc/logs/gateway-health.last-restart
 IBC_LOG_DIR=/home/ubuntu/ibc/logs
 APP=/opt/autonomous-trade-alerts
+VENV=/opt/autonomous-trade-alerts-venv
+ENV_FILE=/etc/autonomous-trade-alerts/paper.env
 # Avoid hammering IBKR if the paper password is actually wrong.
 # Full cooldown only after a *successful* password-path recovery.
 # Failed restarts (still zombie) use a short retry so we are not stuck for hours.
@@ -31,9 +33,7 @@ probe_api() {
   local timeout_s="$2"
   (
     cd "$APP"
-    # shellcheck disable=SC1091
-    . .venv/bin/activate
-    CLIENT_ID="$client_id" TIMEOUT_S="$timeout_s" python - <<'PY'
+    CLIENT_ID="$client_id" TIMEOUT_S="$timeout_s" "$VENV/bin/python" - <<'PY'
 import asyncio
 import os
 import sys
@@ -57,7 +57,7 @@ PY
 }
 
 # Real API probe — port can be up while Gateway is a zombie (connect hangs).
-if [ "$port_ok" -eq 1 ] && [ -x "$APP/.venv/bin/python" ]; then
+if [ "$port_ok" -eq 1 ] && [ -x "$VENV/bin/python" ]; then
   if probe_api 66 10; then
     api_ok=1
   fi
@@ -102,7 +102,7 @@ if [ "$api_ok" -eq 0 ] && [ "$unit_ok" -eq 1 ]; then
     java_ok=0
     pgrep -c java >/dev/null && java_ok=1
     ss -ltn | grep -q ':4002' && port_ok=1
-    if [ "$port_ok" -eq 1 ] && [ -x "$APP/.venv/bin/python" ]; then
+    if [ "$port_ok" -eq 1 ] && [ -x "$VENV/bin/python" ]; then
       if probe_api 67 15; then
         api_ok=1
         echo 1 >"$RESTART_RESULT"
@@ -154,17 +154,15 @@ echo "$line" | tee -a "$LOG"
 cd "$APP"
 set -a
 # shellcheck disable=SC1091
-source .env 2>/dev/null || true
+source "$ENV_FILE" 2>/dev/null || true
 set +a
 if [ -n "${GMAIL_USER:-}" ] && [ -n "${GMAIL_APP_PASSWORD:-}" ] && [ -n "${ALERT_TO_EMAIL:-}" ]; then
-  # shellcheck disable=SC1091
-  . .venv/bin/activate
   export HEALTH_LINE="$line"
   export HEALTH_STATUS="$status"
   export TWOFA_HIT="$twofa_hit"
   export BAD_LOGIN="$bad_login"
   export RESTARTED="$restarted"
-  python - <<'PY'
+  "$VENV/bin/python" - <<'PY'
 import os
 from app.notifier import notify_live_event, notify_weekly_2fa_required, send_signal_email
 

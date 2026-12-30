@@ -1,4 +1,4 @@
-﻿# Autonomous Trade Bot
+# Autonomous Trade Bot
 
 This application runs an hourly price-signal strategy through an IBKR account. The worker decides whether an active stock should be bought or sold. The picker decides which stocks are eligible and what buy/sell settings to use. Paper and Live use separate deployments and separate state folders.
 
@@ -23,8 +23,8 @@ Historical research, incident reviews, and completed implementation notes are un
 
 ## Local setup
 
-See [docs/development_testing.md](docs/development_testing.md). For local development, create a virtual environment, install `requirements.txt`, then run the app or tests with that environment's Python.
+See [docs/development_testing.md](docs/development_testing.md). For local development, create a virtual environment, install `requirements.txt`, then run the app or tests with that environment's Python. Reproducible VPS deployment installs the exact versions in `requirements.lock` instead.
 
 ## Paper and Live separation
 
-Paper mode connects to the paper Gateway on port 4002. Live mode uses a separate Live Gateway login, port 4001, an explicitly selected account ID, and a clean `BOT_STATE_ROOT`. The deployment guard refuses to reuse a state root marked for the other environment. A Live deployment must be configured and reviewed using the release checklist; this repository change does not deploy or connect a Live account.
+Paper mode connects to the paper Gateway on port 4002 and stores runtime state outside the source checkout under `/var/lib/autonomous-trade-alerts/paper` on the deployment host. Live mode uses a separate Live Gateway login, port 4001, an explicitly selected account ID, and a clean `BOT_STATE_ROOT`. The deployment guard refuses to reuse a state root marked for the other environment. A Live deployment must be configured and reviewed using the release checklist; this repository change does not deploy or connect a Live account.

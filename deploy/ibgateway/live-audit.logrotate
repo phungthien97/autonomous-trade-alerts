@@ -1,4 +1,4 @@
-/opt/autonomous-trade-alerts/state_live/audit/*.jsonl {
+/var/lib/autonomous-trade-alerts/paper/accounts/*/live/audit/*.jsonl {
     weekly
     rotate 104
     compress

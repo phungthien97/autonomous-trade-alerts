@@ -13,4 +13,4 @@ Environment=BOT_DEPLOYMENT=live
 Environment=BOT_STATE_ROOT=/var/lib/autonomous-trade-alerts/live
 Environment=IB_HOST=127.0.0.1
 Environment=IB_PORT=4001
-ExecStart=/opt/autonomous-trade-alerts/.venv/bin/python -m app.live_worker --mode live --broker ibkr --account-id REPLACE_WITH_LIVE_ACCOUNT_ID
+ExecStart=/opt/autonomous-trade-alerts-venv/bin/python -m app.live_worker --mode live --broker ibkr --account-id REPLACE_WITH_LIVE_ACCOUNT_ID

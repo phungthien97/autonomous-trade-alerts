@@ -9,7 +9,7 @@ User=ubuntu
 WorkingDirectory=/home/ubuntu
 Environment=DISPLAY=:1
 Environment=HOME=/home/ubuntu
-EnvironmentFile=-/opt/autonomous-trade-alerts/.env
+EnvironmentFile=-/etc/autonomous-trade-alerts/paper.env
 # -inline keeps logs on stdout for journald; script stays up across Gateway auto-restart
 ExecStart=/home/ubuntu/ibc/gatewaystart.sh -inline
 Restart=always

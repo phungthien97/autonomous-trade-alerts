@@ -1,6 +1,16 @@
-﻿# Release checklist
+# Release checklist
 
 This checklist describes preparation only. Do not point it at a real Live account until the operator has reviewed the account, credentials, and service settings.
+
+## Reproducible Paper deployment
+
+- [ ] Deploy with `deploy/ibgateway/deploy_paper.sh` using an exact git ref; do not copy application files from a Windows working tree.
+- [ ] Confirm `/opt/autonomous-trade-alerts` is a clean git checkout at the intended commit.
+- [ ] Confirm Paper state is under `/var/lib/autonomous-trade-alerts/paper`, not inside the checkout.
+- [ ] Confirm secrets are in `/etc/autonomous-trade-alerts/paper.env` with restricted permissions and are absent from git.
+- [ ] Confirm the Python environment was installed from `requirements.lock`.
+- [ ] Confirm deployment shell scripts and systemd units contain LF line endings.
+- [ ] Record the deployed commit and confirm a post-migration rollback commit is known.
 
 ## Paper validation
 

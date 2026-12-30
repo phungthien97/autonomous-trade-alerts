@@ -1,14 +1,46 @@
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+DEPLOY = ROOT / "deploy" / "ibgateway"
+
 
 def test_gateway_templates_exist() -> None:
-    root = Path(__file__).resolve().parents[1] / "deploy" / "ibgateway"
-    for name in ("README.md", "ibgateway.service", "live-worker.service", "live-worker.timer", "live-audit.logrotate"):
-        assert (root / name).is_file()
+    for name in (
+        "README.md",
+        "ibgateway.service",
+        "live-worker.service",
+        "live-worker.timer",
+        "live-audit.logrotate",
+        "deploy_paper.sh",
+        "migrate_paper_layout.sh",
+    ):
+        assert (DEPLOY / name).is_file()
+
+
+def test_paper_units_use_split_layout() -> None:
+    for name in ("live-worker.service", "picker-rank.service", "picker-summary.service", "streamlit-dashboard.service"):
+        text = (DEPLOY / name).read_text(encoding="utf-8")
+        assert "EnvironmentFile=-/etc/autonomous-trade-alerts/paper.env" in text
+        assert "Environment=BOT_STATE_ROOT=/var/lib/autonomous-trade-alerts/paper" in text
+        assert "/opt/autonomous-trade-alerts-venv/bin/" in text
+        assert "BOT_STATE_ROOT=/opt/autonomous-trade-alerts" not in text
+
+
+def test_deployment_shell_files_are_lf() -> None:
+    patterns = ("*.sh", "*.service", "*.timer", "*.logrotate")
+    for pattern in patterns:
+        for path in DEPLOY.glob(pattern):
+            assert b"\r" not in path.read_bytes(), f"CR byte in {path}"
+
+
+def test_requirements_lock_is_fully_pinned() -> None:
+    lines = (ROOT / "requirements.lock").read_text(encoding="utf-8").splitlines()
+    requirements = [line for line in lines if line.strip() and not line.startswith("#")]
+    assert requirements
+    assert all("==" in line for line in requirements)
 
 
 def test_monday_summary_has_only_the_nine_am_attempt() -> None:
-    root = Path(__file__).resolve().parents[1] / "deploy" / "ibgateway"
-    timer = (root / "picker-summary.timer").read_text(encoding="utf-8")
+    timer = (DEPLOY / "picker-summary.timer").read_text(encoding="utf-8")
     schedules = [line for line in timer.splitlines() if line.startswith("OnCalendar=")]
     assert schedules == ["OnCalendar=Mon *-*-* 09:00:00 America/New_York"]

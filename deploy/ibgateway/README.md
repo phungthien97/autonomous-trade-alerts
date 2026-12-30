@@ -1,31 +1,100 @@
-﻿# IB Gateway deployment
+# IB Gateway and Paper deployment
 
-This guide describes the existing host setup and the separation required for the current bot. The historical operating notes below may refer to retired services; follow the **Current deployment contract** for the active setup.
+This guide is the operational contract for the current Paper deployment. Historical notes and retired scripts under `archive/` are not operational instructions.
 
-## Current deployment contract
+## Layout and sources of truth
 
-The Paper service connects to the Paper Gateway at `127.0.0.1:4002`, uses `BOT_DEPLOYMENT=paper`, and stores its data under `/opt/autonomous-trade-alerts`. A future Live service must use a separate Gateway login at `127.0.0.1:4001`, `BOT_DEPLOYMENT=live`, a dedicated account ID, and a new empty state folder such as `/var/lib/autonomous-trade-alerts/live`. Example service: [`live-worker-live.service.example`](live-worker-live.service.example). It is a template and must be reviewed and configured before use.
+GitHub is the source of truth for application code, deployment scripts, systemd templates, documentation, and `requirements.lock`. The VPS checkout is only a disposable materialization of one exact commit.
+
+| Path | Purpose | Source of truth |
+|---|---|---|
+| `/opt/autonomous-trade-alerts` | clean LF git checkout at the deployed commit | GitHub |
+| `/opt/autonomous-trade-alerts-venv` | Python virtualenv built from `requirements.lock` | generated artifact |
+| `/var/lib/autonomous-trade-alerts/paper` | mutable Paper state: account registry, account state, picker state, audit, deployment records | VPS; back it up |
+| `/etc/autonomous-trade-alerts/paper.env` | Paper secrets and host environment | VPS only; never commit |
+| `/home/ubuntu/ibc` and `/opt/ibc` | IBC runtime configuration and installation | VPS host setup |
+| `/home/ubuntu/autonomous-trade-backups` | operational backups | VPS only |
+
+The Paper service connects to the Paper Gateway at `127.0.0.1:4002`, uses `BOT_DEPLOYMENT=paper`, and must use `BOT_STATE_ROOT=/var/lib/autonomous-trade-alerts/paper`. Runtime state must not be recreated inside the git checkout.
 
 The worker writes a deployment marker into each state root. It refuses to use a root already marked for the other environment. Live startup also refuses an unconfigured state root or a root containing Paper state. Never copy the Paper state directory to Live.
 
 The dashboard displays the environment configured for its deployment. It is not a Paper/Live switch. The current dashboard tabs are **All Accounts**, one tab per configured account, **Picker**, and **Decision History**.
 
-Before any Live setup, complete [`docs/release_checklist.md`](../../docs/release_checklist.md). No Live Gateway or account is configured by this code change.
+## Normal application deployment
+
+Deploy an exact commit with:
+
+```bash
+bash /opt/autonomous-trade-alerts/deploy/ibgateway/deploy_paper.sh <git-ref>
+```
+
+If omitted, `git-ref` defaults to `origin/main`. The script resolves the ref to an exact SHA and then:
+
+1. verifies the split state/config layout;
+2. refuses to run if the checkout is dirty;
+3. stops the app timers and dashboard while leaving IB Gateway and Xvfb running;
+4. fetches and checks out the exact commit;
+5. installs `requirements.lock` into `/opt/autonomous-trade-alerts-venv`;
+6. installs the systemd units and Gateway helper scripts;
+7. rejects CR bytes in deployment shell/unit files;
+8. runs the VPS test suite and import smoke check;
+9. starts the dashboard and timers;
+10. validates systemd, Gateway port 4002, dashboard HTTP, and a clean git checkout;
+11. records the deployment under `/var/lib/autonomous-trade-alerts/paper/deployments/`.
+
+The script intentionally does **not** reinstall IB Gateway/IBC, edit IBC credentials, or restart the Gateway. Those are host-level operations.
+
+## Rollback
+
+For normal application rollback, deploy a previous **post-migration** commit explicitly:
+
+```bash
+bash /opt/autonomous-trade-alerts/deploy/ibgateway/deploy_paper.sh <previous-post-migration-sha>
+```
+
+Commits before the split-layout migration are historical rollback boundaries: their systemd units and dependency assumptions refer to the old mixed layout. Do not use the normal deployment script to roll back across that boundary. If the initial layout migration itself must be reversed, restore the migration backup under `/home/ubuntu/autonomous-trade-backups/` according to the incident procedure.
+
+## Manual shell operations
+
+Before running Python snippets manually on the VPS, load the Paper environment so `BOT_STATE_ROOT` and broker settings are correct:
+
+```bash
+set -a
+. /etc/autonomous-trade-alerts/paper.env
+set +a
+cd /opt/autonomous-trade-alerts
+/opt/autonomous-trade-alerts-venv/bin/python ...
+```
+
+Never print or copy the contents of `paper.env` into chat, tickets, logs, or git.
+
+Useful checks:
+
+```bash
+bash /opt/autonomous-trade-alerts/deploy/ibgateway/status.sh
+cd /opt/autonomous-trade-alerts && git status --porcelain
+systemctl list-timers live-worker.timer picker-rank.timer picker-summary.timer gateway-health.timer --no-pager
+journalctl -u live-worker.service -n 80 --no-pager
+```
+
+## One-time split-layout migration
+
+The migration from the historical mixed checkout/state layout is performed by:
+
+```bash
+bash /opt/autonomous-trade-alerts/deploy/ibgateway/migrate_paper_layout.sh --execute [git-ref]
+```
+
+The script defaults to a dry run without `--execute`. It stops app timers, snapshots state, moves active state to `/var/lib/autonomous-trade-alerts/paper`, writes `/etc/autonomous-trade-alerts/paper.env`, moves the old checkout intact into a restricted backup, replaces it with a fresh full clone, and prints the deployment command to run next. It deliberately does not reactivate legacy root `state_live/` as active state.
+
+This is a one-time host migration. Normal deployments afterwards use only `deploy_paper.sh`.
 
 ## Gateway API firewall
 
 The Gateway API listener can bind all interfaces even though workers normally connect through localhost. Use [`ibgateway-api-firewall.sh`](ibgateway-api-firewall.sh) and [`ibgateway-api-firewall.service`](ibgateway-api-firewall.service) to block TCP access to the Paper API port on the public interface. The rule is intentionally scoped to the public interface only; localhost and `tailscale0` remain available.
 
-Install on the VPS with:
-
-```bash
-sudo install -m 0755 deploy/ibgateway/ibgateway-api-firewall.sh /usr/local/sbin/ibgateway-api-firewall
-sudo install -m 0644 deploy/ibgateway/ibgateway-api-firewall.service /etc/systemd/system/ibgateway-api-firewall.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now ibgateway-api-firewall.service
-```
-
-Verify with:
+The deployment script installs the firewall script as `/usr/local/sbin/ibgateway-api-firewall` and the matching systemd unit. Verify with:
 
 ```bash
 sudo /usr/local/sbin/ibgateway-api-firewall status
@@ -34,10 +103,8 @@ systemctl is-active ibgateway-api-firewall.service
 
 From outside the VPS, a TCP connection to the public IP on port 4002 should time out. On the VPS, `127.0.0.1:4002` must still connect. A future Live Gateway API port must receive the same treatment before real-money use.
 
-## Existing host notes
+## Gateway and IBC host boundary
 
-The OVH host below currently represents the Paper installation. Details such as IP address, installed Gateway version, service status, and credentials can change; verify them on the host before operational use. Keep credentials outside the repository and restrict Gateway API ports to localhost.
+The currently documented host baseline is Ubuntu 24.04, Python 3.12, OpenJDK 17, and IBC 3.24.2. IB Gateway/IBC installation and credential recovery remain host-level procedures. `install_gateway_ibc.sh` is bootstrap material, not part of the normal application deployment path, and it downloads upstream artifacts rather than providing a fully pinned host image.
 
-The current Paper worker unit is [`live-worker.service`](live-worker.service). Picker ranking and Monday summary services are configured separately through the accompanying systemd units and timers. Check those files and the installed host units together before changing schedules.
-
-Historical V1/V2 paper workers and old probe procedures are retired. Remaining historical notes in this file are retained for host rebuild context only; do not use them as current app behavior instructions.
+Before any Live setup, complete [`docs/release_checklist.md`](../../docs/release_checklist.md). A future Live service must use a separate Gateway login at `127.0.0.1:4001`, `BOT_DEPLOYMENT=live`, a dedicated account ID, and a new empty state folder such as `/var/lib/autonomous-trade-alerts/live`. Example service: [`live-worker-live.service.example`](live-worker-live.service.example). It is a template and must be reviewed and configured before use.

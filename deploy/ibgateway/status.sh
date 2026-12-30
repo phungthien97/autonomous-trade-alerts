@@ -1,104 +1,147 @@
-#!/bin/bash
-# Human-readable live-bot status board (run on the VPS anytime).
+#!/usr/bin/env bash
+# Human-readable Paper bot status board. Run on the VPS anytime.
 set -u
+
 APP=/opt/autonomous-trade-alerts
+VENV=/opt/autonomous-trade-alerts-venv
+ENV_FILE=/etc/autonomous-trade-alerts/paper.env
+STATE_ROOT=${BOT_STATE_ROOT:-/var/lib/autonomous-trade-alerts/paper}
 EASTERN=$(TZ=America/Toronto date +"%Y-%m-%d %I:%M:%S %p %Z")
 
 echo "============================================"
-echo " LIVE BOT STATUS  ($EASTERN)"
+echo " PAPER BOT STATUS  ($EASTERN)"
 echo "============================================"
 echo
 echo "-- Services --"
-# systemctl is-active exits non-zero for inactive/failed; still print that state.
-printf "xvfb:              %s\n" "$(systemctl is-active xvfb 2>/dev/null || true)"
-printf "ibgateway:         %s\n" "$(systemctl is-active ibgateway 2>/dev/null || true)"
-printf "live-worker.timer: %s\n" "$(systemctl is-active live-worker.timer 2>/dev/null || true)"
-printf "gateway-health:    %s\n" "$(systemctl is-active gateway-health.timer 2>/dev/null || true)"
+printf "xvfb:               %s\n" "$(systemctl is-active xvfb 2>/dev/null || true)"
+printf "ibgateway:          %s\n" "$(systemctl is-active ibgateway 2>/dev/null || true)"
+printf "live-worker.timer:  %s\n" "$(systemctl is-active live-worker.timer 2>/dev/null || true)"
+printf "picker-rank.timer:  %s\n" "$(systemctl is-active picker-rank.timer 2>/dev/null || true)"
+printf "gateway-health:     %s\n" "$(systemctl is-active gateway-health.timer 2>/dev/null || true)"
+printf "dashboard:          %s\n" "$(systemctl is-active streamlit-dashboard.service 2>/dev/null || true)"
 if ss -ltn 2>/dev/null | grep -q ':4002'; then
-  echo "API port 4002:     LISTEN"
+  echo "API port 4002:      LISTEN"
 else
-  echo "API port 4002:     DOWN"
+  echo "API port 4002:      DOWN"
 fi
+echo
+echo "-- Deployment --"
+python3 - "$APP" "$STATE_ROOT" <<'PY'
+import json
+import subprocess
+import sys
+from pathlib import Path
+app, state = map(Path, sys.argv[1:3])
+try:
+    commit = subprocess.check_output(["git", "-C", str(app), "rev-parse", "--short=12", "HEAD"], text=True).strip()
+except Exception:
+    commit = "unknown"
+print(f"  git commit:     {commit}")
+print(f"  state root:     {state}")
+last = state / "deployments" / "last-successful.json"
+if last.exists():
+    try:
+        row = json.loads(last.read_text(encoding="utf-8"))
+        print(f"  last deploy:    {row.get('deployed_at_utc')}")
+    except Exception:
+        pass
+PY
 echo
 echo "-- Last worker journal lines --"
 journalctl -u live-worker.service -n 8 --no-pager 2>/dev/null | sed 's/^/  /' || echo "  (none)"
 echo
-echo "-- Last cycle decisions --"
-python3 - <<'PY'
+echo "-- Accounts and last cycle --"
+python3 - "$STATE_ROOT" <<'PY'
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-p = Path("/opt/autonomous-trade-alerts/state_live/last_cycle.json")
-if not p.exists():
-    print("  No last_cycle.json yet (wait for next 5m worker run after deploy).")
+root = Path(sys.argv[1])
+registry_path = root / "bot_accounts.json"
+if not registry_path.exists():
+    print(f"  No account registry at {registry_path}")
     raise SystemExit(0)
-raw = json.loads(p.read_text(encoding="utf-8"))
-age = None
 try:
-    at = datetime.fromisoformat(raw.get("at_utc", "").replace("Z", "+00:00"))
-    age = (datetime.now(timezone.utc) - at).total_seconds() / 60.0
-except Exception:
-    pass
-print(f"  ok:           {raw.get('ok')}")
-print(f"  when:         {raw.get('at_eastern') or raw.get('at_utc')}")
-if age is not None:
-    print(f"  age_minutes:  {age:.1f}")
-print(f"  mode:         {raw.get('mode')}")
-print(f"  price_source: {raw.get('price_source')}")
-print(f"  rth_ok:       {raw.get('rth_ok')}")
-print(f"  cash_usd:     {raw.get('cash_usd')}")
-print(f"  actions:      {raw.get('actions') or []}")
-if raw.get("error"):
-    print(f"  error:        {raw.get('error')}")
-if raw.get("skipped"):
-    print(f"  skipped:      {raw.get('skipped')}")
-print("  decisions:")
-for d in raw.get("decisions") or []:
-    print(
-        f"    {d.get('symbol')}: px={d.get('price')} signal={d.get('signal')} "
-        f"plan={d.get('plan')} action={d.get('action')} "
-        f"shares={d.get('shares')} peak={d.get('peak')} trough={d.get('trough')}"
-    )
-    if d.get("signal_reason"):
-        print(f"      reason: {d.get('signal_reason')}")
-PY
-echo
-echo "-- Sleeve state --"
-python3 - <<'PY'
-import json
-from pathlib import Path
-p = Path("/opt/autonomous-trade-alerts/state_live/state.json")
-if not p.exists():
-    print("  (no state.json)")
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+except Exception as exc:
+    print(f"  Could not read account registry: {exc}")
     raise SystemExit(0)
-s = json.loads(p.read_text(encoding="utf-8"))
-print(f"  cash_usd: {s.get('cash_usd')}")
-for sym, row in (s.get("assets") or {}).items():
-    print(
-        f"  {sym}: shares={row.get('shares')} last={row.get('last_price')} "
-        f"peak={row.get('peak')} trough={row.get('trough')}"
-    )
+accounts = registry.get("accounts") or {}
+if not accounts:
+    print("  Registry contains no accounts")
+    raise SystemExit(0)
+
+for account_id, row in sorted(accounts.items()):
+    alias = row.get("alias") or account_id
+    print(f"  {alias} [{account_id}] status={row.get('setup_status')} budget={row.get('budget_usd')}")
+    live = root / "accounts" / account_id / "live"
+    cycle_path = live / "last_cycle.json"
+    state_path = live / "state.json"
+    if not cycle_path.exists():
+        print("    no last_cycle.json yet")
+    else:
+        try:
+            cycle = json.loads(cycle_path.read_text(encoding="utf-8"))
+            age = None
+            try:
+                at = datetime.fromisoformat(str(cycle.get("at_utc", "")).replace("Z", "+00:00"))
+                age = (datetime.now(timezone.utc) - at).total_seconds() / 60.0
+            except Exception:
+                pass
+            print(f"    last cycle:   {cycle.get('at_eastern') or cycle.get('at_utc')}")
+            if age is not None:
+                print(f"    cycle age:    {age:.1f} minutes")
+            print(f"    ok/rth:       {cycle.get('ok')} / {cycle.get('rth_ok')}")
+            print(f"    price source: {cycle.get('price_source')}")
+            print(f"    cash/budget:  {cycle.get('cash_usd')} / {cycle.get('trading_budget_usd')}")
+            print(f"    orders today: {cycle.get('orders_today')}")
+            actions = cycle.get("actions") or []
+            skipped = cycle.get("skipped") or []
+            if actions:
+                print(f"    actions:      {actions}")
+            if skipped:
+                print(f"    skipped:      {skipped}")
+            for d in cycle.get("decisions") or []:
+                print(
+                    f"    {d.get('symbol')}: px={d.get('price')} signal={d.get('signal')} "
+                    f"plan={d.get('plan')} action={d.get('action')} shares={d.get('shares')}"
+                )
+                if d.get("signal_reason"):
+                    print(f"      reason: {d.get('signal_reason')}")
+        except Exception as exc:
+            print(f"    could not read last_cycle.json: {exc}")
+    if state_path.exists():
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            print(f"    state cash:   {state.get('cash_usd')}")
+            for symbol, asset in sorted((state.get("assets") or {}).items()):
+                print(
+                    f"    {symbol}: shares={asset.get('shares')} last={asset.get('last_price')} "
+                    f"peak={asset.get('peak')} trough={asset.get('trough')}"
+                )
+        except Exception as exc:
+            print(f"    could not read state.json: {exc}")
+    print()
 PY
-echo
-echo "Tip: from Windows PowerShell run:  .\\deploy\\ibgateway\\check_bot.ps1"
+
+echo "Tip: from Windows PowerShell run:  .\deploy\ibgateway\check_bot.ps1"
 echo "============================================"
 
-# Optional: EMAIL=1 ./status.sh  → email this board once
+# Optional: EMAIL=1 ./status.sh  -> email this board once
 if [ "${EMAIL:-0}" = "1" ]; then
-  cd "$APP"
   set -a
-  # shellcheck disable=SC1091
-  source .env 2>/dev/null || true
+  # shellcheck disable=SC1090
+  . "$ENV_FILE" 2>/dev/null || true
   set +a
-  if [ -n "${GMAIL_USER:-}" ] && [ -n "${GMAIL_APP_PASSWORD:-}" ] && [ -n "${ALERT_TO_EMAIL:-}" ]; then
-    # shellcheck disable=SC1091
-    . .venv/bin/activate
-    BODY=$(bash "$0" | sed '/Tip:/,$d')
-    python - <<PY
+  if [ -n "${GMAIL_USER:-}" ] && [ -n "${GMAIL_APP_PASSWORD:-}" ] && [ -n "${ALERT_TO_EMAIL:-}" ] && [ -x "$VENV/bin/python" ]; then
+    cd "$APP"
+    BODY=$(EMAIL=0 bash "$0" | sed '/Tip:/,$d')
+    export STATUS_BODY="$BODY"
+    "$VENV/bin/python" - <<'PY'
+import os
 from app.notifier import send_signal_email
-body = """$BODY"""
-print("email_sent" if send_signal_email("Live bot status", body) else "email_skipped")
+print("email_sent" if send_signal_email("Paper bot status", os.environ["STATUS_BODY"]) else "email_skipped")
 PY
   fi
 fi

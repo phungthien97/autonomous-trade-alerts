@@ -20,3 +20,7 @@ brokers; do not connect to TWS or IB Gateway during unit or integration tests.
 
 Run a focused file with `python -m pytest tests/test_live_executor.py -q` and the
 full suite with `python -m pytest tests -q`.
+
+## Deployment dependencies
+
+Local development may install the direct dependencies in `requirements.txt`. The reproducible VPS deployment instead installs the exact transitive dependency set in `requirements.lock`. Update the lock only from a known-good deployment environment and run the full test suite before using it.

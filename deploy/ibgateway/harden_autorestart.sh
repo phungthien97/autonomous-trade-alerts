@@ -57,7 +57,11 @@ PY
 
 # Hand control to systemd (stop timer while Gateway comes up)
 sudo systemctl stop live-worker.timer || true
-sudo cp /tmp/xvfb.service /tmp/ibgateway.service /tmp/live-worker.service /etc/systemd/system/
+APP=/opt/autonomous-trade-alerts
+VENV=/opt/autonomous-trade-alerts-venv
+for unit in xvfb.service ibgateway.service live-worker.service live-worker.timer; do
+  sudo install -m 0644 "$APP/deploy/ibgateway/$unit" "/etc/systemd/system/$unit"
+done
 sudo systemctl daemon-reload
 sudo systemctl enable xvfb.service ibgateway.service
 
@@ -100,8 +104,7 @@ systemctl list-timers live-worker.timer --no-pager || true
 
 if [ "$ok" -eq 1 ]; then
   cd /opt/autonomous-trade-alerts
-  . .venv/bin/activate
-  python - <<'PY'
+  "$VENV/bin/python" - <<'PY'
 import asyncio
 asyncio.set_event_loop(asyncio.new_event_loop())
 from app.broker.ibkr import IbkrBroker
