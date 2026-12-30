@@ -44,3 +44,20 @@ def test_monday_summary_has_only_the_nine_am_attempt() -> None:
     timer = (DEPLOY / "picker-summary.timer").read_text(encoding="utf-8")
     schedules = [line for line in timer.splitlines() if line.startswith("OnCalendar=")]
     assert schedules == ["OnCalendar=Mon *-*-* 09:00:00 America/New_York"]
+
+
+def test_deployment_record_writer(tmp_path) -> None:
+    import importlib.util
+    import json
+    from datetime import datetime, timezone
+
+    script = DEPLOY / "write_deployment_record.py"
+    spec = importlib.util.spec_from_file_location("write_deployment_record", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    path = module.write_deployment_record(tmp_path, "old", "new", now=now)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["previous_commit"] == "old"
+    assert payload["commit"] == "new"
+    assert json.loads((tmp_path / "deployments" / "last-successful.json").read_text(encoding="utf-8")) == payload

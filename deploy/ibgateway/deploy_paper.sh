@@ -200,24 +200,6 @@ done
 require_source_free_of_runtime
 require_clean_checkout
 mkdir -p "$STATE_ROOT/deployments"
-python3 - "$STATE_ROOT" "$PREVIOUS_SHA" "$TARGET_SHA" <<'PY'
-import json
-import sys
-from datetime import datetime, timezone
-from pathlib import Path
-root = Path(sys.argv[1])
-previous, target = sys.argv[2:4]
-now = datetime.now(timezone.utc)
-payload = {
-    "deployed_at_utc": now.isoformat(),
-    "previous_commit": previous,
-    "commit": target,
-    "deployment": "paper",
-    "state_root": str(root),
-}
-path = root / "deployments" / (now.strftime("%Y%m%dT%H%M%SZ") + ".json")
-path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-(path / "last-successful.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-PY
+python3 "$APP_ROOT/deploy/ibgateway/write_deployment_record.py" "$STATE_ROOT" "$PREVIOUS_SHA" "$TARGET_SHA"
 
 log "deployment complete: $TARGET_SHA"
