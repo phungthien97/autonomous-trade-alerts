@@ -552,7 +552,7 @@ def run_live_once(
                     target_price_symbols = list(dict.fromkeys([*active_symbols, *exit_symbols]))
                     target_prices = broker_target_price_snapshot(broker, target_price_symbols)
                     target_price_sources = {
-                        symbol: "broker_live_quote_snapshot" for symbol in target_price_symbols
+                        symbol: "broker_target_price_snapshot" for symbol in target_price_symbols
                     }
                     target_price_bar_timestamps = {
                         symbol: target_created_at for symbol in target_price_symbols

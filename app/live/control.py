@@ -1173,6 +1173,9 @@ def execute_rebalance_to_equal(
         target_snapshot = broker.get_account_snapshot()
         target_fx_rates = getattr(target_snapshot, "fx_rates", None) or {}
         prior_target_id = str((counter_state.get("allocation_target_set") or {}).get("target_set_id") or "")
+        target_snapshot_generation = not target_set_is_current(
+            counter_state.get("allocation_target_set"), active_symbols, float(budget_usd)
+        )
         try:
             target_prices = dict(prices)
             target_price_sources = dict(price_sources)
@@ -1183,7 +1186,7 @@ def execute_rebalance_to_equal(
             if not target_set_is_current(existing_target_set, active_symbols, float(budget_usd)):
                 target_price_symbols = list(dict.fromkeys([*active_symbols, *sorted(exit_syms)]))
                 target_prices = broker_target_price_snapshot(broker, target_price_symbols)
-                target_price_sources = {symbol: "broker_live_quote_snapshot" for symbol in target_price_symbols}
+                target_price_sources = {symbol: "broker_target_price_snapshot" for symbol in target_price_symbols}
                 target_price_bar_timestamps = {symbol: target_created_at for symbol in target_price_symbols}
                 target_exit_positions = {
                     symbol: float(positions.get(symbol, 0.0) or 0.0) for symbol in exit_syms
@@ -1240,6 +1243,14 @@ def execute_rebalance_to_equal(
                 budget_usd=float(budget_usd),
                 dry_run=dry_run,
             )
+        if target_snapshot_generation:
+            # The first execution of a newly converted target set must use the
+            # same internally consistent price snapshot that created it. Using
+            # a separate mixed execution book here can manufacture immediate
+            # hard-budget drift purely from price-source differences.
+            prices = dict(target_prices)
+            price_sources = dict(target_price_sources)
+
         target_id = str(target_set.get("target_set_id") or "")
         if targets_changed:
             _write_state(chosen, counter_state)

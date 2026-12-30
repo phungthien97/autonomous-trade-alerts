@@ -895,7 +895,7 @@ def test_held_topup_starts_fresh_even_when_rolling_entry_would_pass(tmp_path) ->
     assert state["rebalance_troughs"]["AAA"] == pytest.approx(100.0)
     meta = state["rebalance_trough_meta"]["AAA"]
     assert meta["plan_id"] == "plan-1"
-    assert meta["price_source"] == "broker_price_book"
+    assert meta["price_source"] == "broker_target_price_snapshot"
     assert meta["started_at"] == "2026-09-23T14:00:00+00:00"
 
 
@@ -1292,7 +1292,7 @@ def test_capital_allocation_retries_atomically_after_missing_target_price(tmp_pa
     assert broker.orders
     target_set = second["allocation_target_set"]
     assert set(target_set["target_shares"]) == {"AAA", "BBB"}
-    assert target_set["symbols"]["AAA"]["price_source"] == "broker_live_quote_snapshot"
+    assert target_set["symbols"]["AAA"]["price_source"] == "broker_target_price_snapshot"
 
 
 def test_hard_budget_drift_blocks_then_explicit_approval_allows_allocation(tmp_path) -> None:
@@ -1337,3 +1337,32 @@ def test_hard_budget_drift_blocks_then_explicit_approval_allows_allocation(tmp_p
     assert third is not None
     assert broker.orders
     assert third["allocation_target_set"]["drift_status"] == "approved_over_budget"
+
+
+def test_first_target_execution_uses_generation_snapshot_not_mixed_execution_prices(tmp_path, monkeypatch) -> None:
+    """A newly created target set must not instantly drift because held and flat
+    symbols came from different execution price sources."""
+
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=500.0, currency="USD")
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0}, fractional=False)
+
+    def mixed_prices(_broker, symbols):
+        return (
+            {str(symbol).upper(): 200.0 for symbol in symbols},
+            {str(symbol).upper(): "mixed_execution_source" for symbol in symbols},
+        )
+
+    monkeypatch.setattr("app.live.control._broker_prices_with_sources", mixed_prices)
+    result = execute_scheduled_allocation(
+        broker,
+        paths=paths,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        entry_closes={"AAA": [98.0] * 20},
+    )
+
+    assert result is not None
+    assert all(row.get("reason") != "hard_budget_drift" for row in result.get("skipped", []))
+    assert broker.orders
+    assert result["allocation_target_set"]["symbols"]["AAA"]["reference_price"] == 100.0
+    assert result["allocation_target_set"]["drift_status"] == "within_budget"
