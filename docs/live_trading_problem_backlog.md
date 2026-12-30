@@ -33,11 +33,11 @@ Priority meanings:
 | 1 | P0 | Done | Public IBKR API exposure | Firewall fixed, persistent, and verified. |
 | 2 | P0 | Done | Worker state overwrite | Allocation-time state now survives worker saves. |
 | 3 | P0 | Done | First-entry protection initialization | Fixed for future fills; FTNT/PANW repaired. |
-| 4 | P1 | In progress | Allocation first-entry vs top-up bounce logic | Implemented and deployed; awaiting supervised regular-hours cycle. |
-| 5 | P1 | In progress | Capital-plan order counting/cap semantics | Shared-cap policy implemented/deployed; awaiting supervised regular-hours cycle. |
+| 4 | P1 | In progress | Allocation first-entry vs top-up bounce logic | Live first-entry path verified; a real top-up deficit has not yet occurred for final validation. |
+| 5 | P1 | Done | Capital-plan order counting/cap semantics | Live allocation orders now share the daily counter/cap. |
 | 6 | P1 | Open | Remote deployment not reproducible from git | Still hot-deploying targeted files; no clean remote baseline yet. |
 | 7 | P1 | Open | Strategy economics/whipsaw losses | Requires separate economic validation before real money. |
-| 8 | P1 | In progress | Dollar targets conflict with share targets | Fixed-share model implemented/deployed; corrected 800k CAD Paper allocation scheduled; awaiting supervised regular-hours cycle. |
+| 8 | P1 | Done | Dollar targets conflict with share targets | Fixed-share 800k CAD Paper allocation completed with aligned targets. |
 | 9 | P1 | Open | Mixed allocation price-source freshness | Scheduled capital allocation now uses one timestamped snapshot; ordinary worker price inputs remain mixed. |
 | 10 | P2 | Done | Bounce gate before zero-quantity completion | Fixed, deployed, verified, and closed. |
 | 11 | P2 | Open | Picker may select negative-edge names | Needs policy decision and backtest review. |
@@ -402,25 +402,36 @@ Keep this table synchronized whenever a numbered item changes state.
     status `Capital allocation · first entry · ordinary buys paused`, while
     FTNT/PANW showed `Capital allocation · top-up · ordinary buys paused`.
 
-  **Remaining acceptance step.**
+  **Live verification progress — 2026-12-30.**
 
-  The deployment happened after the US regular session closed, so no real
-  capital-plan order-path cycle could occur. Before checking this item off,
-  supervise at least one regular-hours Paper cycle and confirm that:
+  - In the supervised 14:49 UTC Paper capital-allocation cycle, SN, CRWD, and
+    ACN were flat and used the rolling 20-completed-hour first-entry gate. Their
+    reference prices all exceeded the 1% rolling-low threshold:
+    SN 249.30 versus required 244.23; CRWD 274.47 versus required 257.58;
+    ACN 229.61 versus required 225.89. The resulting first-entry orders filled.
+  - FTNT and PANW were already held when the same allocation gate map was
+    evaluated. They did not use the rolling first-entry seed; instead they
+    received fresh trough metadata scoped to allocation
+    `2b2bab9c21cb40a1975d701650c9cd29`, source
+    `broker_intraday_bar_snapshot`, timestamped 2026-12-30T14:49:24Z.
+  - FTNT/PANW were above their new fixed-share targets, so the plan sold them
+    down rather than topping them up. Consequently, no real top-up buy order was
+    needed or submitted. The top-up blocking/triggering order path is still
+    proven by regression tests rather than by a live top-up fill.
+  - First-entry protection initialized from actual fills for SN, CRWD, and ACN,
+    and the target/trough metadata survived the worker save.
 
-  - flat symbols use the rolling 20-hour first-entry result in the real capital
-    plan path;
-  - FTNT/PANW top-ups remain gated by the plan-scoped troughs and only buy after
-    the configured bounce;
-  - resulting audit/history rows use the new first-entry/top-up explanations;
-  - trough metadata and first-entry state survive the following worker save.
+  **Remaining acceptance step.** Keep this item open until a real held-position
+  top-up deficit naturally occurs in Paper and demonstrates that the buy remains
+  blocked before the configured bounce and executes only after it. The narrower
+  first-entry half of the acceptance evidence is now satisfied in production.
 
   This targeted hot deployment still leaves the broader deployment-provenance
   problem tracked in item 6.
 
 ---
 
-- [ ] **5. P1 — Capital-plan orders bypass daily order accounting/cap semantics**
+- [x] **5. P1 — Capital-plan orders bypass daily order accounting/cap semantics**
 
   **Problem statement.** The daily order cap and `orders_today` accounting are
   updated in the ordinary worker order path. Capital-plan orders are submitted
@@ -497,11 +508,20 @@ Keep this table synchronized whenever a numbered item changes state.
     the 00:32 cycle ran after the final preview refinement. They correctly
     remained no-order because `rth_ok` was false.
 
-  **Remaining acceptance step.**
+  **Resolution — 2026-12-30.**
 
-  - Watch a supervised regular-hours Paper cycle before checking this item off,
-    confirming that ordinary and allocation activity share the same counter and
-    that any cap-blocked allocation row is understandable in the dashboard.
+  - In the supervised 14:49 UTC regular-hours Paper allocation cycle, five
+    capital-plan orders filled: SELL FTNT x11, SELL PANW x7, BUY SN x444,
+    BUY CRWD x404, and BUY ACN x483.
+  - Shared production counters immediately became `orders_today: 5` and
+    `orders_today_by_symbol: {FTNT: 1, PANW: 1, SN: 1, CRWD: 1, ACN: 1}`,
+    proving that allocation orders now use the same daily accounting as the
+    ordinary worker path.
+  - No symbol approached the daily cap in this live cycle, so there was no real
+    cap-blocked row to inspect. Cap blocking and dashboard wording remain
+    covered by the committed regression/preview tests.
+  - The worker completed successfully, no open orders remained, and broker
+    positions matched the fixed targets exactly.
 
 ---
 
@@ -581,7 +601,7 @@ Keep this table synchronized whenever a numbered item changes state.
 
 ---
 
-- [ ] **8. P1 — Conflicting dollar-based and share-based allocation targets**
+- [x] **8. P1 — Conflicting dollar-based and share-based allocation targets**
 
   **Problem statement.** The capital plan allocates fixed dollar amounts per
   sleeve, while the ordinary worker state uses whole-share `base_target_shares`
@@ -634,15 +654,41 @@ Keep this table synchronized whenever a numbered item changes state.
     drift approval, first-cycle price-source consistency, worker integration,
     and dashboard copy.
 
-  **Remaining verification.** Supervise the first regular-hours execution of
-  the corrected Paper allocation; confirm target-set creation, row alignment,
-  order quantities, order-cap accounting, and any hard-budget drift behavior.
+  **Resolution — 2026-12-30.**
+
+  - Early regular-hours worker cycles exposed an operational edge case: before
+    the first completed current-session hourly bar exists, the ordinary price
+    book is empty even though allocation targets can use completed one-minute
+    bars. Commits `2b47a1d` and `246772c` allow allocation-only early-RTH cycles
+    and avoid treating the predictable hourly warmup as a broker outage.
+  - At 14:49 UTC the corrected 800,000 CAD allocation created one authoritative
+    target set `03bc077f79fc4498adf4b0640aeec13d` from a mutually timestamped
+    completed one-minute broker snapshot at 14:33 UTC. The snapshot was delayed
+    because this Paper account lacks real-time market-data subscriptions; the
+    exact source and timestamp were persisted.
+  - Fixed targets were SN 444, CRWD 404, FTNT 522, ACN 483, and PANW 210.
+    Estimated target cost was 554,002.47 USD against a 554,985.81 USD budget,
+    leaving about 983.34 USD unallocated; latest hard-budget drift stayed
+    within budget.
+  - The plan completed in one cycle. It sold FTNT x11 and PANW x7 down to
+    target, then bought SN x444, CRWD x404, and ACN x483. All five orders
+    filled; no open orders remained.
+  - Broker positions after the cycle exactly matched the target set. State rows
+    all shared the same target-set ID and allocation signature, had zero
+    required sells, and had no pending top-ups. Base/extra accounting recorded
+    the same base share counts and an extra cash pool of about 1,363.44 USD.
+  - The five allocation orders were counted in the shared daily order counters,
+    providing the live cross-check required with item 5.
+  - Full local suite after the early-RTH operational fix: **500 passed**.
 
   **Acceptance criteria.**
 
-  - One target model is documented and enforced consistently.
-  - Capital-plan completion and ordinary top-up state agree.
-  - Tests cover price movement between target calculation and execution.
+  - One target model is documented and enforced consistently — satisfied by the
+    persisted target set and aligned worker/base-extra rows.
+  - Capital-plan completion and ordinary top-up state agree — satisfied in the
+    completed Paper allocation; no contradictory top-up target remained.
+  - Tests cover price movement between target calculation and execution —
+    satisfied by committed regression coverage.
 
 ---
 
@@ -667,8 +713,13 @@ Keep this table synchronized whenever a numbered item changes state.
   **Partial progress — 2026-12-30.** Scheduled capital allocation no longer
   mixes held-position portfolio marks with flat-symbol hourly bars. It uses one
   complete timestamped intraday snapshot for conversion, gates, drift
-  evaluation, and sizing. Ordinary worker signal/top-up evaluation still uses
-  the older mixed price inputs, so this item remains open.
+  evaluation, and sizing. The first production target set used the same delayed
+  14:33 UTC one-minute bar timestamp for every active symbol. Early-RTH worker
+  cycles can now run allocation-only before the first completed hourly decision
+  bar, and the predictable hourly warmup no longer creates a false outage.
+  Ordinary worker signal/top-up evaluation still uses the older mixed price
+  inputs, and Paper market data is delayed rather than real-time, so this item
+  remains open.
 
   **Fix direction.**
 
