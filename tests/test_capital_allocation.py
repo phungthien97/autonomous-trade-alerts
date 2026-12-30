@@ -1416,3 +1416,29 @@ def test_allocation_dry_run_does_not_seed_or_ratchet_topup_trough(tmp_path) -> N
     state = json.loads(paths.state_path.read_text(encoding="utf-8")) if paths.state_path.exists() else {}
     assert "AAA" not in (state.get("rebalance_troughs") or {})
     assert "AAA" not in (state.get("rebalance_trough_meta") or {})
+
+
+def test_worker_can_execute_capital_allocation_without_completed_hourly_prices(tmp_path) -> None:
+    """Early-RTH allocation must not depend on a completed current-session hourly bar."""
+    paths = _paths(tmp_path)
+    config = load_live_config(paths.config_path)
+    config.mode = TradingMode.broker_paper
+    save_live_config(paths.config_path, config)
+    schedule_allocation(paths, amount=500.0, currency="USD")
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0}, fractional=False)
+
+    result = run_live_once(
+        paths,
+        broker,
+        RiskController(paths.risk_path),
+        AuditLog(paths.audit_log_path),
+        datetime(2026, 9, 23, 14, 35, tzinfo=timezone.utc),
+        {},
+        {},
+        {"AAA": [98.0] * 20},
+    )
+
+    assert any(str(action).startswith("allocation:") for action in result.get("actions", []))
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert isinstance(state.get("allocation_target_set"), dict)
+    assert broker.orders

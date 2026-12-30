@@ -2189,7 +2189,7 @@ def _latest_prices(
                 return prices, bars, closes, "ibkr_rth_hourly"
             print("price_source=ibkr_empty; refusing yahoo on live path", file=sys.stderr)
             if not allow_yahoo_fallback:
-                return {}, {}, {}, "ibkr_unavailable"
+                return {}, {}, closes, "ibkr_unavailable"
         except Exception as exc:  # noqa: BLE001
             print(
                 f"price_source=ibkr_error ({exc}); refusing yahoo on live path",
@@ -2304,23 +2304,33 @@ def main(argv: list[str] | None = None) -> int:
         allow_yahoo_fallback=allow_yahoo,
     )
     if not prices:
-        print("No prices available; skipping cycle", file=sys.stderr)
-        from app.live.outage import mark_outage
-        mark_outage(paths, reason=f"Market prices unavailable ({price_source})", now=now)
-        _write_last_cycle(
-            paths,
-            {
-                "ok": False,
-                "error": "no_prices",
-                "at_utc": now.isoformat(),
-                "at_eastern": datetime.now(ZoneInfo("America/Toronto")).strftime(
-                    "%Y-%m-%d %I:%M:%S %p %Z"
-                ),
-                "mode": config.mode.value,
-                "price_source": price_source,
-            },
+        allocation_only = False
+        if is_us_equity_rth(now):
+            plan = load_capital_plan(paths.capital_plan_path)
+            allocation_only = bool(plan and plan.status in {PENDING, PARTIAL})
+        if not allocation_only:
+            print("No prices available; skipping cycle", file=sys.stderr)
+            from app.live.outage import mark_outage
+            mark_outage(paths, reason=f"Market prices unavailable ({price_source})", now=now)
+            _write_last_cycle(
+                paths,
+                {
+                    "ok": False,
+                    "error": "no_prices",
+                    "at_utc": now.isoformat(),
+                    "at_eastern": datetime.now(ZoneInfo("America/Toronto")).strftime(
+                        "%Y-%m-%d %I:%M:%S %p %Z"
+                    ),
+                    "mode": config.mode.value,
+                    "price_source": price_source,
+                },
+            )
+            return 1
+        price_source = f"{price_source}_allocation_only"
+        print(
+            "No completed hourly decision prices yet; running allocation-only cycle",
+            file=sys.stderr,
         )
-        return 1
     if paths.outage_path.exists():
         from app.live.outage import recover_from_outage
         recovery = recover_from_outage(paths, broker, audit=audit)
