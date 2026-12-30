@@ -1450,6 +1450,47 @@ def run_live_once(
             cash_for_msg = float(buy_cap) if buy_cap is not None else float(before.cash)
             signal_reason = _zero_buy_qty_reason(price=price, cash=cash_for_msg)
             plan_why = "can't afford 1 share"
+        if signal in {"BUY", "SELL"}:
+            audit.append("signal_decision", {
+                "symbol": symbol,
+                "side": signal,
+                "reason": signal_reason,
+                "decision_price": float(price),
+                "order_reference_price": float(order_reference_price),
+                "order_reference_source": order_reference_meta.get("price_source"),
+                "order_reference_bar_ts": order_reference_meta.get("bar_start_at"),
+                "order_reference_bar_end": order_reference_meta.get("bar_end_at"),
+                "order_reference_data_delay_class": order_reference_meta.get("data_delay_class"),
+                "price_bar_ts": bar_ts_by_symbol.get(symbol),
+                "price_source": hourly_price_meta.get("price_source") or "hourly_close",
+                "price_bar_end": hourly_price_meta.get("bar_end_at"),
+                "price_captured_at": hourly_price_meta.get("captured_at_utc"),
+                "price_age_after_end_seconds": hourly_price_meta.get("age_after_bar_end_seconds"),
+                "price_confirmation": hourly_price_meta.get("confirmation_method"),
+                "price_data_delay_class": hourly_price_meta.get("data_delay_class"),
+                "position_qty": float(broker_shares),
+                "first_entry_filled_at": stored.get("first_entry_filled_at"),
+                "first_entry_order_id": stored.get("first_entry_order_id"),
+                "peak_before": peak_before,
+                "peak_after": probe.peak,
+                "sell_drop_pct": float(asset.sell_drop_pct),
+                "sell_threshold": (
+                    float(peak_before) * (1.0 - float(asset.sell_drop_pct) / 100.0)
+                    if peak_before is not None and broker_shares > 0 else None
+                ),
+                "selection_symbols": list(config.symbols),
+                "selection_run_id": active.run_id if active is not None else None,
+                "worker_cycle_id": now_utc.isoformat(),
+                "bar_complete": bool(hourly_price_meta.get("bar_complete", False)),
+                "bar_age_seconds": (
+                    hourly_price_meta.get("age_after_bar_end_seconds")
+                    if hourly_price_meta.get("age_after_bar_end_seconds") is not None
+                    else _completed_bar_age_seconds(now_utc, bar_ts_by_symbol.get(symbol))
+                ),
+                "capital_plan_id": capital_plan.id if capital_plan is not None else None,
+                "quantity": float(intent.quantity) if intent is not None else None,
+                "plan": plan_why,
+            })
         has_fill = False
         exec_status = None
         orders_for_sym = _orders_today_for_symbol(raw, symbol)
@@ -1493,45 +1534,6 @@ def run_live_once(
                 intent.sleeve = "Base" if broker_shares + 1e-9 < base_target else "Extra pool"
             else:
                 intent.sleeve = "Both" if extra_held > 1e-9 and intent.quantity + 1e-9 >= broker_shares else "Base"
-            audit.append("signal_decision", {
-                "symbol": symbol,
-                "side": intent.side,
-                "reason": signal_reason,
-                "decision_price": float(price),
-                "order_reference_price": float(order_reference_price),
-                "order_reference_source": order_reference_meta.get("price_source"),
-                "order_reference_bar_ts": order_reference_meta.get("bar_start_at"),
-                "order_reference_bar_end": order_reference_meta.get("bar_end_at"),
-                "order_reference_data_delay_class": order_reference_meta.get("data_delay_class"),
-                "price_bar_ts": bar_ts_by_symbol.get(symbol),
-                "price_source": hourly_price_meta.get("price_source") or "hourly_close",
-                "price_bar_end": hourly_price_meta.get("bar_end_at"),
-                "price_captured_at": hourly_price_meta.get("captured_at_utc"),
-                "price_age_after_end_seconds": hourly_price_meta.get("age_after_bar_end_seconds"),
-                "price_confirmation": hourly_price_meta.get("confirmation_method"),
-                "price_data_delay_class": hourly_price_meta.get("data_delay_class"),
-                "position_qty": float(broker_shares),
-                "first_entry_filled_at": stored.get("first_entry_filled_at"),
-                "first_entry_order_id": stored.get("first_entry_order_id"),
-                "peak_before": peak_before,
-                "peak_after": probe.peak,
-                "sell_drop_pct": float(asset.sell_drop_pct),
-                "sell_threshold": (
-                    float(peak_before) * (1.0 - float(asset.sell_drop_pct) / 100.0)
-                    if peak_before is not None and broker_shares > 0 else None
-                ),
-                "selection_symbols": list(config.symbols),
-                "selection_run_id": active.run_id if active is not None else None,
-                "worker_cycle_id": now_utc.isoformat(),
-                "bar_complete": bool(hourly_price_meta.get("bar_complete", False)),
-                "bar_age_seconds": (
-                    hourly_price_meta.get("age_after_bar_end_seconds")
-                    if hourly_price_meta.get("age_after_bar_end_seconds") is not None
-                    else _completed_bar_age_seconds(now_utc, bar_ts_by_symbol.get(symbol))
-                ),
-                "capital_plan_id": capital_plan.id if capital_plan is not None else None,
-                "quantity": float(intent.quantity),
-            })
             result = execute_intent(
                 intent,
                 broker,
