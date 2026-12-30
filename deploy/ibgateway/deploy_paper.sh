@@ -205,7 +205,8 @@ import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-root, previous, target = map(str, sys.argv[1:4])
+root = Path(sys.argv[1])
+previous, target = sys.argv[2:4]
 now = datetime.now(timezone.utc)
 payload = {
     "deployed_at_utc": now.isoformat(),
