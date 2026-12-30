@@ -478,20 +478,24 @@ Keep this table synchronized whenever a numbered item changes state.
     dry-run preview filtering, worker integration, dashboard status wording,
     and the existing ordinary per-symbol cap behavior.
   - Full local suite after implementation: **482 passed**.
-  - Implementation commit: `a877f91` (`Share daily order cap across allocation
-    orders`), plus test hygiene commit `4753917`.
-  - Deployed targeted files to Paper around 2026-12-30 00:24 UTC. Pre-copy
-    backup: `/home/ubuntu/autonomous-trade-backups/shared-order-cap-20261230T002316Z`.
+  - Implementation commits: `a877f91` (`Share daily order cap across allocation
+    orders`) and `356287c` (`Refine shared order-cap previews`), plus test
+    hygiene commit `4753917`.
+  - Deployed targeted files to Paper around 2026-12-30 00:24 UTC, then deployed
+    the preview refinement around 00:32 UTC. Pre-copy backups:
+    `/home/ubuntu/autonomous-trade-backups/shared-order-cap-20261230T002316Z`
+    and `/home/ubuntu/autonomous-trade-backups/shared-order-cap-preview-20261230T003146Z`.
   - Remote SHA-256 hashes matched the committed local files for
     `app/live/control.py`, `app/live/paper_reset.py`,
     `app/live/order_counters.py`, `app/live_worker.py`, and `app/remote/ui.py`.
-  - Remote `.venv` compile check and isolated shared-cap smoke test passed:
-    one allocation buy incremented the shared counter; an already-capped symbol
-    produced an `order_cap` skip without submitting.
+  - Remote `.venv` compile checks and isolated shared-cap smoke tests passed:
+    one allocation buy incremented the shared counter; already-capped rebalance
+    and reduce previews produced `order_cap` skips without executable orders.
   - Dashboard restarted successfully and returned HTTP 200.
-  - Observed a complete post-deployment after-hours/no-order worker cycle at
-    about 2026-12-30 00:27 UTC with exit status 0 and no traceback. It
-    correctly remained no-order because `rth_ok` was false.
+  - Observed complete post-deployment after-hours/no-order worker cycles at
+    about 2026-12-30 00:27 and 00:32 UTC with exit status 0 and no traceback;
+    the 00:32 cycle ran after the final preview refinement. They correctly
+    remained no-order because `rth_ok` was false.
 
   **Remaining acceptance step.**
 
