@@ -26,6 +26,13 @@ class OrderIntent:
     sell_setting: float | None = None
     sizing_budget_usd: float | None = None
     sizing_context: dict | None = None
+    price_source: str | None = None
+    price_bar_start: str | None = None
+    price_bar_end: str | None = None
+    price_captured_at: str | None = None
+    price_age_after_end_seconds: float | None = None
+    price_confirmation: str | None = None
+    price_data_delay_class: str | None = None
 
 
 def plan_from_signal(
@@ -41,9 +48,20 @@ def plan_from_signal(
     broker_shares: float | None = None,
     sell_quantity: float | None = None,
     sizing_context: dict | None = None,
+    price_metadata: dict | None = None,
 ) -> tuple[OrderIntent | None, str]:
     if signal not in ("BUY", "SELL"):
         return None, "no signal"
+    meta = dict(price_metadata or {})
+    oracle_fields = {
+        "price_source": meta.get("price_source"),
+        "price_bar_start": meta.get("bar_start_at"),
+        "price_bar_end": meta.get("bar_end_at"),
+        "price_captured_at": meta.get("captured_at_utc"),
+        "price_age_after_end_seconds": meta.get("age_after_bar_end_seconds"),
+        "price_confirmation": meta.get("confirmation_method"),
+        "price_data_delay_class": meta.get("data_delay_class"),
+    }
     held = float(strategy_state.shares)
     broker = float(broker_shares) if broker_shares is not None else held
     # Never trade the normal path while short; cover is ops / dedicated path only.
@@ -69,7 +87,7 @@ def plan_from_signal(
         return (
             OrderIntent(symbol, "BUY", qty, fees, bar_ts, "buy signal", expected_price=float(price),
                         sizing_budget_usd=float(buy_cash_cap) if buy_cash_cap is not None else None,
-                        sizing_context=sizing_context),
+                        sizing_context=sizing_context, **oracle_fields),
             "planned",
         )
     # Cap sell to broker long shares so stacked submits cannot create a short.
@@ -83,4 +101,4 @@ def plan_from_signal(
     if sell_qty_would_short(qty, broker):
         return None, "would short"
     fees = estimate_equity_order_fees("SELL", qty, price, fee_schedule)["total"]
-    return OrderIntent(symbol, "SELL", qty, fees, bar_ts, "sell signal", expected_price=float(price)), "planned"
+    return OrderIntent(symbol, "SELL", qty, fees, bar_ts, "sell signal", expected_price=float(price), **oracle_fields), "planned"

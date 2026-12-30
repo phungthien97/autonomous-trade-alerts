@@ -105,6 +105,13 @@ def execute_intent(
         "cancellation_reason": getattr(result, "cancellation_reason", None),
         "sizing_budget_usd": getattr(live_intent, "sizing_budget_usd", None),
         "sizing_context": getattr(live_intent, "sizing_context", None),
+        "price_source": getattr(live_intent, "price_source", None),
+        "price_bar_ts": getattr(live_intent, "price_bar_start", None) or live_intent.bar_ts,
+        "price_bar_end": getattr(live_intent, "price_bar_end", None),
+        "price_captured_at": getattr(live_intent, "price_captured_at", None),
+        "price_age_after_end_seconds": getattr(live_intent, "price_age_after_end_seconds", None),
+        "price_confirmation": getattr(live_intent, "price_confirmation", None),
+        "price_data_delay_class": getattr(live_intent, "price_data_delay_class", None),
     }
     audit.append("order_submitted", common)
     if result.status == "partial":

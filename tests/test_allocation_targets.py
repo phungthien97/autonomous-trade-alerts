@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -275,7 +275,7 @@ def test_flat_buy_pool_reserves_fixed_share_topups_not_dollar_gap() -> None:
     assert reserved < 310.0
 
 
-def test_broker_target_price_snapshot_is_atomic_and_uses_one_quote_pass() -> None:
+def test_broker_target_price_snapshot_rejects_unsequenced_quotes() -> None:
     from app.live.allocation_targets import broker_target_price_snapshot
 
     class QuoteOnlyBroker:
@@ -287,12 +287,9 @@ def test_broker_target_price_snapshot_is_atomic_and_uses_one_quote_pass() -> Non
             return {"AAA": 101.0, "BBB": 202.0}.get(symbol)
 
     broker = QuoteOnlyBroker()
-    prices = broker_target_price_snapshot(broker, ["AAA", "BBB"])
-    assert prices == {"AAA": 101.0, "BBB": 202.0}
-    assert broker.calls == ["AAA", "BBB"]
-
-    with pytest.raises(TargetGenerationError):
-        broker_target_price_snapshot(broker, ["AAA", "CCC"])
+    with pytest.raises(TargetGenerationError, match="confirmed minute-bar"):
+        broker_target_price_snapshot(broker, ["AAA", "BBB"])
+    assert broker.calls == []
 
 
 def test_worker_waits_for_regular_hours_before_generating_targets(tmp_path) -> None:
@@ -346,6 +343,8 @@ def test_worker_waits_for_regular_hours_before_generating_targets(tmp_path) -> N
 def test_broker_target_price_snapshot_falls_back_to_common_intraday_bar() -> None:
     from app.live.allocation_targets import broker_target_price_snapshot
 
+    bar_ts = (datetime.now(timezone.utc) - timedelta(seconds=90)).replace(microsecond=0).isoformat()
+
     class HistoricalOnlyBroker:
         def get_last_price(self, symbol: str, *, timeout_sec: float = 3.0):
             return None
@@ -353,7 +352,7 @@ def test_broker_target_price_snapshot_falls_back_to_common_intraday_bar() -> Non
         def latest_intraday_closes(self, symbols, use_rth=True):
             return (
                 {symbol: 100.0 + index for index, symbol in enumerate(symbols)},
-                {symbol: "2026-09-23T14:01:00+00:00" for symbol in symbols},
+                {symbol: bar_ts for symbol in symbols},
                 {},
             )
 
@@ -364,6 +363,8 @@ def test_broker_target_price_snapshot_falls_back_to_common_intraday_bar() -> Non
 def test_broker_target_price_snapshot_details_preserves_intraday_provenance() -> None:
     from app.live.allocation_targets import broker_target_price_snapshot_details
 
+    bar_ts = (datetime.now(timezone.utc) - timedelta(seconds=90)).replace(microsecond=0).isoformat()
+
     class HistoricalOnlyBroker:
         def get_last_price(self, symbol: str, *, timeout_sec: float = 3.0):
             return None
@@ -371,11 +372,87 @@ def test_broker_target_price_snapshot_details_preserves_intraday_provenance() ->
         def latest_intraday_closes(self, symbols, use_rth=True):
             return (
                 {symbol: 100.0 for symbol in symbols},
-                {symbol: "2026-09-23T14:01:00+00:00" for symbol in symbols},
+                {symbol: bar_ts for symbol in symbols},
                 {},
             )
 
-    prices, sources, bars = broker_target_price_snapshot_details(HistoricalOnlyBroker(), ["AAA"])
+    prices, sources, bars, snapshot_meta = broker_target_price_snapshot_details(
+        HistoricalOnlyBroker(), ["AAA"]
+    )
     assert prices == {"AAA": 100.0}
-    assert sources == {"AAA": "broker_intraday_bar_snapshot"}
-    assert bars == {"AAA": "2026-09-23T14:01:00+00:00"}
+    assert sources == {"AAA": "ibkr_confirmed_minute_trade_close"}
+    assert bars == {"AAA": bar_ts}
+    assert snapshot_meta["confirmation_method"] == "later_bar_present"
+    assert snapshot_meta["symbols"]["AAA"]["bar_complete"] is True
+
+
+def test_confirmed_minute_snapshot_rejects_mismatched_symbol_timestamps() -> None:
+    from app.live.allocation_targets import broker_target_price_snapshot_details
+
+    aaa_bar = (datetime.now(timezone.utc) - timedelta(seconds=90)).replace(microsecond=0).isoformat()
+    bbb_bar = (datetime.now(timezone.utc) - timedelta(seconds=150)).replace(microsecond=0).isoformat()
+
+    class MismatchedHistoricalBroker:
+        def latest_intraday_closes(self, symbols, use_rth=True, max_age=None):
+            bars = {"AAA": aaa_bar, "BBB": bbb_bar}
+            return (
+                {"AAA": 100.0, "BBB": 200.0},
+                {symbol: bars[symbol] for symbol in symbols},
+                {},
+            )
+
+    with pytest.raises(TargetGenerationError, match="confirmed minute-bar"):
+        broker_target_price_snapshot_details(MismatchedHistoricalBroker(), ["AAA", "BBB"])
+
+
+def test_confirmed_minute_snapshot_rejects_stale_common_timestamp() -> None:
+    from app.live.allocation_targets import broker_target_price_snapshot_details
+
+    stale_bar = (datetime.now(timezone.utc) - timedelta(hours=2)).replace(microsecond=0).isoformat()
+
+    class StaleHistoricalBroker:
+        def latest_intraday_closes(self, symbols, use_rth=True, max_age=None):
+            return (
+                {symbol: 100.0 for symbol in symbols},
+                {symbol: stale_bar for symbol in symbols},
+                {},
+            )
+
+    with pytest.raises(TargetGenerationError, match="confirmed minute-bar"):
+        broker_target_price_snapshot_details(StaleHistoricalBroker(), ["AAA"])
+
+
+def test_allocation_price_policy_is_delayed_only_for_paper() -> None:
+    from app.live.allocation_targets import allocation_price_policy
+
+    paper_policy, paper_age = allocation_price_policy("broker_paper")
+    live_policy, live_age = allocation_price_policy("live")
+    assert paper_policy == "paper_delayed_accepted"
+    assert paper_age >= timedelta(minutes=30)
+    assert live_policy == "strict_realtime"
+    assert live_age <= timedelta(minutes=5)
+
+
+def test_confirmed_minute_snapshot_enforces_mode_specific_freshness() -> None:
+    from app.live.allocation_targets import broker_target_price_snapshot_details
+
+    delayed_bar = (datetime.now(timezone.utc) - timedelta(minutes=16)).replace(microsecond=0).isoformat()
+
+    class DelayedHistoricalBroker:
+        def latest_intraday_closes(self, symbols, use_rth=True, max_age=None):
+            return (
+                {symbol: 100.0 for symbol in symbols},
+                {symbol: delayed_bar for symbol in symbols},
+                {},
+            )
+
+    broker = DelayedHistoricalBroker()
+    with pytest.raises(TargetGenerationError):
+        broker_target_price_snapshot_details(
+            broker, ["AAA"], max_age=timedelta(minutes=5), delay_policy="strict_realtime"
+        )
+    prices, _sources, _bars, meta = broker_target_price_snapshot_details(
+        broker, ["AAA"], max_age=timedelta(minutes=30), delay_policy="paper_delayed_accepted"
+    )
+    assert prices == {"AAA": 100.0}
+    assert meta["data_delay_class"] == "delayed_accepted"

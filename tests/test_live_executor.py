@@ -42,8 +42,13 @@ def test_live_mode_changes_positions(tmp_path) -> None:
 
 
 def test_fill_history_has_expected_price_source_and_sleeve(tmp_path) -> None:
-    intent = OrderIntent("AAPL", "BUY", 1.0, 0.4, "bar-1", "bounce",
-                         expected_price=100.0, source="Manual", sleeve="Base")
+    intent = OrderIntent("AAPL", "BUY", 1.0, 0.4, "hourly-bar-1", "bounce",
+                         expected_price=100.0, source="Manual", sleeve="Base",
+                         price_source="ibkr_confirmed_minute_trade_close",
+                         price_bar_start="minute-bar-1", price_bar_end="minute-bar-1-end",
+                         price_captured_at="captured", price_age_after_end_seconds=960.0,
+                         price_confirmation="later_bar_present",
+                         price_data_delay_class="delayed_accepted")
     audit = AuditLog(tmp_path / "accounts" / "U1" / "live" / "audit" / "events.jsonl")
     execute_intent(intent, InMemoryBroker(1000.0, last_prices={"AAPL": 101.0}),
                    IdempotencyStore(tmp_path / "id.json"), audit, TradingMode.live, True,
@@ -54,6 +59,10 @@ def test_fill_history_has_expected_price_source_and_sleeve(tmp_path) -> None:
     assert fill["payload"]["avg_price"] == 101.0
     assert fill["payload"]["source"] == "Manual"
     assert fill["payload"]["sleeve"] == "Base"
+    assert fill["payload"]["price_source"] == "ibkr_confirmed_minute_trade_close"
+    assert fill["payload"]["price_bar_ts"] == "minute-bar-1"
+    assert fill["payload"]["price_bar_end"] == "minute-bar-1-end"
+    assert fill["payload"]["price_data_delay_class"] == "delayed_accepted"
 
 
 def test_outside_rth_queues(tmp_path) -> None:

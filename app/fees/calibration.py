@@ -35,6 +35,20 @@ def measure_fill_slippage_bps(fill: dict) -> float | None:
         return None
     if expected <= 0 or actual <= 0 or side not in {"BUY", "SELL"}:
         return None
+    # Slippage calibration is meaningful only against the same-minute
+    # execution reference. Legacy fills, hourly decision references, portfolio
+    # marks, and test price-book fills are not comparable execution references.
+    if str(payload.get("price_source") or "") != "ibkr_confirmed_minute_trade_close":
+        return None
+    delay_class = str(payload.get("price_data_delay_class") or "").lower()
+    if delay_class in {"delayed_accepted", "delayed_or_unknown", "delayed_rejected"}:
+        return None
+    try:
+        age_after_end = float(payload.get("price_age_after_end_seconds"))
+    except (TypeError, ValueError):
+        age_after_end = None
+    if age_after_end is not None and age_after_end > 300.0:
+        return None
     # Count adverse execution only. A better-than-expected fill is zero cost.
     raw = (actual / expected - 1.0) if side == "BUY" else (expected / actual - 1.0)
     return max(0.0, raw * 10_000.0)

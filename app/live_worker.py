@@ -60,6 +60,7 @@ from app.picker.pending import load_pending
 from app.live.account_nav import upsert_account_nav
 from app.live.allocation_targets import (
     TargetGenerationError,
+    allocation_price_policy,
     allocation_signature as build_allocation_signature,
     broker_target_price_snapshot,
     broker_target_price_snapshot_details,
@@ -70,6 +71,7 @@ from app.live.allocation_targets import (
     target_set_is_current,
 )
 from app.live.allocation import (
+    AllocationState,
     AllocationStore,
     all_base_shares_funded,
     record_normal_sell,
@@ -303,6 +305,7 @@ def run_live_once(
     price_by_symbol: dict[str, float],
     bar_ts_by_symbol: dict[str, str],
     closes_by_symbol: dict[str, list[float]] | None = None,
+    price_meta_by_symbol: dict[str, dict] | None = None,
 ) -> dict:
     bootstrap_live_state(paths.state_dir)
     audit.prune()
@@ -407,6 +410,7 @@ def run_live_once(
     active_flags = {row.symbol: row for row in (active.symbols if active else [])}
     flattening = bool(active is not None and active.is_flattening)
     closes_by_symbol = closes_by_symbol or {}
+    price_meta_by_symbol = price_meta_by_symbol or {}
 
     raw = _load_state(paths.state_path)
     # Reset daily order counters on Eastern calendar day change.
@@ -502,6 +506,56 @@ def run_live_once(
         isinstance(previous_signature, dict) and previous_signature != allocation_signature
     ) or (previous_signature is None and bool(config.symbols)) or target_contract_missing or target_rows_missing
     allocation_target_contract_changed = False
+    allocation_exit_symbols = [
+        str(symbol).upper()
+        for symbol in config.symbols
+        if active_flags.get(str(symbol).upper()) and active_flags[str(symbol).upper()].exit_only
+    ]
+    allocation_price_symbols = list(dict.fromkeys([*allocation_symbols, *allocation_exit_symbols]))
+    # In-memory/test brokers use their explicit price book as a controlled
+    # oracle. IBKR does not expose that attribute, so production cannot use
+    # this compatibility path.
+    oracle_book = getattr(broker, "inner", broker)
+    if hasattr(oracle_book, "last_prices"):
+        for symbol, value in price_by_symbol.items():
+            try:
+                px = float(value)
+            except (TypeError, ValueError):
+                continue
+            if px > 0:
+                oracle_book.last_prices[str(symbol).upper()] = px
+    allocation_oracle_prices: dict[str, float] = {}
+    allocation_oracle_sources: dict[str, str] = {}
+    allocation_oracle_bars: dict[str, str] = {}
+    allocation_oracle_snapshot_meta: dict = {}
+    allocation_oracle_error: str | None = None
+    allocation_oracle_can_run = bool(
+        allocation_price_symbols and (rth_ok or hasattr(oracle_book, "last_prices"))
+    )
+    if allocation_oracle_can_run:
+        delay_policy, max_age = allocation_price_policy(config.mode.value)
+        try:
+            (
+                allocation_oracle_prices,
+                allocation_oracle_sources,
+                allocation_oracle_bars,
+                allocation_oracle_snapshot_meta,
+            ) = broker_target_price_snapshot_details(
+                broker,
+                allocation_price_symbols,
+                captured_at=now_utc.isoformat(),
+                max_age=max_age,
+                delay_policy=delay_policy,
+            )
+        except TargetGenerationError as exc:
+            allocation_oracle_error = str(exc)
+    elif allocation_price_symbols:
+        allocation_oracle_error = "outside US regular market hours"
+    allocation_oracle_metadata = dict(allocation_oracle_snapshot_meta.get("symbols") or {})
+    allocation_oracle_available = bool(
+        allocation_price_symbols
+        and all(symbol in allocation_oracle_prices for symbol in allocation_price_symbols)
+    )
     if needs_allocation_change:
         capital_plan_for_targets = load_capital_plan(paths.capital_plan_path)
         capital_owns_target_generation = bool(
@@ -512,11 +566,12 @@ def run_live_once(
             message = "waiting for US regular market hours to generate fixed allocation targets"
             print(f"allocation target generation waiting: {message}")
             raw["allocation_target_error"] = message
+        elif not capital_owns_target_generation and not allocation_oracle_available:
+            message = allocation_oracle_error or "confirmed minute-bar allocation snapshot unavailable"
+            print(f"allocation target generation waiting: {message}")
+            raw["allocation_target_error"] = message
         elif not capital_owns_target_generation:
-            mark_prices = {str(k).upper(): float(v) for k, v in price_by_symbol.items()}
-            price_book = getattr(broker, "inner", broker)
-            for key, value in (getattr(price_book, "last_prices", {}) or {}).items():
-                mark_prices.setdefault(str(key).upper(), float(value))
+            mark_prices = dict(allocation_oracle_prices)
             live_positions = {str(k).upper(): float(v) for k, v in broker_pos.items()}
             active_symbols = [
                 str(symbol).upper()
@@ -542,24 +597,12 @@ def run_live_once(
             )
             prior_target_id = str((raw.get("allocation_target_set") or {}).get("target_set_id") or "")
             target_created_at = now_utc.isoformat()
-            target_prices = dict(mark_prices)
-            target_price_sources = {
-                symbol: ("worker_price_input" if symbol in price_by_symbol else "broker_last_price")
-                for symbol in active_symbols
-            }
-            target_price_bar_timestamps = {str(k).upper(): str(v) for k, v in bar_ts_by_symbol.items()}
+            target_prices = dict(allocation_oracle_prices)
+            target_price_sources = dict(allocation_oracle_sources)
+            target_price_bar_timestamps = dict(allocation_oracle_bars)
+            target_snapshot_meta = dict(allocation_oracle_snapshot_meta)
             try:
                 if not target_set_is_current(raw.get("allocation_target_set"), active_symbols, wallet_usd):
-                    target_price_symbols = list(dict.fromkeys([*active_symbols, *exit_symbols]))
-                    (
-                        target_prices,
-                        target_price_sources,
-                        target_price_bar_timestamps,
-                    ) = broker_target_price_snapshot_details(
-                        broker,
-                        target_price_symbols,
-                        captured_at=target_created_at,
-                    )
                     exit_only_invested = invested_usd(exit_positions, target_prices)
                 target_set, targets_changed = ensure_allocation_target_set(
                     raw,
@@ -575,6 +618,7 @@ def run_live_once(
                     source="worker_allocation",
                     price_sources=target_price_sources,
                     price_bar_timestamps=target_price_bar_timestamps,
+                    price_snapshot_meta=target_snapshot_meta,
                     created_at=target_created_at,
                 )
             except TargetGenerationError as exc:
@@ -592,6 +636,7 @@ def run_live_once(
                         "estimated_cost_usd": target_set.get("estimated_cost_usd"),
                         "estimated_unallocated_usd": target_set.get("estimated_unallocated_usd"),
                         "created_at_utc": target_set.get("created_at_utc"),
+                        "price_snapshot": target_set.get("price_snapshot"),
                         "reason": "Fixed allocation targets created: " + ", ".join(
                             f"{symbol} {shares} sh"
                             for symbol, shares in (target_set.get("target_shares") or {}).items()
@@ -743,7 +788,7 @@ def run_live_once(
                     return "entry_history_pending"
             saved_row = assets.get(row.symbol) or assets.get(str(row.symbol).upper()) or {}
             if row.side == "BUY" and saved_row.get("topup_pending"):
-                px = float(price_by_symbol.get(row.symbol) or 0.0)
+                px = float(allocation_oracle_prices.get(row.symbol) or allocation_oracle_prices.get(str(row.symbol).upper()) or 0.0)
                 trough = float(saved_row.get("topup_trough") or px)
                 bounce = float(flags.buy_rise if flags else 0.02)
                 if px <= 0 or px < trough * (1.0 + bounce):
@@ -781,7 +826,8 @@ def run_live_once(
     allocation_positions = {
         str(key).upper(): float(value or 0.0) for key, value in broker.get_positions().items()
     }
-    allocation_prices = {str(key).upper(): float(value) for key, value in price_by_symbol.items()}
+    allocation_prices = dict(allocation_oracle_prices)
+    allocation_price_guard_blocks_buys = bool(rth_ok and allocation_price_symbols and not allocation_oracle_available)
     allocation_invested = invested_usd(allocation_positions, allocation_prices)
     allocation_budget = budget_state(
         float(config.trading_budget_usd or config.total_cash),
@@ -800,8 +846,20 @@ def run_live_once(
     current_target_set_id = str((allocation_target_set or {}).get("target_set_id") or "") if isinstance(allocation_target_set, dict) else ""
     if current_target_set_id != cycle_start_target_set_id:
         allocation_target_contract_changed = True
-    allocation_drift_blocks = False
-    if isinstance(allocation_target_set, dict):
+    allocation_drift_blocks = allocation_price_guard_blocks_buys
+    allocation_drift: dict = {
+        "evaluable": False,
+        "over_budget": False,
+        "reason": allocation_oracle_error or "confirmed minute-bar allocation snapshot unavailable",
+        "evaluated_at": now_utc.isoformat(),
+    }
+    if allocation_price_guard_blocks_buys:
+        allocation_drift["price_snapshot"] = {
+            "status": "unavailable",
+            "error": allocation_oracle_error,
+            "data_delay_policy": allocation_oracle_snapshot_meta.get("data_delay_policy"),
+        }
+    if isinstance(allocation_target_set, dict) and allocation_oracle_available:
         allocation_drift = evaluate_target_budget_drift(
             allocation_target_set,
             positions=allocation_positions,
@@ -809,9 +867,12 @@ def run_live_once(
             fee_schedule=fee_schedule,
             evaluated_at=now_utc.isoformat(),
         )
-        allocation_drift_blocks = bool(allocation_drift.get("over_budget")) and not target_drift_approved(
-            allocation_target_set,
-            allocation_drift,
+        allocation_drift["price_snapshot"] = dict(allocation_oracle_snapshot_meta)
+        allocation_drift_blocks = allocation_price_guard_blocks_buys or (
+            bool(allocation_drift.get("over_budget")) and not target_drift_approved(
+                allocation_target_set,
+                allocation_drift,
+            )
         )
         if allocation_drift_blocks:
             allocation_target_set["drift_status"] = "over_budget_pending_review"
@@ -823,14 +884,22 @@ def run_live_once(
     base_funding_complete = all_base_shares_funded(
         allocation_priority, allocation_targets, allocation_positions
     )
-    allocation_state = sync_allocation_state(
-        priority=allocation_priority, targets=allocation_targets,
-        positions=allocation_positions, prices=allocation_prices,
-        cash_usd=float(snapshot.spendable_usd), budget_usd=allocation_budget,
-        existing=prior_allocation if not allocation_target_contract_changed else None,
-        schedule=fee_schedule,
-    )
-    allocation_store.save(allocation_state)
+    if allocation_oracle_available:
+        allocation_state = sync_allocation_state(
+            priority=allocation_priority, targets=allocation_targets,
+            positions=allocation_positions, prices=allocation_prices,
+            cash_usd=float(snapshot.spendable_usd), budget_usd=allocation_budget,
+            existing=prior_allocation if not allocation_target_contract_changed else None,
+            schedule=fee_schedule,
+        )
+        allocation_store.save(allocation_state)
+    else:
+        # Do not corrupt base/extra sleeve accounting when the allocation
+        # oracle is unavailable. Reuse the prior ledger and block buys below.
+        allocation_state = prior_allocation or AllocationState(
+            configured_budget_usd=float(config.trading_budget_usd or config.total_cash),
+            priority=list(allocation_priority),
+        )
     extra_bounce_signals: dict[str, bool] = {}
     for symbol in allocation_priority:
         row = assets.setdefault(symbol, {})
@@ -879,6 +948,9 @@ def run_live_once(
         if not asset.enabled or symbol not in price_by_symbol:
             continue
         price = float(price_by_symbol[symbol])
+        hourly_price_meta = dict(price_meta_by_symbol.get(symbol) or price_meta_by_symbol.get(str(symbol).upper()) or {})
+        allocation_symbol_price = float(allocation_oracle_prices.get(symbol) or allocation_oracle_prices.get(str(symbol).upper()) or 0.0)
+        allocation_symbol_meta = dict(allocation_oracle_metadata.get(symbol) or allocation_oracle_metadata.get(str(symbol).upper()) or {})
         price_book = getattr(broker, "inner", broker)
         if hasattr(price_book, "last_prices"):
             price_book.last_prices[symbol] = price
@@ -1114,15 +1186,20 @@ def run_live_once(
             and signal != "SELL"
         ):
             stored["topup_pending"] = True
-            stored["topup_trough"] = price
+            stored["topup_trough"] = allocation_symbol_price if allocation_symbol_price > 0 else None
         if stored.get("topup_pending") and broker_shares > 0 and signal != "SELL":
             if broker_shares >= target_shares - 1e-9:
                 stored["topup_pending"] = False
                 stored["topup_trough"] = None
+            elif allocation_symbol_price <= 0:
+                signal = None
+                gate_reason = "allocation_price_unavailable"
+                signal_reason = "Base top-up waiting for a confirmed minute-bar allocation price"
             else:
-                topup_trough = min(float(stored.get("topup_trough") or price), price)
+                existing_trough = float(stored.get("topup_trough") or allocation_symbol_price)
+                topup_trough = min(existing_trough, allocation_symbol_price)
                 stored["topup_trough"] = topup_trough
-                if price >= topup_trough * (1.0 + float(asset.buy_rise_pct) / 100.0):
+                if allocation_symbol_price >= topup_trough * (1.0 + float(asset.buy_rise_pct) / 100.0):
                     signal = "BUY"
                     gate_reason = None
                     signal_reason = f"Base top-up bounce reached from ${topup_trough:.2f}"
@@ -1137,8 +1214,12 @@ def run_live_once(
             signal_reason = f"Extra-pool bounce reached from ${float(stored.get('extra_trough') or price):.2f}"
         if signal == "BUY" and allocation_drift_blocks:
             signal = None
-            gate_reason = "hard_budget_drift"
-            signal_reason = "Fixed allocation target exceeds the hard budget at current prices — review required"
+            if allocation_price_guard_blocks_buys:
+                gate_reason = "allocation_price_unavailable"
+                signal_reason = "Confirmed minute-bar allocation prices unavailable - buys fail closed"
+            else:
+                gate_reason = "hard_budget_drift"
+                signal_reason = "Fixed allocation target exceeds the hard budget at current prices - review required"
         # This is the final BUY gate. Entry, top-up, and extra-pool logic above
         # may propose a buy, but none may override an unresolved allocation.
         if capital_pending and not flattening and signal == "BUY":
@@ -1157,6 +1238,16 @@ def run_live_once(
                 trough=trough,
             )
 
+        order_reference_price = float(price)
+        order_reference_meta = dict(hourly_price_meta)
+        if allocation_symbol_price > 0:
+            # The minute bar never changes whether an ordinary hourly signal
+            # fires. It is only the execution-time reference used for sizing,
+            # cost control, and slippage measurement; the signal audit still
+            # records the hourly strategy close separately.
+            order_reference_price = allocation_symbol_price
+            order_reference_meta = dict(allocation_symbol_meta)
+
         buy_cap = None
         buy_sizing_context = None
         allow_frac = bool(
@@ -1170,11 +1261,7 @@ def run_live_once(
                 # Also subtract same-cycle in-flight BUY notional so submitted
                 # (not-yet-filled) orders cannot oversubscribe cash.
                 live_pos = broker.get_positions()
-                marks = dict(price_by_symbol)
-                price_book = getattr(broker, "inner", broker)
-                if hasattr(price_book, "last_prices"):
-                    for k, v in (price_book.last_prices or {}).items():
-                        marks.setdefault(k, float(v))
+                marks = dict(allocation_prices)
                 invested = invested_usd(live_pos, marks)
                 account_budget = budget_state(
                     float(config.trading_budget_usd or 0.0),
@@ -1221,7 +1308,7 @@ def run_live_once(
                     pool,
                     n_active_non_exit_only=n_active,
                     n_already_long=n_long,
-                    price=price,
+                    price=order_reference_price,
                     allow_fractional=allow_frac,
                 )
                 # Fixed whole-share targets are authoritative. Dollar sleeves are
@@ -1231,10 +1318,10 @@ def run_live_once(
                     # this buy. Flat-sleeve sizing subtracts that reserve.
                     target_shares = max(0.0, float(stored.get("base_target_shares") or 0.0))
                     topup_gap_shares = max(0.0, target_shares - broker_shares)
-                    topup_gap = topup_gap_shares * max(0.0, float(price))
-                    if topup_gap_shares > 0 and price > 0:
+                    topup_gap = topup_gap_shares * max(0.0, float(order_reference_price))
+                    if topup_gap_shares > 0 and order_reference_price > 0:
                         topup_gap += estimate_equity_order_fees(
-                            "BUY", topup_gap_shares, price, fee_schedule
+                            "BUY", topup_gap_shares, order_reference_price, fee_schedule
                         )["total"]
                     remaining_wallet = max(0.0, sizing_budget - invested)
                     buy_cap = min(
@@ -1248,7 +1335,7 @@ def run_live_once(
                 buy_cap = sleeve_cash if sleeve_cash > 0 else None
                 if buy_cap is None:
                     live_pos = broker.get_positions()
-                    invested = invested_usd(live_pos, price_by_symbol)
+                    invested = invested_usd(live_pos, allocation_prices)
                     account_budget = budget_state(
                         float(config.trading_budget_usd or config.total_cash),
                         cash_usd=float(snapshot.spendable_usd),
@@ -1264,14 +1351,14 @@ def run_live_once(
                         book,
                         n_active_non_exit_only=n_active,
                         n_already_long=n_long,
-                        price=price,
+                        price=order_reference_price,
                         allow_fractional=allow_frac,
                     )
 
             if extra_buy_order:
                 # Extra pool buys are always one whole share; only the first
                 # affordable bounce in priority order is allowed this cycle.
-                buy_cap = price + estimate_equity_order_fees("BUY", 1, price, fee_schedule)["total"]
+                buy_cap = order_reference_price + estimate_equity_order_fees("BUY", 1, order_reference_price, fee_schedule)["total"]
             else:
                 base_target = max(0, int(stored.get("base_target_shares") or 0))
                 base_gap = max(0, base_target - int(broker_shares + 1e-9))
@@ -1280,8 +1367,8 @@ def run_live_once(
                     # until this symbol has an affordable whole-share target.
                     buy_cap = 0.0
                 elif base_gap > 0:
-                    base_cost = base_gap * price + estimate_equity_order_fees(
-                        "BUY", base_gap, price, fee_schedule
+                    base_cost = base_gap * order_reference_price + estimate_equity_order_fees(
+                        "BUY", base_gap, order_reference_price, fee_schedule
                     )["total"]
                     buy_cap = min(float(buy_cap or base_cost), base_cost)
 
@@ -1302,7 +1389,8 @@ def run_live_once(
                     "flat_sleeves_remaining": max(0, int(n_active - n_long)),
                     "equal_sleeve_target_usd": float(target_cap),
                     "final_buy_cash_cap_usd": float(buy_cap or 0.0),
-                    "reference_price_usd": float(price),
+                    "reference_price_usd": float(order_reference_price),
+                    "signal_reference_price_usd": float(price),
                 }
 
         intent, plan_why = plan_from_signal(
@@ -1314,7 +1402,7 @@ def run_live_once(
                 peak=before.peak,
                 trough=before.trough,
             ),
-            price,
+            order_reference_price,
             allow_frac,
             snapshot,
             fee_schedule,
@@ -1328,6 +1416,7 @@ def run_live_once(
                 else None
             ),
             sizing_context=buy_sizing_context,
+            price_metadata=order_reference_meta,
         )
         if gate_reason and intent is None and plan_why == "no signal":
             if gate_reason == "entry_history_pending":
@@ -1394,8 +1483,18 @@ def run_live_once(
                 "side": intent.side,
                 "reason": signal_reason,
                 "decision_price": float(price),
+                "order_reference_price": float(order_reference_price),
+                "order_reference_source": order_reference_meta.get("price_source"),
+                "order_reference_bar_ts": order_reference_meta.get("bar_start_at"),
+                "order_reference_bar_end": order_reference_meta.get("bar_end_at"),
+                "order_reference_data_delay_class": order_reference_meta.get("data_delay_class"),
                 "price_bar_ts": bar_ts_by_symbol.get(symbol),
-                "price_source": "hourly_close",
+                "price_source": hourly_price_meta.get("price_source") or "hourly_close",
+                "price_bar_end": hourly_price_meta.get("bar_end_at"),
+                "price_captured_at": hourly_price_meta.get("captured_at_utc"),
+                "price_age_after_end_seconds": hourly_price_meta.get("age_after_bar_end_seconds"),
+                "price_confirmation": hourly_price_meta.get("confirmation_method"),
+                "price_data_delay_class": hourly_price_meta.get("data_delay_class"),
                 "position_qty": float(broker_shares),
                 "first_entry_filled_at": stored.get("first_entry_filled_at"),
                 "first_entry_order_id": stored.get("first_entry_order_id"),
@@ -1409,9 +1508,11 @@ def run_live_once(
                 "selection_symbols": list(config.symbols),
                 "selection_run_id": active.run_id if active is not None else None,
                 "worker_cycle_id": now_utc.isoformat(),
-                "bar_complete": True,
-                "bar_age_seconds": _completed_bar_age_seconds(
-                    now_utc, bar_ts_by_symbol.get(symbol)
+                "bar_complete": bool(hourly_price_meta.get("bar_complete", False)),
+                "bar_age_seconds": (
+                    hourly_price_meta.get("age_after_bar_end_seconds")
+                    if hourly_price_meta.get("age_after_bar_end_seconds") is not None
+                    else _completed_bar_age_seconds(now_utc, bar_ts_by_symbol.get(symbol))
                 ),
                 "capital_plan_id": capital_plan.id if capital_plan is not None else None,
                 "quantity": float(intent.quantity),
@@ -1663,7 +1764,15 @@ def run_live_once(
                 "symbol": symbol,
                 "price": price,
                 "price_bar_ts": bar_ts_by_symbol.get(symbol),
-                "price_source": "hourly_close",
+                "price_source": hourly_price_meta.get("price_source") or "hourly_close",
+                "price_bar_end": hourly_price_meta.get("bar_end_at"),
+                "price_bar_complete": hourly_price_meta.get("bar_complete"),
+                "price_confirmation": hourly_price_meta.get("confirmation_method"),
+                "price_age_after_end_seconds": hourly_price_meta.get("age_after_bar_end_seconds"),
+                "order_reference_price": float(order_reference_price),
+                "order_reference_source": order_reference_meta.get("price_source"),
+                "order_reference_bar_ts": order_reference_meta.get("bar_start_at"),
+                "order_reference_data_delay_class": order_reference_meta.get("data_delay_class"),
                 "signal": signal,
                 "signal_reason": signal_reason,
                 "plan": plan_why,
@@ -1859,15 +1968,19 @@ def run_live_once(
         float(getattr(end_snapshot, "spendable_native", None) or end_snapshot.spendable_usd),
     )
     spendable_usd = max(0.0, float(end_snapshot.spendable_usd))
-    end_marks = dict(price_by_symbol)
+    # Valuation marks may include the last hourly decision price or a saved
+    # mark solely for end-of-cycle account display. They are not allocation
+    # decision inputs; allocation accounting below uses only the minute oracle.
+    valuation_marks = dict(price_by_symbol)
     for sym, row in assets.items():
         lp = row.get("last_price")
-        if lp is not None and sym not in end_marks:
+        if lp is not None and sym not in valuation_marks:
             try:
-                end_marks[sym] = float(lp)
+                valuation_marks[sym] = float(lp)
             except (TypeError, ValueError):
                 pass
-    end_invested = invested_usd(end_pos, end_marks)
+    end_invested = invested_usd(end_pos, valuation_marks)
+    allocation_end_marks = dict(allocation_prices)
     # Persist the allocation view from final broker fills and cash, so partial
     # fills and normal sells are reflected before the next worker cycle.
     final_allocation_targets = {
@@ -1881,20 +1994,21 @@ def run_live_once(
         str(symbol).upper() for symbol in config.symbols
         if str(symbol).upper() in final_allocation_targets
     ]
-    allocation_state = sync_allocation_state(
-        priority=final_allocation_priority,
-        targets=final_allocation_targets,
-        positions=end_pos,
-        prices=end_marks,
-        cash_usd=float(end_snapshot.spendable_usd),
-        budget_usd=budget_state(
-            float(config.trading_budget_usd or config.total_cash),
-            cash_usd=float(end_snapshot.spendable_usd), invested_usd=end_invested,
-        ).effective_usd,
-        existing=allocation_state,
-        schedule=fee_schedule,
-    )
-    allocation_store.save(allocation_state)
+    if allocation_oracle_available:
+        allocation_state = sync_allocation_state(
+            priority=final_allocation_priority,
+            targets=final_allocation_targets,
+            positions=end_pos,
+            prices=allocation_end_marks,
+            cash_usd=float(end_snapshot.spendable_usd),
+            budget_usd=budget_state(
+                float(config.trading_budget_usd or config.total_cash),
+                cash_usd=float(end_snapshot.spendable_usd), invested_usd=end_invested,
+            ).effective_usd,
+            existing=allocation_state,
+            schedule=fee_schedule,
+        )
+        allocation_store.save(allocation_state)
     if config.use_account_cash:
         # NAV display only — do NOT set trading_budget from equity (deposits
         # must not auto-enlarge the wallet). Park unused budget (native) on
@@ -1994,29 +2108,25 @@ def run_live_once(
                 str(symbol).upper(): float(shares or 0.0)
                 for symbol, shares in end_pos.items()
             }
-            gate_prices: dict[str, float] = {}
-            gate_sources: dict[str, str] = {}
-            for symbol in gate_symbols:
-                raw_price = price_by_symbol.get(symbol) or price_by_symbol.get(str(symbol).upper())
-                try:
-                    price = float(raw_price)
-                except (TypeError, ValueError):
-                    continue
-                if price > 0:
-                    gate_prices[symbol] = price
-                    gate_sources[symbol] = "worker_hourly_price"
-            price_book = getattr(getattr(broker, "inner", broker), "last_prices", None) or {}
-            for symbol, raw_price in price_book.items():
-                key = str(symbol).upper()
-                if key not in gate_symbols or key in gate_prices:
-                    continue
-                try:
-                    price = float(raw_price)
-                except (TypeError, ValueError):
-                    continue
-                if price > 0:
-                    gate_prices[key] = price
-                    gate_sources[key] = "broker_price_book"
+            gate_prices: dict[str, float] = {
+                symbol: float(allocation_oracle_prices[symbol])
+                for symbol in gate_symbols
+                if symbol in allocation_oracle_prices
+            }
+            gate_sources: dict[str, str] = {
+                symbol: str(allocation_oracle_sources.get(symbol) or "confirmed_minute_oracle")
+                for symbol in gate_symbols
+                if symbol in allocation_oracle_prices
+            }
+            gate_metadata: dict[str, dict] = {
+                symbol: dict(allocation_oracle_metadata.get(symbol) or {})
+                for symbol in gate_symbols
+                if symbol in allocation_oracle_metadata
+            }
+            if len(gate_prices) != len(set(gate_symbols)):
+                raise TargetGenerationError(
+                    "capital allocation gate preview requires a complete confirmed minute-bar snapshot"
+                )
             allowed, reasons, details = preview_allocation_gate(
                 paths,
                 gate_symbols,
@@ -2027,6 +2137,7 @@ def run_live_once(
                 entry_closes=closes_by_symbol,
                 allocation_id=end_capital_plan.id,
                 price_sources=gate_sources,
+                price_metadata=gate_metadata,
                 now=now_utc,
             )
             order_cap = _daily_order_cap(config)
@@ -2036,11 +2147,12 @@ def run_live_once(
                 held_qty = float(gate_positions.get(key, 0.0) or 0.0)
                 if allocation_drift_blocks and target_qty > held_qty + 1e-9:
                     allowed[key] = False
-                    reasons[key] = "hard_budget_drift"
+                    block_reason = "allocation_price_unavailable" if allocation_price_guard_blocks_buys else "hard_budget_drift"
+                    reasons[key] = block_reason
                     detail = details.setdefault(key, {})
                     if isinstance(detail, dict):
-                        detail["gate"] = "hard_budget_drift"
-                        detail["reason"] = "hard_budget_drift"
+                        detail["gate"] = block_reason
+                        detail["reason"] = block_reason
                         detail["allowed"] = False
                         detail["hard_budget_drift"] = allocation_drift
                     continue
@@ -2062,7 +2174,8 @@ def run_live_once(
                 "reasons": reasons,
                 "details": details,
                 "target_shares": dict(allocation_targets),
-                "price_basis": "worker_hourly_price_snapshot",
+                "price_basis": "confirmed_minute_allocation_snapshot",
+                "price_snapshot": dict(allocation_oracle_snapshot_meta),
             }
         except Exception as exc:  # noqa: BLE001 - display preview must not stop trading
             raw["capital_allocation_gate_preview"] = {
@@ -2113,6 +2226,12 @@ def run_live_once(
             if v is not None
         },
         "daily_order_cap": _daily_order_cap(config),
+        "allocation_price_snapshot": dict(allocation_oracle_snapshot_meta),
+        "allocation_price_status": (
+            "available" if allocation_oracle_available else "unavailable"
+        ),
+        "allocation_price_error": allocation_oracle_error,
+        "allocation_price_data_delay_class": allocation_oracle_snapshot_meta.get("data_delay_class"),
     }
 
 
@@ -2163,6 +2282,52 @@ def _unpack_hourly_book(
         prices, bars = result
         return dict(prices or {}), dict(bars or {}), {}
     return {}, {}, {}
+
+
+def _latest_price_details(
+    symbols: list[str],
+    broker_inner=None,
+    *,
+    allow_yahoo_fallback: bool = False,
+) -> tuple[dict[str, float], dict[str, str], dict[str, list[float]], str, dict[str, dict]]:
+    """Hourly strategy oracle plus per-symbol completion provenance."""
+    if not symbols:
+        return {}, {}, {}, "no_symbols", {}
+    if broker_inner is not None and (
+        hasattr(broker_inner, "latest_hourly_close_details") or hasattr(broker_inner, "latest_hourly_closes")
+    ):
+        try:
+            if hasattr(broker_inner, "latest_hourly_close_details"):
+                result = broker_inner.latest_hourly_close_details(list(symbols), use_rth=True)
+                prices = dict(result[0] or {}) if len(result) >= 1 else {}
+                bars = dict(result[1] or {}) if len(result) >= 2 else {}
+                closes = dict(result[2] or {}) if len(result) >= 3 else {}
+                meta = dict(result[3] or {}) if len(result) >= 4 else {}
+            else:
+                prices, bars, closes = _unpack_hourly_book(
+                    broker_inner.latest_hourly_closes(list(symbols), use_rth=True)
+                )
+                meta = {}
+            if prices:
+                print(f"price_source=ibkr_rth_hourly n={len(prices)} closes={len(closes)}")
+                return prices, bars, closes, "ibkr_rth_hourly", meta
+            print("price_source=ibkr_empty; refusing yahoo on live path", file=sys.stderr)
+            if not allow_yahoo_fallback:
+                return {}, {}, closes, "ibkr_unavailable", meta
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"price_source=ibkr_error ({exc}); refusing yahoo on live path",
+                file=sys.stderr,
+            )
+            if not allow_yahoo_fallback:
+                return {}, {}, {}, "ibkr_unavailable", {}
+    if not allow_yahoo_fallback:
+        print("price_source=unavailable; no yahoo fallback", file=sys.stderr)
+        return {}, {}, {}, "ibkr_unavailable", {}
+    prices, bars, closes = _latest_prices_yahoo(list(symbols))
+    if prices:
+        print(f"price_source=yahoo_fallback n={len(prices)} closes={len(closes)}")
+    return prices, bars, closes, "yahoo_fallback", {}
 
 
 def _latest_prices(
@@ -2314,7 +2479,7 @@ def main(argv: list[str] | None = None) -> int:
     now = datetime.now(timezone.utc)
     # Live IBKR: fail closed without Yahoo. Memory broker may use Yahoo for local soak.
     allow_yahoo = str(args.broker).lower() == "memory"
-    prices, bars, closes, price_source = _latest_prices(
+    prices, bars, closes, price_source, price_meta_by_symbol = _latest_price_details(
         list(config.symbols),
         broker_inner=inner,
         allow_yahoo_fallback=allow_yahoo,
@@ -2386,6 +2551,7 @@ def main(argv: list[str] | None = None) -> int:
                 prices,
                 bars,
                 closes_by_symbol=closes,
+                price_meta_by_symbol=price_meta_by_symbol,
             ),
         )
         if not result.ok:
@@ -2424,6 +2590,10 @@ def main(argv: list[str] | None = None) -> int:
                 "orders_today": summary.get("orders_today"),
                 "orders_today_by_symbol": summary.get("orders_today_by_symbol"),
                 "daily_order_cap": summary.get("daily_order_cap"),
+                "allocation_price_snapshot": summary.get("allocation_price_snapshot"),
+                "allocation_price_status": summary.get("allocation_price_status"),
+                "allocation_price_error": summary.get("allocation_price_error"),
+                "allocation_price_data_delay_class": summary.get("allocation_price_data_delay_class"),
             },
         )
     except Exception as exc:  # noqa: BLE001 - hold account in outage recovery until next healthy cycle

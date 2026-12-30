@@ -22,6 +22,7 @@ from app.fees import default_ibkr_us_stock_schedule, estimate_equity_order_fees
 from app.live.config import load_live_config, save_live_config
 from app.live.allocation_targets import (
     TargetGenerationError,
+    allocation_price_policy,
     broker_target_price_snapshot,
     broker_target_price_snapshot_details,
     calculate_allocation_target_set,
@@ -422,59 +423,6 @@ def _market_data_broker(broker: Any) -> Any:
     return getattr(broker, "inner", broker)
 
 
-def _broker_prices_with_sources(
-    broker: Any,
-    symbols: Sequence[str] | None = None,
-) -> tuple[dict[str, float], dict[str, str]]:
-    """Best-effort USD last prices, plus the source used for each price."""
-    broker = _market_data_broker(broker)
-    prices: dict[str, float] = {}
-    sources: dict[str, str] = {}
-    price_book = getattr(broker, "last_prices", None) or {}
-    for sym, px in price_book.items():
-        try:
-            prices[str(sym).upper()] = float(px)
-            sources[str(sym).upper()] = "broker_price_book"
-        except (TypeError, ValueError):
-            continue
-    ib = getattr(_market_data_broker(broker), "ib", None)
-    if ib is not None and hasattr(ib, "portfolio"):
-        for p in ib.portfolio():
-            sym = getattr(getattr(p, "contract", None), "symbol", None)
-            if not sym:
-                continue
-            try:
-                px = float(getattr(p, "marketPrice", 0) or 0)
-            except (TypeError, ValueError):
-                px = 0.0
-            key = str(sym).upper()
-            if px > 0 and key not in prices:
-                prices[key] = px
-                sources[key] = "broker_portfolio_mark"
-    if symbols and hasattr(broker, "latest_hourly_closes"):
-        try:
-            px_map, _bars, _closes = broker.latest_hourly_closes(
-                [str(s) for s in symbols], use_rth=True
-            )
-            for sym, px in (px_map or {}).items():
-                try:
-                    val = float(px)
-                except (TypeError, ValueError):
-                    continue
-                key = str(sym).upper()
-                if val > 0 and key not in prices:
-                    prices[key] = val
-                    sources[key] = "hourly_close"
-        except Exception:  # noqa: BLE001
-            pass
-    return prices, sources
-
-
-def _broker_prices(broker: Any, symbols: Sequence[str] | None = None) -> dict[str, float]:
-    """Best-effort USD last prices from broker book + portfolio."""
-    return _broker_prices_with_sources(broker, symbols)[0]
-
-
 def _entry_close_series(
     broker: Any,
     symbols: Sequence[str],
@@ -526,6 +474,7 @@ def _allocation_gate_map(
     entry_closes: Mapping[str, Sequence[float]] | None = None,
     allocation_id: str | None = None,
     price_sources: Mapping[str, str] | None = None,
+    price_metadata: Mapping[str, Mapping[str, Any]] | None = None,
     now: datetime | None = None,
     persist: bool = True,
 ) -> tuple[dict[str, bool], dict[str, str], dict[str, dict[str, Any]]]:
@@ -562,6 +511,7 @@ def _allocation_gate_map(
         threshold = pct.get(key, 0.02)
         held = float(positions.get(key, 0.0) or 0.0) > 1e-9
         source = str((price_sources or {}).get(key) or "unknown")
+        oracle_meta = dict((price_metadata or {}).get(key) or {})
 
         if not held:
             # First entries do not use the persisted top-up trough at all.
@@ -592,6 +542,12 @@ def _allocation_gate_map(
                 "threshold": threshold,
                 "ready": ready,
                 "price_source": source,
+                "price_bar_ts": oracle_meta.get("bar_start_at"),
+                "price_bar_end": oracle_meta.get("bar_end_at"),
+                "price_captured_at": oracle_meta.get("captured_at_utc"),
+                "price_age_after_end_seconds": oracle_meta.get("age_after_bar_end_seconds"),
+                "price_confirmation": oracle_meta.get("confirmation_method"),
+                "price_data_delay_class": oracle_meta.get("data_delay_class"),
             }
             continue
 
@@ -631,6 +587,12 @@ def _allocation_gate_map(
             "threshold": threshold,
             "plan_id": context,
             "price_source": source,
+            "price_bar_ts": oracle_meta.get("bar_start_at"),
+            "price_bar_end": oracle_meta.get("bar_end_at"),
+            "price_captured_at": oracle_meta.get("captured_at_utc"),
+            "price_age_after_end_seconds": oracle_meta.get("age_after_bar_end_seconds"),
+            "price_confirmation": oracle_meta.get("confirmation_method"),
+            "price_data_delay_class": oracle_meta.get("data_delay_class"),
             "fresh_start": not (existing_value > 0 and same_episode),
             "persisted_trough": existing_value if existing_value > 0 and same_episode else None,
             "would_ratchet": bool(existing_value > 0 and same_episode and px < existing_value),
@@ -652,6 +614,7 @@ def preview_allocation_gate(
     entry_closes: Mapping[str, Sequence[float]] | None = None,
     allocation_id: str | None = None,
     price_sources: Mapping[str, str] | None = None,
+    price_metadata: Mapping[str, Mapping[str, Any]] | None = None,
     now: datetime | None = None,
 ) -> tuple[dict[str, bool], dict[str, str], dict[str, dict[str, Any]]]:
     """Read-only hybrid allocation-gate evaluation for worker/dashboard display."""
@@ -665,6 +628,7 @@ def preview_allocation_gate(
         entry_closes=entry_closes,
         allocation_id=allocation_id,
         price_sources=price_sources,
+        price_metadata=price_metadata,
         now=now,
         persist=False,
     )
@@ -760,6 +724,7 @@ def _current_or_transient_target_set(
     usd_cad_rate: float | None = None,
     price_sources: Mapping[str, str] | None = None,
     price_bar_timestamps: Mapping[str, str] | None = None,
+    price_snapshot_meta: Mapping[str, Any] | None = None,
     created_at: str | None = None,
 ) -> dict[str, Any]:
     existing = state.get("allocation_target_set") if isinstance(state, Mapping) else None
@@ -783,6 +748,7 @@ def _current_or_transient_target_set(
         usd_cad_rate=usd_cad_rate,
         price_sources=price_sources,
         price_bar_timestamps=price_bar_timestamps,
+        price_snapshot_meta=price_snapshot_meta,
         created_at=created_at,
     )
     return target_set
@@ -874,7 +840,6 @@ def preview_rebalance_from_broker(
     symbols: Sequence[str],
     budget_usd: float,
     spendable_usd: float | None = None,
-    fallback_prices: Mapping[str, float] | None = None,
     paths: LivePaths | None = None,
 ) -> dict[str, Any]:
     """Build bounce-gated retained-stock rebalance preview."""
@@ -885,23 +850,35 @@ def preview_rebalance_from_broker(
         positions.setdefault(sym, 0.0)
     exit_syms = _exit_only_symbols(chosen)
     price_syms = list(dict.fromkeys([*syms, *sorted(exit_syms)]))
-    prices, price_sources = _broker_prices_with_sources(broker, price_syms)
-    for sym, px in (fallback_prices or {}).items():
-        key = str(sym).upper()
-        try:
-            val = float(px)
-        except (TypeError, ValueError):
-            continue
-        if key not in prices and val > 0:
-            prices[key] = val
-            price_sources[key] = "fallback_price"
-    bounce_ok, gate_reasons, _details = preview_allocation_gate(
+    try:
+        live_config = load_live_config(chosen.config_path) if chosen.config_path.exists() else None
+        mode_value = getattr(getattr(live_config, "mode", None), "value", getattr(live_config, "mode", None))
+    except Exception:  # noqa: BLE001
+        mode_value = None
+    delay_policy, max_age = allocation_price_policy(mode_value)
+    try:
+        (
+            prices,
+            price_sources,
+            price_bar_timestamps,
+            preview_snapshot_meta,
+        ) = broker_target_price_snapshot_details(
+            broker,
+            price_syms,
+            max_age=max_age,
+            delay_policy=delay_policy,
+        )
+    except TargetGenerationError as exc:
+        return _target_generation_summary(exc, symbols=syms, budget_usd=float(budget_usd), dry_run=True)
+    preview_price_metadata = dict(preview_snapshot_meta.get("symbols") or {})
+    bounce_ok, gate_reasons, gate_details = preview_allocation_gate(
         chosen,
         syms,
         prices,
         positions,
         broker=broker,
         price_sources=price_sources,
+        price_metadata=preview_price_metadata,
     )
     if spendable_usd is None:
         snap = broker.get_account_snapshot()
@@ -932,6 +909,8 @@ def preview_rebalance_from_broker(
             account_currency=str(getattr(snap_for_meta, "account_currency", "USD")),
             usd_cad_rate=(float(fx_rates.get("USD")) if fx_rates.get("USD") is not None else None),
             price_sources=price_sources,
+            price_bar_timestamps=price_bar_timestamps,
+            price_snapshot_meta=preview_snapshot_meta,
         )
     except TargetGenerationError as exc:
         return _target_generation_summary(exc, symbols=syms, budget_usd=float(budget_usd), dry_run=True)
@@ -947,6 +926,7 @@ def preview_rebalance_from_broker(
         target_shares=target_set.get("target_shares") or {},
     )
     summary["allocation_target_set"] = target_set_public_summary(target_set)
+    summary["gate_details"] = gate_details
     reset_order_counters_if_new_day(counter_state)
     return _apply_order_cap_preview(
         summary,
@@ -1155,42 +1135,40 @@ def execute_rebalance_to_equal(
         if set(context_exit_syms) != set(exit_syms):
             exit_syms = set(context_exit_syms)
         price_syms = list(dict.fromkeys([*active_symbols, *sorted(exit_syms)]))
-        capital_snapshot_details: tuple[dict[str, float], dict[str, str], dict[str, str]] | None = None
-        if allocation_id:
-            # Scheduled allocations use one complete, internally consistent
-            # price snapshot for target conversion, gates, drift evaluation,
-            # and order sizing. A partial mixed book must not silently become
-            # the execution basis for a user-approved allocation.
-            target_created_at = (now or datetime.now(timezone.utc)).isoformat()
-            try:
-                capital_snapshot_details = broker_target_price_snapshot_details(
-                    broker,
-                    price_syms,
-                    captured_at=target_created_at,
-                )
-            except TargetGenerationError as exc:
-                return _target_generation_summary(
-                    exc,
-                    symbols=syms,
-                    budget_usd=float(budget_usd),
-                    dry_run=dry_run,
-                )
-            prices, price_sources, _price_bar_timestamps = capital_snapshot_details
-        else:
-            prices, price_sources = _broker_prices_with_sources(broker, price_syms)
-            # State last_price fallback.
-            if state is not None or chosen.state_path.exists():
-                for sym, row in (counter_state.get("assets") or {}).items():
-                    key = str(sym).upper()
-                    if key in prices:
-                        continue
-                    try:
-                        px = float(row.get("last_price"))
-                    except (TypeError, ValueError):
-                        continue
-                    if px > 0:
-                        prices[key] = px
-                        price_sources[key] = "state_last_price"
+        # Allocation-owned actions use one complete, confirmed minute-bar
+        # snapshot for target conversion, gates, drift evaluation, and order
+        # sizing. There is no portfolio-mark or state-price fallback here:
+        # those inputs have different freshness semantics and must remain
+        # valuation/display-only rather than becoming sizing inputs.
+        target_created_at = (now or datetime.now(timezone.utc)).isoformat()
+        try:
+            live_config = load_live_config(chosen.config_path) if chosen.config_path.exists() else None
+            mode_value = getattr(getattr(live_config, "mode", None), "value", getattr(live_config, "mode", None))
+        except Exception:  # noqa: BLE001
+            mode_value = None
+        delay_policy, max_age = allocation_price_policy(mode_value)
+        try:
+            capital_snapshot_details = broker_target_price_snapshot_details(
+                broker,
+                price_syms,
+                captured_at=target_created_at,
+                max_age=max_age,
+                delay_policy=delay_policy,
+            )
+        except TargetGenerationError as exc:
+            return _target_generation_summary(
+                exc,
+                symbols=syms,
+                budget_usd=float(budget_usd),
+                dry_run=dry_run,
+            )
+        (
+            prices,
+            price_sources,
+            price_bar_timestamps,
+            allocation_snapshot_meta,
+        ) = capital_snapshot_details
+        allocation_price_metadata = dict(allocation_snapshot_meta.get("symbols") or {})
 
         exit_only_inv = _exit_only_invested_usd(chosen, positions, prices)
         target_snapshot = broker.get_account_snapshot()
@@ -1202,30 +1180,11 @@ def execute_rebalance_to_equal(
         try:
             target_prices = dict(prices)
             target_price_sources = dict(price_sources)
-            target_price_bar_timestamps: dict[str, str] = {}
+            target_price_bar_timestamps = dict(price_bar_timestamps)
+            target_snapshot_meta = dict(allocation_snapshot_meta)
             target_exit_only_inv = exit_only_inv
             existing_target_set = counter_state.get("allocation_target_set")
-            target_created_at = (now or datetime.now(timezone.utc)).isoformat()
             if not target_set_is_current(existing_target_set, active_symbols, float(budget_usd)):
-                target_price_symbols = list(dict.fromkeys([*active_symbols, *sorted(exit_syms)]))
-                if capital_snapshot_details is not None and all(
-                    symbol in capital_snapshot_details[0] for symbol in target_price_symbols
-                ):
-                    (
-                        target_prices,
-                        target_price_sources,
-                        target_price_bar_timestamps,
-                    ) = capital_snapshot_details
-                else:
-                    (
-                        target_prices,
-                        target_price_sources,
-                        target_price_bar_timestamps,
-                    ) = broker_target_price_snapshot_details(
-                        broker,
-                        target_price_symbols,
-                        captured_at=target_created_at,
-                    )
                 target_exit_positions = {
                     symbol: float(positions.get(symbol, 0.0) or 0.0) for symbol in exit_syms
                 }
@@ -1249,6 +1208,7 @@ def execute_rebalance_to_equal(
                     usd_cad_rate=(float(target_fx_rates.get("USD")) if target_fx_rates.get("USD") is not None else None),
                     price_sources=target_price_sources,
                     price_bar_timestamps=target_price_bar_timestamps,
+                    price_snapshot_meta=target_snapshot_meta,
                     created_at=target_created_at,
                 )
                 targets_changed = False
@@ -1272,6 +1232,7 @@ def execute_rebalance_to_equal(
                     usd_cad_rate=(float(target_fx_rates.get("USD")) if target_fx_rates.get("USD") is not None else None),
                     price_sources=target_price_sources,
                     price_bar_timestamps=target_price_bar_timestamps,
+                    price_snapshot_meta=target_snapshot_meta,
                     created_at=target_created_at,
                 )
         except TargetGenerationError as exc:
@@ -1323,6 +1284,7 @@ def execute_rebalance_to_equal(
             entry_closes=entry_closes,
             allocation_id=allocation_id,
             price_sources=price_sources,
+            price_metadata=allocation_price_metadata,
             now=now,
             persist=not dry_run,
         )
@@ -1333,6 +1295,7 @@ def execute_rebalance_to_equal(
             fee_schedule=default_ibkr_us_stock_schedule(),
             evaluated_at=(now or datetime.now(timezone.utc)).isoformat(),
         )
+        drift_eval["price_snapshot"] = dict(allocation_snapshot_meta)
         drift_is_approved = target_drift_approved(target_set, drift_eval)
         drift_blocks_buys = bool(drift_eval.get("over_budget")) and not drift_is_approved
         if drift_blocks_buys:
@@ -1413,7 +1376,8 @@ def execute_rebalance_to_equal(
                                 side="SELL", quantity=o.shares, expected_price=o.price,
                                 reason="User rebalance", sleeve="Base",
                                 estimated_fees=estimate_equity_order_fees("SELL", o.shares, o.price,
-                                    default_ibkr_us_stock_schedule())["total"])
+                                    default_ibkr_us_stock_schedule())["total"],
+                                price_metadata=allocation_price_metadata.get(str(o.symbol).upper()))
             print(
                 f"rebalance: SELL {o.symbol} x {o.shares} -> {getattr(result, 'status', result)}"
             )
@@ -1493,7 +1457,8 @@ def execute_rebalance_to_equal(
                                 side="BUY", quantity=o.shares, expected_price=o.price,
                                 reason="User rebalance", sleeve="Base",
                                 estimated_fees=estimate_equity_order_fees("BUY", o.shares, o.price,
-                                    default_ibkr_us_stock_schedule())["total"])
+                                    default_ibkr_us_stock_schedule())["total"],
+                                price_metadata=allocation_price_metadata.get(str(o.symbol).upper()))
             print(
                 f"rebalance: BUY {o.symbol} x {o.shares} -> {getattr(result, 'status', result)}"
             )
@@ -1705,19 +1670,41 @@ def execute_reduce_to_budget(
             str(k).upper(): float(v) for k, v in (broker.get_positions() or {}).items()
         }
         positions = scoped_bot_positions(chosen, raw_positions)
-        prices = _broker_prices(broker, list(dict.fromkeys([*book, *positions])))
-        # State last_price fallback for marks.
-        if state is not None or chosen.state_path.exists():
-            for sym, row in (counter_state.get("assets") or {}).items():
-                key = str(sym).upper()
-                if key in prices:
-                    continue
-                try:
-                    px = float(row.get("last_price"))
-                except (TypeError, ValueError):
-                    continue
-                if px > 0:
-                    prices[key] = px
+        reduce_symbols = list(dict.fromkeys([*book, *positions]))
+        try:
+            live_config = load_live_config(chosen.config_path) if chosen.config_path.exists() else None
+            mode_value = getattr(getattr(live_config, "mode", None), "value", getattr(live_config, "mode", None))
+        except Exception:  # noqa: BLE001
+            mode_value = None
+        delay_policy, max_age = allocation_price_policy(mode_value)
+        try:
+            (
+                prices,
+                _reduce_price_sources,
+                _reduce_price_bars,
+                reduce_snapshot_meta,
+            ) = broker_target_price_snapshot_details(
+                broker,
+                reduce_symbols,
+                captured_at=(now or datetime.now(timezone.utc)).isoformat(),
+                max_age=max_age,
+                delay_policy=delay_policy,
+            )
+        except TargetGenerationError as exc:
+            return {
+                "dry_run": dry_run,
+                "budget_usd": float(budget_usd),
+                "bot_book": book,
+                "sells": [],
+                "notional": 0.0,
+                "skipped": [
+                    {"symbol": symbol, "reason": "reduce_price_pending"}
+                    for symbol in reduce_symbols
+                ],
+                "target_generation_pending": True,
+                "target_generation_error": str(exc),
+            }
+        reduce_price_metadata = dict(reduce_snapshot_meta.get("symbols") or {})
 
         plan = plan_reduce_to_budget(positions, prices, budget_usd=float(budget_usd))
         summary: dict[str, Any] = {
@@ -1735,6 +1722,7 @@ def execute_reduce_to_budget(
             ],
             "notional": round(sum(s.notional for s in plan), 2),
             "skipped": [],
+            "price_snapshot": dict(reduce_snapshot_meta),
         }
         if dry_run or not plan:
             if dry_run:
@@ -1813,7 +1801,8 @@ def execute_reduce_to_budget(
                                 side="SELL", quantity=s.shares, expected_price=s.price,
                                 reason="User reduce budget", sleeve="Both",
                                 estimated_fees=estimate_equity_order_fees("SELL", s.shares, s.price,
-                                    default_ibkr_us_stock_schedule())["total"])
+                                    default_ibkr_us_stock_schedule())["total"],
+                                price_metadata=reduce_price_metadata.get(str(s.symbol).upper()))
             print(
                 f"reduce: SELL {s.symbol} x {s.shares} -> {getattr(result, 'status', result)}"
             )

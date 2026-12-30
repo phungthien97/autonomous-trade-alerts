@@ -22,7 +22,6 @@ from app.live.control import (
     execute_rebalance_to_equal,
     execute_reduce_to_budget,
     preview_rebalance_from_broker,
-    preview_reduce_to_budget,
     schedule_allocation,
     set_daily_order_cap,
     set_trading_budget_usd,
@@ -1345,7 +1344,14 @@ def _mode_label(mode: str) -> str:
     return labels.get(str(mode), str(mode))
 
 
-def _price_source_label(source: str | None) -> str | None:
+def _price_source_label(
+    source: str | None,
+    *,
+    allocation_delay_class: str | None = None,
+    allocation_price_status: str | None = None,
+    allocation_price_bar: str | None = None,
+    allocation_price_age_seconds: float | None = None,
+) -> str | None:
     if not source:
         return None
     labels = {
@@ -1353,7 +1359,19 @@ def _price_source_label(source: str | None) -> str | None:
         "ibkr": "Prices: IBKR",
         "files": "Prices: saved files",
     }
-    return labels.get(str(source), f"Prices: {source}")
+    label = labels.get(str(source), f"Prices: {source}")
+    if allocation_price_status == "unavailable":
+        label += " - allocation prices unavailable"
+    age_text = ""
+    if allocation_price_age_seconds is not None:
+        age_text = f" (~{max(0.0, float(allocation_price_age_seconds)) / 60.0:.1f}m old)"
+    if allocation_delay_class == "delayed_accepted":
+        label += " - allocation uses delayed Paper minute bars" + age_text
+    elif allocation_delay_class == "realtime_like":
+        label += " - allocation minute bars near real-time" + age_text
+    if allocation_price_bar:
+        label += f" - allocation snapshot {allocation_price_bar}"
+    return label
 
 
 def render_health_strip(
@@ -1415,7 +1433,13 @@ def render_health_strip(
         bits.append("Live balances from IBKR")
     elif marks_source == "files":
         bits.append("Balances from saved files")
-    price_bit = _price_source_label(strip.get("price_source"))
+    price_bit = _price_source_label(
+        strip.get("price_source"),
+        allocation_delay_class=strip.get("allocation_price_data_delay_class"),
+        allocation_price_status=strip.get("allocation_price_status"),
+        allocation_price_bar=strip.get("allocation_price_bar"),
+        allocation_price_age_seconds=strip.get("allocation_price_age_seconds"),
+    )
     if price_bit:
         bits.append(price_bit)
     if bits:
@@ -2179,13 +2203,6 @@ def _render_trading_budget_section(
             os.environ.setdefault("IB_CLIENT_ID", str(dashboard_ib_client_id()))
             from app.broker.ibkr import IbkrBroker
 
-            fallback_px = {
-                str(h["symbol"]).upper(): float(h["price"])
-                for h in (money.get("holdings") or [])
-                if isinstance(h, dict)
-                and h.get("symbol")
-                and isinstance(h.get("price"), (int, float))
-            }
             broker = IbkrBroker(dry_run=True)
             try:
                 plan = preview_rebalance_from_broker(
@@ -2193,7 +2210,6 @@ def _render_trading_budget_section(
                     symbols=symbols_live,
                     budget_usd=usd_val,
                     spendable_usd=float(spend_u or 0),
-                    fallback_prices=fallback_px,
                     paths=live_paths,
                 )
             finally:
@@ -2377,35 +2393,44 @@ def _render_trading_budget_section(
                 st.error(str(exc))
                 saved = None
             if saved is not None:
-                book_set = {s.upper() for s in book_syms}
-                pos_map = {
-                    str(h.get("symbol")).upper(): float(h.get("shares") or 0)
-                    for h in (money.get("holdings") or [])
-                    if h.get("symbol") and str(h.get("symbol")).upper() in book_set
-                }
-                px_map = {
-                    str(h.get("symbol")).upper(): float(h["price"])
-                    for h in (money.get("holdings") or [])
-                    if h.get("symbol")
-                    and str(h.get("symbol")).upper() in book_set
-                    and isinstance(h.get("price"), (int, float))
-                }
-                plan = preview_reduce_to_budget(
-                    positions=pos_map,
-                    prices=px_map,
-                    budget_usd=saved,
-                    paths=live_paths,
-                )
-                if not plan:
-                    st.info("Nothing to sell — already at or under budget (bot book).")
+                os.environ.setdefault("IB_CLIENT_ID", str(dashboard_ib_client_id()))
+                from app.broker.ibkr import IbkrBroker
+
+                broker = IbkrBroker(dry_run=True)
+                try:
+                    result = execute_reduce_to_budget(
+                        broker,
+                        budget_usd=saved,
+                        dry_run=True,
+                        paths=live_paths,
+                    )
+                finally:
+                    ib = getattr(broker, "ib", None)
+                    if ib is not None and getattr(ib, "isConnected", lambda: False)():
+                        ib.disconnect()
+                if result.get("target_generation_pending"):
+                    st.warning(
+                        "Reduce preview waiting for a complete confirmed minute-bar "
+                        f"price snapshot: {result.get('target_generation_error')}"
+                    )
+                    plan = []
                 else:
+                    plan = result.get("sells") or []
+                if not plan and not result.get("target_generation_pending"):
+                    st.info("Nothing to sell — already at or under budget (bot book).")
+                elif plan:
                     _show_table(
                         st,
                         _reduce_sell_rows(plan, show_money=_show),
                         "Nothing to sell.",
                     )
                     notion = sum(float(p.get("notional") or 0) for p in plan)
-                    st.caption(f"Total notional ≈ {_show(notion)} (bot book only)")
+                    snapshot = result.get("price_snapshot") or {}
+                    st.caption(
+                        f"Total notional ≈ {_show(notion)} (bot book only) - "
+                        f"price snapshot {snapshot.get('common_bar_start_at') or '-'} - "
+                        f"{str(snapshot.get('data_delay_class') or 'unknown').replace('_', ' ')}"
+                    )
         if r2.button(
             "Execute reduce",
             use_container_width=True,
@@ -2766,6 +2791,16 @@ def render_live_tab(
                 f"Created {target_set.get('created_at_utc') or '—'} · source {target_set.get('source') or '—'} · "
                 f"target set {str(target_set.get('target_set_id') or '—')[:12]}"
             )
+            price_snapshot = target_set.get("price_snapshot")
+            if isinstance(price_snapshot, dict):
+                delay_class = str(price_snapshot.get("data_delay_class") or "unknown").replace("_", " ")
+                st.caption(
+                    "Decision price snapshot: "
+                    f"{price_snapshot.get('source') or 'unknown'} - "
+                    f"bar {price_snapshot.get('common_bar_start_at') or '-'} - "
+                    f"captured {price_snapshot.get('captured_at_utc') or '-'} - "
+                    f"{delay_class} - confirmation {price_snapshot.get('confirmation_method') or '-'}"
+                )
             target_rows = []
             symbol_meta = target_set.get("symbols") or {}
             for symbol in target_set.get("active_symbols") or []:

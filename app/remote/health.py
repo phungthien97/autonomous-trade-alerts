@@ -57,9 +57,30 @@ def build_health_strip(
 
     rth_ok = None
     price_source = None
+    allocation_delay_class = None
+    allocation_price_status = None
+    allocation_snapshot_bar = None
+    allocation_snapshot_age = None
     if last_cycle:
         rth_ok = last_cycle.get("rth_ok")
         price_source = last_cycle.get("price_source")
+        allocation_delay_class = last_cycle.get("allocation_price_data_delay_class")
+        allocation_price_status = last_cycle.get("allocation_price_status")
+        snapshot = last_cycle.get("allocation_price_snapshot")
+        if isinstance(snapshot, dict):
+            allocation_snapshot_bar = snapshot.get("common_bar_start_at")
+            try:
+                allocation_snapshot_age = float(snapshot.get("max_observed_age_after_end_seconds"))
+            except (TypeError, ValueError):
+                ages = []
+                for meta in (snapshot.get("symbols") or {}).values():
+                    if not isinstance(meta, dict):
+                        continue
+                    try:
+                        ages.append(float(meta.get("age_after_bar_end_seconds")))
+                    except (TypeError, ValueError):
+                        pass
+                allocation_snapshot_age = max(ages) if ages else None
 
     return {
         "worker_fresh": worker_fresh,
@@ -70,6 +91,10 @@ def build_health_strip(
         "incident": incident,
         "rth_ok": rth_ok,
         "price_source": price_source,
+        "allocation_price_data_delay_class": allocation_delay_class,
+        "allocation_price_status": allocation_price_status,
+        "allocation_price_bar": allocation_snapshot_bar,
+        "allocation_price_age_seconds": allocation_snapshot_age,
         "gateway_ok": gateway_ok,
         "api_ok": api_ok,
         "gateway_health_raw": health_fields,

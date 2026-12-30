@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from math import floor
 from typing import Any, Mapping, Sequence
 
@@ -71,25 +71,39 @@ def _positions_upper(positions: Mapping[str, float]) -> dict[str, float]:
     return {str(k).upper(): float(v) for k, v in (positions or {}).items()}
 
 
+def allocation_price_policy(mode_value: str | None) -> tuple[str, timedelta]:
+    """Freshness policy for allocation decision prices by execution mode."""
+    if str(mode_value or "").strip() == "broker_paper":
+        return "paper_delayed_accepted", timedelta(minutes=30)
+    return "strict_realtime", timedelta(minutes=5)
+
+
 def broker_target_price_snapshot_details(
     broker: Any,
     symbols: Sequence[str],
     *,
     timeout_sec: float = 3.0,
     captured_at: str | None = None,
-) -> tuple[dict[str, float], dict[str, str], dict[str, str]]:
-    """Collect one dedicated positive-price snapshot plus provenance.
+    max_age: timedelta | None = None,
+    delay_policy: str | None = None,
+) -> tuple[dict[str, float], dict[str, str], dict[str, str], dict[str, Any]]:
+    """Collect one dedicated confirmed-positive-price snapshot plus provenance.
 
-    The function never mixes price sources inside one target set. It prefers a
-    complete in-memory/test price book, then a mutually timestamped completed
-    intraday historical snapshot, then complete live broker quotes. Missing
-    prices fail the whole generation attempt atomically.
+    The function never mixes price sources inside one target set. It accepts a
+    complete in-memory/test price book, or a mutually timestamped confirmed
+    one-minute intraday snapshot. There is deliberately no portfolio-mark or
+    streaming-quote fallback: delayed/unsequenced quote fields are not an
+    authoritative allocation oracle. Missing prices fail atomically.
     """
     wanted = clean_symbols(symbols)
     if not wanted:
         raise TargetGenerationError("no active allocation symbols")
     captured = captured_at or utc_now_iso()
     quote_broker = getattr(broker, "inner", broker)
+    effective_max_age = max_age or timedelta(minutes=25)
+    effective_policy = delay_policy or (
+        "paper_delayed_accepted" if effective_max_age >= timedelta(minutes=30) else "strict_or_default"
+    )
 
     price_book = getattr(quote_broker, "last_prices", None) or {}
     book_prices: dict[str, float] = {}
@@ -101,66 +115,139 @@ def broker_target_price_snapshot_details(
         if value > 0:
             book_prices[symbol] = value
     if len(book_prices) == len(wanted):
+        symbol_meta = {
+            symbol: {
+                "price_source": "broker_price_book",
+                "bar_size": "test_or_memory_snapshot",
+                "bar_start_at": captured,
+                "bar_end_at": captured,
+                "captured_at_utc": captured,
+                "confirmation_method": "explicit_price_book",
+                "age_after_bar_end_seconds": 0.0,
+                "bar_complete": True,
+                "data_delay_class": "controlled_test_or_memory",
+            }
+            for symbol in wanted
+        }
+        snapshot_meta = {
+            "price_oracle_version": 2,
+            "source": "broker_price_book",
+            "captured_at_utc": captured,
+            "common_bar_start_at": captured,
+            "confirmation_method": "explicit_price_book",
+            "data_delay_policy": effective_policy,
+            "data_delay_class": "controlled_test_or_memory",
+            "symbols": symbol_meta,
+        }
         return (
             {symbol: float(book_prices[symbol]) for symbol in wanted},
             {symbol: "broker_price_book" for symbol in wanted},
             {symbol: captured for symbol in wanted},
+            snapshot_meta,
         )
 
+    intraday_details = getattr(quote_broker, "latest_intraday_close_details", None)
     intraday = getattr(quote_broker, "latest_intraday_closes", None)
-    if callable(intraday):
+    historical: dict[str, float] = {}
+    bars: dict[str, str] = {}
+    symbol_meta: dict[str, dict[str, Any]] = {}
+    try:
+        if callable(intraday_details):
+            result = intraday_details(wanted, use_rth=True, max_age=effective_max_age)
+        elif callable(intraday):
+            result = intraday(wanted, use_rth=True, max_age=effective_max_age)
+        else:
+            result = None
+    except TypeError:
         try:
-            result = intraday(wanted, use_rth=True)
-            price_map = result[0] if len(result) >= 1 else {}
-            bar_map = result[1] if len(result) >= 2 else {}
-            historical: dict[str, float] = {}
-            bars: dict[str, str] = {}
-            for symbol in wanted:
-                try:
-                    px = float((price_map or {}).get(symbol, 0.0) or 0.0)
-                except (TypeError, ValueError):
-                    px = 0.0
-                bar_ts = str((bar_map or {}).get(symbol) or "")
-                if px > 0 and bar_ts:
-                    historical[symbol] = px
-                    bars[symbol] = bar_ts
-            if len(historical) == len(wanted):
-                return (
-                    {symbol: float(historical[symbol]) for symbol in wanted},
-                    {symbol: "broker_intraday_bar_snapshot" for symbol in wanted},
-                    {symbol: bars[symbol] for symbol in wanted},
-                )
+            result = intraday(wanted, use_rth=True) if callable(intraday) else None
         except Exception:  # noqa: BLE001
-            pass
+            result = None
+    except Exception:  # noqa: BLE001
+        result = None
 
-    live_prices: dict[str, float] = {}
-    quote = getattr(quote_broker, "get_last_price", None)
-    if callable(quote):
+    if result:
+        price_map = result[0] if len(result) >= 1 else {}
+        bar_map = result[1] if len(result) >= 2 else {}
+        meta_map = result[3] if len(result) >= 4 else {}
         for symbol in wanted:
             try:
-                value = quote(symbol, timeout_sec=timeout_sec)
-            except TypeError:
-                value = quote(symbol)
-            except Exception:  # noqa: BLE001
-                value = None
-            try:
-                px = float(value) if value is not None else 0.0
+                px = float((price_map or {}).get(symbol, 0.0) or 0.0)
             except (TypeError, ValueError):
                 px = 0.0
-            if px > 0:
-                live_prices[symbol] = px
-        if len(live_prices) == len(wanted):
-            return (
-                {symbol: float(live_prices[symbol]) for symbol in wanted},
-                {symbol: "broker_live_quote" for symbol in wanted},
-                {symbol: captured for symbol in wanted},
-            )
+            bar_ts = str((bar_map or {}).get(symbol) or "")
+            if px > 0 and bar_ts:
+                historical[symbol] = px
+                bars[symbol] = bar_ts
+                raw_meta = dict((meta_map or {}).get(symbol) or {})
+                raw_meta.setdefault("price_source", "ibkr_confirmed_minute_trade_close")
+                raw_meta.setdefault("bar_size", "1 min")
+                raw_meta.setdefault("bar_start_at", bar_ts)
+                raw_meta.setdefault("captured_at_utc", captured)
+                raw_meta.setdefault("confirmation_method", "later_bar_present")
+                raw_meta.setdefault("bar_complete", True)
+                age = raw_meta.get("age_after_bar_end_seconds")
+                try:
+                    age_f = float(age) if age is not None else None
+                except (TypeError, ValueError):
+                    age_f = None
+                if age_f is not None and age_f <= 300:
+                    raw_meta.setdefault("data_delay_class", "realtime_like")
+                elif effective_policy == "paper_delayed_accepted":
+                    raw_meta.setdefault("data_delay_class", "delayed_accepted")
+                else:
+                    raw_meta.setdefault("data_delay_class", "delayed_or_unknown")
+                symbol_meta[symbol] = raw_meta
+    common_bar_fresh = False
+    if len(historical) == len(wanted) and len(set(bars.values())) == 1:
+        common_bar = next(iter(set(bars.values())))
+        try:
+            bar_start = datetime.fromisoformat(common_bar.replace("Z", "+00:00"))
+            if bar_start.tzinfo is None:
+                bar_start = bar_start.replace(tzinfo=timezone.utc)
+            captured_dt = datetime.fromisoformat(captured.replace("Z", "+00:00"))
+            if captured_dt.tzinfo is None:
+                captured_dt = captured_dt.replace(tzinfo=timezone.utc)
+            bar_end = bar_start.astimezone(timezone.utc) + timedelta(minutes=1)
+            common_bar_fresh = bar_end >= captured_dt.astimezone(timezone.utc) - effective_max_age
+        except (TypeError, ValueError):
+            common_bar_fresh = False
+    if len(historical) == len(wanted) and len(set(bars.values())) == 1 and common_bar_fresh:
+        common_bar = next(iter(set(bars.values())))
+        ages = []
+        for meta in symbol_meta.values():
+            try:
+                ages.append(float(meta.get("age_after_bar_end_seconds")))
+            except (TypeError, ValueError):
+                pass
+        data_delay_class = next(iter(symbol_meta.values()), {}).get(
+            "data_delay_class", "delayed_or_unknown"
+        )
+        snapshot_meta = {
+            "price_oracle_version": 2,
+            "source": "ibkr_confirmed_minute_trade_close",
+            "captured_at_utc": captured,
+            "common_bar_start_at": common_bar,
+            "bar_end_at": next(iter(symbol_meta.values()), {}).get("bar_end_at"),
+            "confirmation_method": "later_bar_present",
+            "data_delay_policy": effective_policy,
+            "data_delay_class": data_delay_class,
+            "max_age_after_bar_end_seconds": effective_max_age.total_seconds(),
+            "max_observed_age_after_end_seconds": max(ages) if ages else None,
+            "symbols": symbol_meta,
+        }
+        return (
+            {symbol: float(historical[symbol]) for symbol in wanted},
+            {symbol: "ibkr_confirmed_minute_trade_close" for symbol in wanted},
+            {symbol: bars[symbol] for symbol in wanted},
+            snapshot_meta,
+        )
 
-    available = sorted(set(book_prices) | set(live_prices))
+    available = sorted(set(book_prices) | set(historical))
     missing = [symbol for symbol in wanted if symbol not in available]
     detail = ", ".join(missing or wanted)
     raise TargetGenerationError(
-        "target generation requires one complete fresh broker price snapshot; missing: " + detail
+        "target generation requires one complete confirmed minute-bar price snapshot; missing: " + detail
     )
 
 
@@ -171,7 +258,7 @@ def broker_target_price_snapshot(
     timeout_sec: float = 3.0,
 ) -> dict[str, float]:
     """Collect only the price mapping from ``broker_target_price_snapshot_details``."""
-    prices, _sources, _bar_timestamps = broker_target_price_snapshot_details(
+    prices, _sources, _bar_timestamps, _meta = broker_target_price_snapshot_details(
         broker, symbols, timeout_sec=timeout_sec
     )
     return prices
@@ -196,6 +283,7 @@ def calculate_allocation_target_set(
     usd_cad_rate: float | None = None,
     price_sources: Mapping[str, str] | None = None,
     price_bar_timestamps: Mapping[str, str] | None = None,
+    price_snapshot_meta: Mapping[str, Any] | None = None,
     created_at: str | None = None,
 ) -> tuple[dict[str, Any], BaseSharePlan]:
     """Calculate one atomic fixed-share allocation target set.
@@ -260,6 +348,9 @@ def calculate_allocation_target_set(
             "estimated_fees_usd": round(estimated_fees, 6),
             "price_source": (price_sources or {}).get(symbol),
             "price_bar_timestamp": (price_bar_timestamps or {}).get(symbol),
+            "price_metadata": dict(
+                ((price_snapshot_meta or {}).get("symbols") or {}).get(symbol) or {}
+            ),
         }
 
     signature = allocation_signature(active, budget)
@@ -293,7 +384,8 @@ def calculate_allocation_target_set(
         },
         "rounding_rule": "floor whole shares; reduce until estimated buy cost fits slot",
         "price_snapshot": {
-            "captured_at_utc": created,
+            **dict(price_snapshot_meta or {}),
+            "captured_at_utc": (price_snapshot_meta or {}).get("captured_at_utc", created),
             "source_policy": "single_execution_price_snapshot",
         },
         "drift_status": "within_budget",
@@ -479,6 +571,7 @@ def ensure_allocation_target_set(
     usd_cad_rate: float | None = None,
     price_sources: Mapping[str, str] | None = None,
     price_bar_timestamps: Mapping[str, str] | None = None,
+    price_snapshot_meta: Mapping[str, Any] | None = None,
     created_at: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Return the authoritative target set, creating or repairing state.
@@ -525,6 +618,7 @@ def ensure_allocation_target_set(
         usd_cad_rate=usd_cad_rate,
         price_sources=price_sources,
         price_bar_timestamps=price_bar_timestamps,
+        price_snapshot_meta=price_snapshot_meta,
         created_at=created_at,
     )
     apply_allocation_target_set(

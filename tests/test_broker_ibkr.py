@@ -320,6 +320,7 @@ def test_latest_hourly_closes_rth(monkeypatch) -> None:
             return [
                 SimpleNamespace(close=100.0, date=datetime(2026, 10, 7, 18, 0, tzinfo=timezone.utc)),
                 SimpleNamespace(close=101.5, date=datetime(2026, 10, 7, 19, 0, tzinfo=timezone.utc)),
+                SimpleNamespace(close=102.0, date=datetime(2026, 10, 7, 20, 0, tzinfo=timezone.utc)),
             ]
 
         def sleep(self, _seconds):
@@ -334,6 +335,106 @@ def test_latest_hourly_closes_rth(monkeypatch) -> None:
     assert prices == {"AAPL": 101.5}
     assert bars["AAPL"].startswith("2026-10-07T19:00:00")
     assert closes == {"AAPL": [100.0, 101.5]}
+
+
+def test_latest_hourly_close_details_exclude_forming_bar_and_handle_opening_half_hour(monkeypatch) -> None:
+    from datetime import datetime, timezone
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            current = cls(2026, 10, 7, 15, 20, tzinfo=timezone.utc)
+            return current.astimezone(tz) if tz else current.replace(tzinfo=None)
+
+    class _HistIB(_FakeIB):
+        def qualifyContracts(self, contract):
+            return [contract]
+
+        def reqHistoricalData(self, *args, **kwargs):
+            return [
+                SimpleNamespace(close=100.0, date=datetime(2026, 10, 7, 14, 30, tzinfo=timezone.utc)),
+                SimpleNamespace(close=101.0, date=datetime(2026, 10, 7, 15, 0, tzinfo=timezone.utc)),
+            ]
+
+        def sleep(self, _seconds):
+            return None
+
+    monkeypatch.setattr("app.broker.ibkr._stock_contract", lambda symbol: SimpleNamespace(symbol=symbol))
+    monkeypatch.setattr("app.broker.ibkr.datetime", FrozenDateTime)
+    prices, bars, closes, meta = IbkrBroker(ib=_HistIB()).latest_hourly_close_details(["AAPL"])
+    assert prices == {"AAPL": 100.0}
+    assert bars["AAPL"].startswith("2026-10-07T14:30:00")
+    assert meta["AAPL"]["bar_end_at"].startswith("2026-10-07T15:00:00")
+    assert meta["AAPL"]["confirmation_method"] == "later_bar_present"
+    assert meta["AAPL"]["bar_complete"] is True
+    assert closes == {"AAPL": [100.0]}
+
+
+def test_latest_intraday_close_details_exclude_forming_minute(monkeypatch) -> None:
+    from datetime import datetime, timezone
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            current = cls(2026, 10, 7, 14, 33, tzinfo=timezone.utc)
+            return current.astimezone(tz) if tz else current.replace(tzinfo=None)
+
+    class _MinuteIB(_FakeIB):
+        def qualifyContracts(self, contract):
+            return [contract]
+
+        def reqHistoricalData(self, *args, **kwargs):
+            assert kwargs.get("barSizeSetting") == "1 min"
+            return [
+                SimpleNamespace(close=100.0, date=datetime(2026, 10, 7, 14, 30, tzinfo=timezone.utc)),
+                SimpleNamespace(close=101.0, date=datetime(2026, 10, 7, 14, 31, tzinfo=timezone.utc)),
+                SimpleNamespace(close=102.0, date=datetime(2026, 10, 7, 14, 32, tzinfo=timezone.utc)),
+            ]
+
+        def sleep(self, _seconds):
+            return None
+
+    monkeypatch.setattr("app.broker.ibkr._stock_contract", lambda symbol: SimpleNamespace(symbol=symbol))
+    monkeypatch.setattr("app.broker.ibkr.datetime", FrozenDateTime)
+    prices, bars, closes, meta = IbkrBroker(ib=_MinuteIB()).latest_intraday_close_details(["AAPL"])
+    assert prices == {"AAPL": 101.0}
+    assert bars["AAPL"].startswith("2026-10-07T14:31:00")
+    assert meta["AAPL"]["confirmation_method"] == "later_bar_present"
+    assert meta["AAPL"]["bar_end_at"].startswith("2026-10-07T14:32:00")
+    assert closes == {"AAPL": [100.0, 101.0]}
+
+
+def test_latest_intraday_close_details_rejects_stale_feed(monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            current = cls(2026, 10, 7, 15, 30, tzinfo=timezone.utc)
+            return current.astimezone(tz) if tz else current.replace(tzinfo=None)
+
+    class _MinuteIB(_FakeIB):
+        def qualifyContracts(self, contract):
+            return [contract]
+
+        def reqHistoricalData(self, *args, **kwargs):
+            return [
+                SimpleNamespace(close=100.0, date=datetime(2026, 10, 7, 14, 30, tzinfo=timezone.utc)),
+                SimpleNamespace(close=101.0, date=datetime(2026, 10, 7, 14, 31, tzinfo=timezone.utc)),
+            ]
+
+        def sleep(self, _seconds):
+            return None
+
+    monkeypatch.setattr("app.broker.ibkr._stock_contract", lambda symbol: SimpleNamespace(symbol=symbol))
+    monkeypatch.setattr("app.broker.ibkr.datetime", FrozenDateTime)
+    prices, bars, closes, meta = IbkrBroker(ib=_MinuteIB()).latest_intraday_close_details(
+        ["AAPL"], max_age=timedelta(minutes=5)
+    )
+    assert prices == {}
+    assert bars == {}
+    assert meta == {}
+    assert closes == {"AAPL": [100.0]}
 
 
 def test_latest_hourly_closes_keeps_history_but_rejects_previous_session(monkeypatch) -> None:

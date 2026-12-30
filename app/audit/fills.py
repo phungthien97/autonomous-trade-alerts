@@ -17,6 +17,7 @@ def record_broker_order(
     source: str | None = None,
     sleeve: str | None = None,
     estimated_fees: float | None = None,
+    price_metadata: dict | None = None,
 ) -> None:
     if source is None:
         account_id = audit._account_id()
@@ -41,6 +42,17 @@ def record_broker_order(
         "estimated_fees": estimated_fees,
         "cancellation_reason": getattr(result, "cancellation_reason", None),
     }
+    meta = dict(price_metadata or {})
+    if meta:
+        common.update({
+            "price_source": meta.get("price_source"),
+            "price_bar_ts": meta.get("bar_start_at"),
+            "price_bar_end": meta.get("bar_end_at"),
+            "price_captured_at": meta.get("captured_at_utc"),
+            "price_age_after_end_seconds": meta.get("age_after_bar_end_seconds"),
+            "price_confirmation": meta.get("confirmation_method"),
+            "price_data_delay_class": meta.get("data_delay_class"),
+        })
     audit.append("order_submitted", common)
     status = str(getattr(result, "status", "unknown"))
     if status in {"filled", "partial"}:

@@ -311,24 +311,61 @@ class IbkrBroker:
                 self.ib.cancelOrder(trade.order)
                 return
 
-    def latest_hourly_closes(
+    @staticmethod
+    def _parse_bar_start(stamp) -> datetime | None:
+        if isinstance(stamp, datetime):
+            parsed = stamp
+        else:
+            raw = str(stamp).strip()
+            try:
+                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    @staticmethod
+    def _bar_end_from_sequence(
+        entries: list[tuple[object, datetime]],
+        start: datetime,
+        *,
+        default_delta: timedelta,
+    ) -> datetime:
+        """Infer bar end from the next same-session bar start when possible."""
+        et = ZoneInfo("America/New_York")
+        session_date = start.astimezone(et).date()
+        later = [
+            other for _item, other in entries
+            if other > start and other.astimezone(et).date() == session_date
+        ]
+        if later:
+            return min(later)
+        return start + default_delta
+
+    def latest_hourly_close_details(
         self,
         symbols: list[str],
         *,
         use_rth: bool = True,
         duration: str = "5 D",
-    ) -> tuple[dict[str, float], dict[str, str], dict[str, list[float]]]:
-        """Latest TRADES hourly bar close per symbol (RTH by default — R6).
+    ) -> tuple[dict[str, float], dict[str, str], dict[str, list[float]], dict[str, dict]]:
+        """Latest confirmed-complete TRADES hourly close per symbol.
 
-        Uses complimentary IBKR US historical data when entitled. Returns
-        ({symbol: close}, {symbol: bar_ts_iso}, {symbol: close_series}).
-        Missing symbols are omitted. ``close_series`` feeds the seeded bounce entry check.
+        IBKR includes the still-forming current hourly bar in historical
+        responses. Wall-clock completion is not sufficient when the feed itself
+        is delayed, so a current-session bar is eligible only after a later bar
+        appears in the feed. Bars from prior sessions are already historical.
+        Returns ``(prices, bar_starts, close_series, metadata)``.
         """
         prices: dict[str, float] = {}
         bars: dict[str, str] = {}
         closes: dict[str, list[float]] = {}
+        meta: dict[str, dict] = {}
         now_utc = datetime.now(timezone.utc)
-        today_et = now_utc.astimezone(ZoneInfo("America/New_York")).date()
+        captured_at = now_utc.isoformat()
+        et = ZoneInfo("America/New_York")
+        today_et = now_utc.astimezone(et).date()
         for symbol in symbols:
             contract = _stock_contract(symbol)
             qualified = self.ib.qualifyContracts(contract)
@@ -346,42 +383,70 @@ class IbkrBroker:
             )
             if hasattr(self.ib, "sleep"):
                 self.ib.sleep(0.5)
-            if not hist:
+            entries: list[tuple[object, datetime]] = []
+            for item in hist or []:
+                parsed = self._parse_bar_start(getattr(item, "date", None))
+                if parsed is not None:
+                    entries.append((item, parsed))
+            if not entries:
                 continue
-            # IBKR timestamps identify the start of each one-hour bar. Never
-            # feed the still-forming final bar to a five-minute strategy cycle.
-            complete = []
-            for item in hist:
-                stamp = item.date
-                if isinstance(stamp, datetime):
-                    parsed = stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
-                else:
-                    raw = str(stamp).strip()
-                    try:
-                        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                    except ValueError:
-                        continue
-                    parsed = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
-                if parsed + timedelta(hours=1) <= now_utc:
+            latest_feed_start = max(start for _item, start in entries)
+            complete: list[tuple[object, datetime]] = []
+            for item, parsed in entries:
+                session_date = parsed.astimezone(et).date()
+                confirmed = session_date < today_et or latest_feed_start > parsed
+                if confirmed:
                     complete.append((item, parsed))
             if not complete:
                 continue
             series = [float(item.close) for item, _ in complete]
-            closes[symbol] = series
+            key = str(symbol).upper()
+            closes[key] = series
             # Completed history remains available for lookback calculations,
-            # but order decisions require a completed bar from this session.
+            # but order decisions require a confirmed bar from this session.
             current_session = [
                 (item, start) for item, start in complete
-                if start.astimezone(ZoneInfo("America/New_York")).date() == today_et
+                if start.astimezone(et).date() == today_et
             ]
             if not current_session:
                 continue
             last, last_start = current_session[-1]
-            prices[symbol] = float(last.close)
-            bars[symbol] = last_start.isoformat()
+            last_end = self._bar_end_from_sequence(
+                entries,
+                last_start,
+                default_delta=timedelta(hours=1),
+            )
+            age_after_end = max(0.0, (now_utc - last_end).total_seconds())
+            prices[key] = float(last.close)
+            bars[key] = last_start.isoformat()
+            meta[key] = {
+                "price_source": "ibkr_confirmed_hourly_trade_close",
+                "bar_size": "1 hour",
+                "bar_start_at": last_start.isoformat(),
+                "bar_end_at": last_end.isoformat(),
+                "captured_at_utc": captured_at,
+                "confirmation_method": "later_bar_present",
+                "age_after_bar_end_seconds": age_after_end,
+                "bar_complete": True,
+            }
+        return prices, bars, closes, meta
+
+    def latest_hourly_closes(
+        self,
+        symbols: list[str],
+        *,
+        use_rth: bool = True,
+        duration: str = "5 D",
+    ) -> tuple[dict[str, float], dict[str, str], dict[str, list[float]]]:
+        """Backward-compatible wrapper for ``latest_hourly_close_details``."""
+        prices, bars, closes, _meta = self.latest_hourly_close_details(
+            symbols,
+            use_rth=use_rth,
+            duration=duration,
+        )
         return prices, bars, closes
 
-    def latest_intraday_closes(
+    def latest_intraday_close_details(
         self,
         symbols: list[str],
         *,
@@ -389,13 +454,13 @@ class IbkrBroker:
         duration: str = "2 D",
         bar_size: str = "1 min",
         max_age: timedelta = timedelta(minutes=25),
-    ) -> tuple[dict[str, float], dict[str, str], dict[str, list[float]]]:
-        """Latest mutually timestamped completed intraday closes per symbol.
+    ) -> tuple[dict[str, float], dict[str, str], dict[str, list[float]], dict[str, dict]]:
+        """Latest mutually timestamped confirmed intraday closes per symbol.
 
-        This is used for allocation-target conversion when real-time market data
-        is unavailable. Unlike the hourly decision book, it only returns prices
-        when every requested symbol has a completed bar at the same bar start in
-        the current regular-hours session.
+        The newest visible intraday bar can still be forming, especially when
+        Paper data is delayed. A bar is therefore eligible only when a later
+        bar exists for the same symbol. The newest common confirmed timestamp
+        must also satisfy ``max_age``, measured from bar end to wall-clock now.
         """
         try:
             bar_delta = timedelta(minutes=1) if bar_size == "1 min" else timedelta(hours=1)
@@ -404,7 +469,9 @@ class IbkrBroker:
         series_by_symbol: dict[str, dict[datetime, float]] = {}
         closes: dict[str, list[float]] = {}
         now_utc = datetime.now(timezone.utc)
-        today_et = now_utc.astimezone(ZoneInfo("America/New_York")).date()
+        captured_at = now_utc.isoformat()
+        et = ZoneInfo("America/New_York")
+        today_et = now_utc.astimezone(et).date()
         for symbol in symbols:
             contract = _stock_contract(symbol)
             qualified = self.ib.qualifyContracts(contract)
@@ -423,21 +490,11 @@ class IbkrBroker:
             if hasattr(self.ib, "sleep"):
                 self.ib.sleep(0.25)
             rows: dict[datetime, float] = {}
-            ordered_closes: list[float] = []
             for item in hist or []:
-                stamp = item.date
-                if isinstance(stamp, datetime):
-                    parsed = stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
-                else:
-                    raw = str(stamp).strip()
-                    try:
-                        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                    except ValueError:
-                        continue
-                    parsed = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
-                if parsed + bar_delta > now_utc:
+                parsed = self._parse_bar_start(getattr(item, "date", None))
+                if parsed is None:
                     continue
-                if parsed.astimezone(ZoneInfo("America/New_York")).date() != today_et:
+                if parsed.astimezone(et).date() != today_et:
                     continue
                 try:
                     close = float(item.close)
@@ -445,23 +502,63 @@ class IbkrBroker:
                     continue
                 if close > 0:
                     rows[parsed] = close
-                    ordered_closes.append(close)
             if rows:
-                series_by_symbol[str(symbol).upper()] = rows
-                closes[str(symbol).upper()] = ordered_closes
+                latest_visible = max(rows)
+                confirmed = {
+                    start: close for start, close in rows.items()
+                    if start < latest_visible
+                }
+                key = str(symbol).upper()
+                series_by_symbol[key] = confirmed
+                closes[key] = [close for _start, close in sorted(confirmed.items())]
         wanted = [str(symbol).upper() for symbol in symbols]
         if not wanted or any(symbol not in series_by_symbol for symbol in wanted):
-            return {}, {}, closes
+            return {}, {}, closes, {}
         common = set(series_by_symbol[wanted[0]])
         for symbol in wanted[1:]:
             common &= set(series_by_symbol[symbol])
         if not common:
-            return {}, {}, closes
+            return {}, {}, closes, {}
         latest = max(common)
-        if latest + bar_delta < now_utc - max_age:
-            return {}, {}, closes
+        bar_end = latest + bar_delta
+        if bar_end < now_utc - max_age:
+            return {}, {}, closes, {}
         prices = {symbol: series_by_symbol[symbol][latest] for symbol in wanted}
         bars = {symbol: latest.isoformat() for symbol in wanted}
+        age_after_end = max(0.0, (now_utc - bar_end).total_seconds())
+        meta = {
+            symbol: {
+                "price_source": "ibkr_confirmed_minute_trade_close",
+                "bar_size": bar_size,
+                "bar_start_at": latest.isoformat(),
+                "bar_end_at": bar_end.isoformat(),
+                "captured_at_utc": captured_at,
+                "confirmation_method": "later_bar_present",
+                "age_after_bar_end_seconds": age_after_end,
+                "max_age_after_bar_end_seconds": max_age.total_seconds(),
+                "bar_complete": True,
+            }
+            for symbol in wanted
+        }
+        return prices, bars, closes, meta
+
+    def latest_intraday_closes(
+        self,
+        symbols: list[str],
+        *,
+        use_rth: bool = True,
+        duration: str = "2 D",
+        bar_size: str = "1 min",
+        max_age: timedelta = timedelta(minutes=25),
+    ) -> tuple[dict[str, float], dict[str, str], dict[str, list[float]]]:
+        """Backward-compatible wrapper for ``latest_intraday_close_details``."""
+        prices, bars, closes, _meta = self.latest_intraday_close_details(
+            symbols,
+            use_rth=use_rth,
+            duration=duration,
+            bar_size=bar_size,
+            max_age=max_age,
+        )
         return prices, bars, closes
 
     def historical_hourly_closes(

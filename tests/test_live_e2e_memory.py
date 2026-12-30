@@ -47,3 +47,53 @@ def test_memory_buy_sell_idempotent(tmp_path) -> None:
     assert broker.get_account_snapshot().cash_usd == cash_after
     run_live_once(paths, broker, risk, audit, t2, {"AAA": 102.0}, {"AAA": "2026-09-23T14:00:00+00:00"})
     assert broker.get_account_snapshot().cash_usd == cash_after
+
+
+def test_signal_and_order_audit_record_distinct_hourly_and_allocation_provenance(tmp_path) -> None:
+    paths = LivePaths(project_root=tmp_path)
+    paths.state_dir.mkdir(parents=True)
+    save_live_config(
+        paths.config_path,
+        LiveConfig(
+            mode=TradingMode.broker_paper,
+            symbols=["AAA"],
+            total_cash=1000.0,
+            assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
+        ),
+    )
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+    risk = RiskController(paths.risk_path)
+    audit = AuditLog(paths.audit_log_path)
+    t1 = datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 9, 23, 15, 0, tzinfo=timezone.utc)
+    run_live_once(paths, broker, risk, audit, t1, {"AAA": 100.0}, {"AAA": "hour-1"})
+    hourly_meta = {
+        "AAA": {
+            "price_source": "ibkr_confirmed_hourly_trade_close",
+            "bar_start_at": "hour-2",
+            "bar_end_at": "hour-2-end",
+            "captured_at_utc": t2.isoformat(),
+            "confirmation_method": "later_bar_present",
+            "age_after_bar_end_seconds": 60.0,
+            "bar_complete": True,
+            "data_delay_class": "realtime_like",
+        }
+    }
+    run_live_once(
+        paths, broker, risk, audit, t2, {"AAA": 102.0}, {"AAA": "hour-2"},
+        price_meta_by_symbol=hourly_meta,
+    )
+
+    decision = next(
+        row for row in audit.read_all()
+        if row["event_type"] == "signal_decision" and row["payload"].get("side") == "BUY"
+    )
+    payload = decision["payload"]
+    assert payload["bar_complete"] is True
+    assert payload["price_source"] == "ibkr_confirmed_hourly_trade_close"
+    assert payload["price_confirmation"] == "later_bar_present"
+    assert payload["order_reference_source"] == "broker_price_book"
+
+    fill = next(row for row in audit.read_all() if row["event_type"] == "fill")
+    assert fill["payload"]["price_source"] == "broker_price_book"
+    assert fill["payload"]["price_data_delay_class"] == "controlled_test_or_memory"

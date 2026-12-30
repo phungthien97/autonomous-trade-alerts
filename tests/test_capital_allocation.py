@@ -1339,7 +1339,7 @@ def test_hard_budget_drift_blocks_then_explicit_approval_allows_allocation(tmp_p
     assert third["allocation_target_set"]["drift_status"] == "approved_over_budget"
 
 
-def test_first_target_execution_uses_generation_snapshot_not_mixed_execution_prices(tmp_path, monkeypatch) -> None:
+def test_first_target_execution_uses_generation_snapshot_not_mixed_execution_prices(tmp_path) -> None:
     """A newly created target set must not instantly drift because held and flat
     symbols came from different execution price sources."""
 
@@ -1347,13 +1347,6 @@ def test_first_target_execution_uses_generation_snapshot_not_mixed_execution_pri
     schedule_allocation(paths, amount=500.0, currency="USD")
     broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0}, fractional=False)
 
-    def mixed_prices(_broker, symbols):
-        return (
-            {str(symbol).upper(): 200.0 for symbol in symbols},
-            {str(symbol).upper(): "mixed_execution_source" for symbol in symbols},
-        )
-
-    monkeypatch.setattr("app.live.control._broker_prices_with_sources", mixed_prices)
     result = execute_scheduled_allocation(
         broker,
         paths=paths,
@@ -1442,3 +1435,49 @@ def test_worker_can_execute_capital_allocation_without_completed_hourly_prices(t
     state = json.loads(paths.state_path.read_text(encoding="utf-8"))
     assert isinstance(state.get("allocation_target_set"), dict)
     assert broker.orders
+
+
+def test_manual_rebalance_fails_closed_instead_of_state_price_fallback(tmp_path) -> None:
+    from app.live.control import execute_rebalance_to_equal
+
+    paths = _paths(tmp_path)
+    paths.state_path.write_text(json.dumps({
+        "assets": {"AAA": {"shares": 1.0, "last_price": 100.0}},
+    }), encoding="utf-8")
+    broker = InMemoryBroker(1000.0, positions={"AAA": 1.0}, last_prices={})
+
+    result = execute_rebalance_to_equal(
+        broker,
+        symbols=["AAA"],
+        budget_usd=500.0,
+        dry_run=True,
+        paths=paths,
+        pause_worker=False,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+    )
+
+    assert result["target_generation_pending"] is True
+    assert not broker.orders
+
+
+def test_reduce_fails_closed_instead_of_state_price_fallback(tmp_path) -> None:
+    from app.live.control import execute_reduce_to_budget
+
+    paths = _paths(tmp_path)
+    paths.state_path.write_text(json.dumps({
+        "assets": {"AAA": {"shares": 5.0, "last_price": 100.0}},
+    }), encoding="utf-8")
+    broker = InMemoryBroker(0.0, positions={"AAA": 5.0}, last_prices={})
+
+    result = execute_reduce_to_budget(
+        broker,
+        budget_usd=0.0,
+        dry_run=True,
+        paths=paths,
+        pause_worker=False,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+    )
+
+    assert result["target_generation_pending"] is True
+    assert result["sells"] == []
+    assert not broker.orders
