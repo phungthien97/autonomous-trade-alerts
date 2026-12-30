@@ -15,6 +15,7 @@ ssh-key-*.key
 ssh-key-*.key.pub
 *.pem
 .pytest_cache/
+.codex-pytest-*/
 deploy/ibgateway/gw-login-debug*.png
 state_live/alert_cooldown.json
 state_live/audit/

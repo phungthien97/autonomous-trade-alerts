@@ -31,12 +31,15 @@ def test_environment_and_worker_mode_must_match(tmp_path):
 
 
 def test_paper_worker_cli_stamps_deployment_root_before_price_fetch(tmp_path, monkeypatch):
+    import app.paths as paths_module
     from app import live_worker
 
     monkeypatch.setattr(live_worker, "ROOT", tmp_path)
+    monkeypatch.setattr(paths_module, "ROOT", tmp_path)
     monkeypatch.setenv("BOT_DEPLOYMENT", "paper")
     monkeypatch.setenv("BOT_STATE_ROOT", str(tmp_path))
     monkeypatch.setattr(live_worker, "_latest_prices", lambda *_args, **_kwargs: ({}, {}, {}, "test"))
 
     assert live_worker.main(["--mode", "broker_paper", "--broker", "memory"]) == 1
     assert configured_deployment(tmp_path) == "paper"
+    assert (tmp_path / "state_live" / "outage.json").is_file()
