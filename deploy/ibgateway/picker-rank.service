@@ -2,8 +2,9 @@
 Description=S&P 500 picker weekend ranking
 After=ibgateway.service network.target
 Wants=ibgateway.service
-# Cap automatic unit restarts if the process keeps exiting non-zero.
-StartLimitIntervalSec=2h
+# Systemd counts successful timer starts toward this limit too. The timer
+# normally starts twice per 30 minutes, leaving room for three failure restarts.
+StartLimitIntervalSec=30min
 StartLimitBurst=5
 
 [Service]

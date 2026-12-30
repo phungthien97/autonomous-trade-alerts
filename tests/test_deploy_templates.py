@@ -61,3 +61,9 @@ def test_deployment_record_writer(tmp_path) -> None:
     assert payload["previous_commit"] == "old"
     assert payload["commit"] == "new"
     assert json.loads((tmp_path / "deployments" / "last-successful.json").read_text(encoding="utf-8")) == payload
+
+
+def test_picker_rate_limit_leaves_room_for_timer_starts() -> None:
+    unit = (DEPLOY / "picker-rank.service").read_text(encoding="utf-8")
+    assert "StartLimitIntervalSec=30min" in unit
+    assert "StartLimitBurst=5" in unit

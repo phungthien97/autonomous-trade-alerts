@@ -35,7 +35,7 @@ Priority meanings:
 | 3 | P0 | Done | First-entry protection initialization | Fixed for future fills; FTNT/PANW repaired. |
 | 4 | P1 | In progress | Allocation first-entry vs top-up bounce logic | Live first-entry path verified; a real top-up deficit has not yet occurred for final validation. |
 | 5 | P1 | Done | Capital-plan order counting/cap semantics | Live allocation orders now share the daily counter/cap. |
-| 6 | P1 | Open | Remote deployment not reproducible from git | Still hot-deploying targeted files; no clean remote baseline yet. |
+| 6 | P1 | Done | Remote deployment not reproducible from git | Split source/state/secrets layout deployed from clean git; exact-commit rollback tested. |
 | 7 | P1 | Open | Strategy economics/whipsaw losses | Requires separate economic validation before real money. |
 | 8 | P1 | Done | Dollar targets conflict with share targets | Fixed-share 800k CAD Paper allocation completed with aligned targets. |
 | 9 | P1 | Done | Mixed allocation price-source freshness | Confirmed hourly/minute oracles are separated; Paper delayed minute data is explicit and slippage is excluded. |
@@ -44,7 +44,7 @@ Priority meanings:
 | 12 | P2 | Open | Misleading currency/equity labels | Not yet fixed. |
 | 13 | P2 | Open | Audit/event noise and misleading semantics | Capital-plan rows are clearer now, but noise/coalescing/causality remain open. |
 | 14 | P2 | Open | IBC auto-accepts incoming API dialogs | Optional hardening; needs approved Gateway restart. |
-| 15 | P3 | Open | CRLF deployment scripts | Not yet fixed. |
+| 15 | P3 | Done | CRLF deployment scripts | LF is enforced and Linux deployment/status/health tooling is validated. |
 | 16 | P3 | Open | Large picker artifacts/no retention control | Not yet fixed. |
 
 Keep this table synchronized whenever a numbered item changes state.
@@ -525,7 +525,7 @@ Keep this table synchronized whenever a numbered item changes state.
 
 ---
 
-- [ ] **6. P1 — Remote deployment is not reproducible from git**
+- [x] **6. P1 — Remote deployment is not reproducible from git**
 
   **Problem statement.** The remote host is checked out at an old October commit
   but is running a heavily modified working tree. Core modules are untracked or
@@ -558,6 +558,66 @@ Keep this table synchronized whenever a numbered item changes state.
     versioned release artifact.
   - Local tests correspond to the deployed code.
   - Rollback instructions are documented and tested.
+
+
+  **Resolution - 2026-12-30.**
+
+  - The corrected pre-migration comparison found no hidden semantic application
+    hotfix: after CR/LF normalization, operational `app/`, `deploy/`, `docs/`,
+    `scripts/`, and `tests/` files matched current `main`. The genuine problem
+    was the contaminated mixed layout, not missing source-code changes.
+  - The VPS was migrated to a split layout. GitHub is the source of truth for
+    software; the VPS is the source of truth for runtime state and secrets.
+    `/opt/autonomous-trade-alerts` is now a disposable clean checkout.
+  - Active runtime state is under `/var/lib/autonomous-trade-alerts/paper`;
+    secrets/configuration are in `/etc/autonomous-trade-alerts/paper.env` with
+    `root:ubuntu` `0640` permissions; dependencies are in the external virtual
+    environment `/opt/autonomous-trade-alerts-venv`.
+  - Pre-migration backup: `/home/ubuntu/autonomous-trade-backups/item6-layout-20261230T215249Z`.
+  - `requirements.lock` now pins the known-good dependency set. Post-migration
+    `pip freeze` and the sorted lock file produced the same SHA-256 manifest.
+  - `.gitattributes` and a fresh Linux git checkout provide canonical LF files;
+    the deployment script also refuses CR bytes in deployment shell/systemd files.
+  - The canonical deployment command is
+    `bash /opt/autonomous-trade-alerts/deploy/ibgateway/deploy_paper.sh [git-ref]`.
+    It stops application units while leaving Gateway/Xvfb running, fetches and
+    checks out an exact commit, installs locked dependencies, installs systemd
+    units and Gateway helpers, runs the VPS test suite, restarts services,
+    validates service/port/dashboard/layout/git state, and writes deployment
+    records under the state root.
+  - The first two post-migration deployment attempts exposed a final
+    bookkeeping bug after services had already passed validation. It was fixed
+    and covered by tests in `120d420` and `247268f`; this was precisely the
+    kind of deployment-only defect the new repeatable process is intended to
+    expose safely.
+  - Validation deployment `b3a9b2b` completed with 519 VPS tests passing.
+    `/opt/autonomous-trade-alerts` reported exactly that commit and zero
+    `git status --porcelain` lines. No `.env`, account registry, account state,
+    backup tree, or ad hoc runtime artifact remained in the source checkout.
+  - Runtime continuity was preserved: positions remained `FTNT 522`,
+    `PANW 210`, and `ACN 483`; SN/CRWD remained flat; open orders remained 0;
+    the order count remained 7 with the same per-symbol counts; the allocation
+    target-set id remained `03bc077f79fc4498adf4b0640aeec13d`; account-scoped
+    state was readable from the new state root.
+  - Worker, picker, dashboard, Gateway, firewall, Xvfb, and timers were active.
+    Dashboard localhost HTTP validation returned 200. A post-migration worker
+    cycle completed successfully outside market hours without new orders.
+  - Validation also exposed a pre-existing picker systemd rate-limit design bug:
+    successful 15-minute timer starts counted toward `StartLimitBurst=5` in a
+    two-hour interval, intermittently suppressing picker checks. The unit now
+    uses a 30-minute window so normal timer starts leave room for failure
+    restarts, with regression coverage.
+  - `deploy/ibgateway/status.sh` exited 0 and correctly reported the commit,
+    state root, deployment record, account state, positions, and latest worker
+    cycle. The Windows `check_bot.ps1` path now invokes the repaired script.
+  - Exact-commit rollback was tested between post-migration commits:
+    `b3a9b2b -> 247268f -> b3a9b2b`. Both directions completed successfully,
+    ran 519 tests, restarted services, wrote deployment records, and left a
+    clean checkout. Pre-migration commits are intentionally unsupported normal
+    rollback targets because they encode the old mixed-layout paths.
+  - Gateway/IBC host installation remains outside application deployment; this
+    item does not claim a full bare-metal host rebuild. Host-bootstrap pinning
+    can be improved separately if needed.
 
 ---
 
@@ -986,7 +1046,7 @@ Keep this table synchronized whenever a numbered item changes state.
 
 ---
 
-- [ ] **15. P3 — Deployment shell scripts have CRLF line endings and some tools are broken**
+- [x] **15. P3 — Deployment shell scripts have CRLF line endings and some tools are broken**
 
   **Problem statement.** Deployment shell scripts in the repo and on the remote
   host use CRLF line endings. `status.sh` fails with shell syntax errors when
@@ -1011,6 +1071,27 @@ Keep this table synchronized whenever a numbered item changes state.
 
   - `status.sh` and health/deploy scripts run on Linux without CRLF errors.
   - Git no longer shows line-ending-only churn for these files.
+
+
+  **Resolution - 2026-12-30.**
+
+  - `.gitattributes` now enforces LF for Python, shell, systemd, markdown,
+    lock, and other Linux deployment text files while preserving CRLF only for
+    Windows `.bat`/`.ps1` files.
+  - The contaminated Windows-copied remote checkout was replaced with a fresh
+    Linux git checkout, so deployed files are canonical LF rather than
+    line-ending-converted copies.
+  - Deployment validation scans deployment shell/systemd/helper files and fails
+    if any CR byte is present.
+  - Post-migration inspection found zero CR bytes in remote
+    `deploy/ibgateway/*.sh`, installed worker units, `/home/ubuntu/ibc/gateway-health.sh`,
+    and `/usr/local/sbin/ibgateway-api-firewall`.
+  - `bash /opt/autonomous-trade-alerts/deploy/ibgateway/status.sh` exited 0 and
+    produced the full service/deployment/account status report. A manual
+    `gateway-health.sh` run also exited 0 with `status=OK` and did not restart
+    the healthy Gateway.
+  - The clean checkout reports zero `git status --porcelain` lines, so there is
+    no line-ending-only churn on the deployed host.
 
 ---
 
