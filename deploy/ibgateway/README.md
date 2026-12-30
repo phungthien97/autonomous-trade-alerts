@@ -91,6 +91,29 @@ The script defaults to a dry run without `--execute`. It stops app timers, snaps
 
 This is a one-time host migration. Normal deployments afterwards use only `deploy_paper.sh`.
 
+## Item-#7 measured baseline reset
+
+The item-#7 baseline uses a clean virtual $10,000 whole-share Paper wallet. The reset is an explicit operational action, not part of normal deployment, because it flattens current bot positions and rewrites mutable experiment state after archiving it.
+
+Preferred execution shortly before regular-market open:
+
+```bash
+set -a
+. /etc/autonomous-trade-alerts/paper.env
+set +a
+cd /opt/autonomous-trade-alerts
+sudo systemd-run --unit=item7-baseline-reset --collect   --working-directory=/opt/autonomous-trade-alerts   --setenv=BOT_DEPLOYMENT=paper   --setenv=BOT_STATE_ROOT=/var/lib/autonomous-trade-alerts/paper   /opt/autonomous-trade-alerts-venv/bin/python   scripts/reset_item7_baseline.py   --state-root /var/lib/autonomous-trade-alerts/paper   --account-id DUR235447   --capital-usd 10000   --wait-for-rth   --execute
+```
+
+The script stops `live-worker.timer` before waiting for regular hours, flattens only scoped bot-book positions, archives the pre-reset state and post-flatten audit under `/var/lib/autonomous-trade-alerts/paper/backups/`, writes clean baseline metadata/state, and restarts the worker timer only after a successful reset. If it fails, it intentionally leaves the worker timer stopped for manual inspection.
+
+Monitor with:
+
+```bash
+journalctl -u item7-baseline-reset.service -f
+bash /opt/autonomous-trade-alerts/deploy/ibgateway/status.sh
+```
+
 ## Gateway API firewall
 
 The Gateway API listener can bind all interfaces even though workers normally connect through localhost. Use [`ibgateway-api-firewall.sh`](ibgateway-api-firewall.sh) and [`ibgateway-api-firewall.service`](ibgateway-api-firewall.service) to block TCP access to the Paper API port on the public interface. The rule is intentionally scoped to the public interface only; localhost and `tailscale0` remain available.
