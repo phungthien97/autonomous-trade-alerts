@@ -341,3 +341,21 @@ def test_worker_waits_for_regular_hours_before_generating_targets(tmp_path) -> N
     state = json.loads(paths.state_path.read_text(encoding="utf-8"))
     assert isinstance(state.get("allocation_target_set"), dict)
     assert "allocation_target_error" not in state
+
+
+def test_broker_target_price_snapshot_falls_back_to_common_intraday_bar() -> None:
+    from app.live.allocation_targets import broker_target_price_snapshot
+
+    class HistoricalOnlyBroker:
+        def get_last_price(self, symbol: str, *, timeout_sec: float = 3.0):
+            return None
+
+        def latest_intraday_closes(self, symbols, use_rth=True):
+            return (
+                {symbol: 100.0 + index for index, symbol in enumerate(symbols)},
+                {symbol: "2026-09-23T14:01:00+00:00" for symbol in symbols},
+                {},
+            )
+
+    prices = broker_target_price_snapshot(HistoricalOnlyBroker(), ["AAA", "BBB"])
+    assert prices == {"AAA": 100.0, "BBB": 101.0}

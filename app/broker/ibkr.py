@@ -381,6 +381,86 @@ class IbkrBroker:
             bars[symbol] = last_start.isoformat()
         return prices, bars, closes
 
+    def latest_intraday_closes(
+        self,
+        symbols: list[str],
+        *,
+        use_rth: bool = True,
+        duration: str = "2 D",
+        bar_size: str = "1 min",
+    ) -> tuple[dict[str, float], dict[str, str], dict[str, list[float]]]:
+        """Latest mutually timestamped completed intraday closes per symbol.
+
+        This is used for allocation-target conversion when real-time market data
+        is unavailable. Unlike the hourly decision book, it only returns prices
+        when every requested symbol has a completed bar at the same bar start in
+        the current regular-hours session.
+        """
+        try:
+            bar_delta = timedelta(minutes=1) if bar_size == "1 min" else timedelta(hours=1)
+        except Exception:  # noqa: BLE001
+            bar_delta = timedelta(minutes=1)
+        series_by_symbol: dict[str, dict[datetime, float]] = {}
+        closes: dict[str, list[float]] = {}
+        now_utc = datetime.now(timezone.utc)
+        today_et = now_utc.astimezone(ZoneInfo("America/New_York")).date()
+        for symbol in symbols:
+            contract = _stock_contract(symbol)
+            qualified = self.ib.qualifyContracts(contract)
+            if not qualified:
+                continue
+            hist = self.ib.reqHistoricalData(
+                qualified[0],
+                endDateTime="",
+                durationStr=duration,
+                barSizeSetting=bar_size,
+                whatToShow="TRADES",
+                useRTH=use_rth,
+                formatDate=2,
+                keepUpToDate=False,
+            )
+            if hasattr(self.ib, "sleep"):
+                self.ib.sleep(0.25)
+            rows: dict[datetime, float] = {}
+            ordered_closes: list[float] = []
+            for item in hist or []:
+                stamp = item.date
+                if isinstance(stamp, datetime):
+                    parsed = stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
+                else:
+                    raw = str(stamp).strip()
+                    try:
+                        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                    except ValueError:
+                        continue
+                    parsed = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+                if parsed + bar_delta > now_utc:
+                    continue
+                if parsed.astimezone(ZoneInfo("America/New_York")).date() != today_et:
+                    continue
+                try:
+                    close = float(item.close)
+                except (TypeError, ValueError):
+                    continue
+                if close > 0:
+                    rows[parsed] = close
+                    ordered_closes.append(close)
+            if rows:
+                series_by_symbol[str(symbol).upper()] = rows
+                closes[str(symbol).upper()] = ordered_closes
+        wanted = [str(symbol).upper() for symbol in symbols]
+        if not wanted or any(symbol not in series_by_symbol for symbol in wanted):
+            return {}, {}, closes
+        common = set(series_by_symbol[wanted[0]])
+        for symbol in wanted[1:]:
+            common &= set(series_by_symbol[symbol])
+        if not common:
+            return {}, {}, closes
+        latest = max(common)
+        prices = {symbol: series_by_symbol[symbol][latest] for symbol in wanted}
+        bars = {symbol: latest.isoformat() for symbol in wanted}
+        return prices, bars, closes
+
     def historical_hourly_closes(
         self,
         symbol: str,

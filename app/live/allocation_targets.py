@@ -79,28 +79,32 @@ def broker_target_price_snapshot(
 ) -> dict[str, float]:
     """Collect one dedicated positive-price snapshot for target generation.
 
-    In-memory/test brokers expose an already-consistent ``last_prices`` book.
-    Real brokers are queried through ``get_last_price`` for every symbol in the
-    same generation attempt. Missing prices fail the whole attempt rather than
-    mixing portfolio marks, hourly closes, and stale state prices.
+    The function never mixes price sources inside one target set. It prefers a
+    complete in-memory/test price book, then complete live broker quotes, then
+    a mutually timestamped completed intraday historical snapshot. Missing
+    prices fail the whole generation attempt atomically.
     """
     wanted = clean_symbols(symbols)
     if not wanted:
         raise TargetGenerationError("no active allocation symbols")
-    prices: dict[str, float] = {}
     quote_broker = getattr(broker, "inner", broker)
+
     price_book = getattr(quote_broker, "last_prices", None) or {}
+    book_prices: dict[str, float] = {}
     for symbol in wanted:
         try:
             value = float(price_book.get(symbol, 0.0) or 0.0)
         except (TypeError, ValueError):
             value = 0.0
         if value > 0:
-            prices[symbol] = value
-    missing = [symbol for symbol in wanted if symbol not in prices]
+            book_prices[symbol] = value
+    if len(book_prices) == len(wanted):
+        return {symbol: float(book_prices[symbol]) for symbol in wanted}
+
     quote = getattr(quote_broker, "get_last_price", None)
-    if missing and callable(quote):
-        for symbol in missing:
+    if callable(quote):
+        live_prices: dict[str, float] = {}
+        for symbol in wanted:
             try:
                 value = quote(symbol, timeout_sec=timeout_sec)
             except TypeError:
@@ -112,13 +116,35 @@ def broker_target_price_snapshot(
             except (TypeError, ValueError):
                 px = 0.0
             if px > 0:
-                prices[symbol] = px
-    missing = [symbol for symbol in wanted if symbol not in prices]
-    if missing:
-        raise TargetGenerationError(
-            "target generation requires fresh positive broker quotes; missing: " + ", ".join(missing)
-        )
-    return {symbol: float(prices[symbol]) for symbol in wanted}
+                live_prices[symbol] = px
+        if len(live_prices) == len(wanted):
+            return {symbol: float(live_prices[symbol]) for symbol in wanted}
+
+    intraday = getattr(quote_broker, "latest_intraday_closes", None)
+    if callable(intraday):
+        try:
+            result = intraday(wanted, use_rth=True)
+            price_map = result[0] if len(result) >= 1 else {}
+            bar_map = result[1] if len(result) >= 2 else {}
+            historical: dict[str, float] = {}
+            for symbol in wanted:
+                try:
+                    px = float((price_map or {}).get(symbol, 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    px = 0.0
+                if px > 0 and (bar_map or {}).get(symbol):
+                    historical[symbol] = px
+            if len(historical) == len(wanted):
+                return {symbol: float(historical[symbol]) for symbol in wanted}
+        except Exception:  # noqa: BLE001
+            pass
+
+    available = sorted(set(book_prices) | set(locals().get("live_prices", {}) or {}))
+    missing = [symbol for symbol in wanted if symbol not in available]
+    detail = ", ".join(missing or wanted)
+    raise TargetGenerationError(
+        "target generation requires one complete fresh broker price snapshot; missing: " + detail
+    )
 
 
 def calculate_allocation_target_set(
