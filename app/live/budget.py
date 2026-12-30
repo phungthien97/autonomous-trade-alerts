@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from math import floor
 from typing import Any, Mapping, Sequence
 
+from app.fees import default_ibkr_us_stock_schedule, estimate_equity_order_fees
+
 
 def invested_usd(
     positions: Mapping[str, float],
@@ -107,6 +109,7 @@ def reserve_underweight_longs_usd(
     positions: Mapping[str, float],
     prices: Mapping[str, float],
     exit_only_invested_usd: float = 0.0,
+    target_shares: Mapping[str, int] | None = None,
 ) -> float:
     """USD that must stay free to top underweight longs up to deployable/N.
 
@@ -132,6 +135,18 @@ def reserve_underweight_longs_usd(
             continue
         if px <= 0:
             continue
+        if target_shares is not None:
+            target_qty = max(0, int((target_shares or {}).get(sym, 0) or 0))
+            whole_held = int(floor(shares + 1e-9))
+            gap_shares = max(0, target_qty - whole_held)
+            if gap_shares > 0:
+                reserved += gap_shares * px + estimate_equity_order_fees(
+                    "BUY",
+                    gap_shares,
+                    px,
+                    default_ibkr_us_stock_schedule(),
+                )["total"]
+            continue
         gap = target - shares * px
         if gap > 1e-6:
             reserved += gap
@@ -147,8 +162,9 @@ def flat_buy_pool_usd(
     invested_usd: float,
     spendable_usd: float,
     exit_only_invested_usd: float = 0.0,
+    target_shares: Mapping[str, int] | None = None,
 ) -> float:
-    """Signal-buy pool for flats after reserving underweight long top-ups."""
+    """Signal-buy pool for flats after reserving fixed-share long top-ups."""
     raw = effective_buy_pool(
         budget_usd,
         invested_usd=invested_usd,
@@ -162,6 +178,7 @@ def flat_buy_pool_usd(
         positions=positions,
         prices=prices,
         exit_only_invested_usd=exit_only_invested_usd,
+        target_shares=target_shares,
     )
     return max(0.0, raw - reserved)
 
@@ -308,6 +325,7 @@ class RebalanceOrder:
     notional: float
     target_usd: float
     current_usd: float
+    target_shares: float | None = None
 
 
 @dataclass(frozen=True)
@@ -317,11 +335,12 @@ class RebalanceSkip:
     target_usd: float
     current_usd: float
     price: float | None = None
+    target_shares: float | None = None
 
 
 @dataclass(frozen=True)
 class RebalancePlanResult:
-    """Equal-sleeve rebalance plan (SELL overweight, BUY underweight)."""
+    """Rebalance plan toward authoritative whole-share targets."""
 
     orders: list[RebalanceOrder] = field(default_factory=list)
     skipped: list[RebalanceSkip] = field(default_factory=list)
@@ -329,6 +348,7 @@ class RebalancePlanResult:
     n_symbols: int = 0
     deployable_budget_usd: float = 0.0
     exit_only_invested_usd: float = 0.0
+    target_shares: dict[str, int] = field(default_factory=dict)
 
     @property
     def sells(self) -> list[RebalanceOrder]:
@@ -349,24 +369,16 @@ def plan_rebalance_to_equal(
     bounce_ok: Mapping[str, bool] | None = None,
     gate_reasons: Mapping[str, str] | None = None,
     exit_only_invested_usd: float = 0.0,
+    target_shares: Mapping[str, int] | None = None,
 ) -> RebalancePlanResult:
-    """Whole-share orders so each symbol targets ``deployable / N``.
+    """Plan whole-share orders toward authoritative share targets.
 
-    Deployable = ``budget_usd - exit_only_invested_usd`` so exit-only leftovers
-    (rare under hard rotate) cannot push total invested above the wallet.
-
-    - Deployable 0 → sell all listed longs; no buys.
-    - Overweight → SELL down toward target (never below 0).
-    - Underweight → BUY up toward target only when ``bounce_ok[sym]`` is True
-      (missing key treated as False — fail closed). Never buy above target.
-      A sub-one-share remaining deficit is ``zero_quantity`` completion even
-      when the bounce gate is still waiting.
-    - Total buy notional clamped to ``spendable_usd + sell proceeds``.
-    - Missing / non-positive price → skip that symbol.
-    Caller must pass non-``exit_only`` symbols only.
+    ``target_shares`` is the fixed allocation contract when supplied. Prices are
+    used only to value and gate the orders; they never retarget the number of
+    shares. Without ``target_shares`` this falls back to the legacy equal-dollar
+    calculation for compatibility with older callers.
     """
     syms = [str(s).upper() for s in symbols if str(s).strip()]
-    # Preserve order, drop dupes.
     seen: set[str] = set()
     ordered: list[str] = []
     for s in syms:
@@ -379,6 +391,11 @@ def plan_rebalance_to_equal(
         return RebalancePlanResult(exit_only_invested_usd=exit_only_inv)
 
     wallet = max(0.0, float(budget_usd))
+    fixed_targets = (
+        {str(k).upper(): max(0, int(v or 0)) for k, v in target_shares.items()}
+        if target_shares is not None
+        else None
+    )
     budget = deployable_budget_usd(wallet, exit_only_inv)
     spendable = max(0.0, float(spendable_usd))
     target = 0.0 if budget <= 1e-9 else budget / float(n)
@@ -390,6 +407,7 @@ def plan_rebalance_to_equal(
     buy_wants: list[RebalanceOrder] = []
 
     for sym in ordered:
+        target_qty: int | None = fixed_targets.get(sym) if fixed_targets is not None else None
         try:
             px = float(prices[sym])
         except (KeyError, TypeError, ValueError):
@@ -399,6 +417,7 @@ def plan_rebalance_to_equal(
                     reason="missing_price",
                     target_usd=target,
                     current_usd=0.0,
+                    target_shares=target_qty,
                 )
             )
             continue
@@ -410,12 +429,26 @@ def plan_rebalance_to_equal(
                     target_usd=target,
                     current_usd=0.0,
                     price=px,
+                    target_shares=target_qty,
                 )
             )
             continue
 
         shares = max(0.0, float(positions.get(sym, 0.0) or 0.0))
+        whole_held = int(floor(shares + 1e-9))
         current = shares * px
+
+        if fixed_targets is not None and sym not in fixed_targets and budget > 1e-9:
+            skipped.append(
+                RebalanceSkip(
+                    symbol=sym,
+                    reason="missing_target_shares",
+                    target_usd=target,
+                    current_usd=current,
+                    price=px,
+                )
+            )
+            continue
 
         if budget <= 1e-9:
             if shares >= 1:
@@ -428,10 +461,59 @@ def plan_rebalance_to_equal(
                         notional=float(floor(shares)) * px,
                         target_usd=0.0,
                         current_usd=current,
+                        target_shares=0,
                     )
                 )
             continue
 
+        if fixed_targets is not None:
+            assert target_qty is not None
+            if whole_held > target_qty:
+                sell_shares = float(whole_held - target_qty)
+                if sell_shares >= 1:
+                    sells.append(
+                        RebalanceOrder(
+                            symbol=sym,
+                            side="SELL",
+                            shares=sell_shares,
+                            price=px,
+                            notional=sell_shares * px,
+                            target_usd=target,
+                            current_usd=current,
+                            target_shares=target_qty,
+                        )
+                    )
+                continue
+
+            if whole_held < target_qty:
+                buy_shares = float(target_qty - whole_held)
+                if not gate.get(sym, False):
+                    skipped.append(
+                        RebalanceSkip(
+                            symbol=sym,
+                            reason=reasons.get(sym, "bounce_gate"),
+                            target_usd=target,
+                            current_usd=current,
+                            price=px,
+                            target_shares=target_qty,
+                        )
+                    )
+                    continue
+                buy_wants.append(
+                    RebalanceOrder(
+                        symbol=sym,
+                        side="BUY",
+                        shares=buy_shares,
+                        price=px,
+                        notional=buy_shares * px,
+                        target_usd=target,
+                        current_usd=current,
+                        target_shares=target_qty,
+                    )
+                )
+            continue
+
+        # Legacy fallback for callers that have not yet been migrated.
         if current > target + 1e-6:
             excess = current - target
             sell_shares = min(float(floor(excess / px)), float(floor(shares)))
@@ -489,7 +571,6 @@ def plan_rebalance_to_equal(
     sell_proceeds = sum(o.notional for o in sells)
     available = spendable + sell_proceeds
     buys = _clamp_buys_to_cash(buy_wants, available)
-    # Record cash-clamped drops as skips when a want became empty.
     bought_syms = {o.symbol for o in buys}
     for want in buy_wants:
         if want.symbol not in bought_syms:
@@ -500,6 +581,7 @@ def plan_rebalance_to_equal(
                     target_usd=want.target_usd,
                     current_usd=want.current_usd,
                     price=want.price,
+                    target_shares=want.target_shares,
                 )
             )
 
@@ -511,8 +593,8 @@ def plan_rebalance_to_equal(
         n_symbols=n,
         deployable_budget_usd=budget,
         exit_only_invested_usd=exit_only_inv,
+        target_shares=fixed_targets or {},
     )
-
 
 def _clamp_buys_to_cash(
     wants: Sequence[RebalanceOrder],
@@ -524,22 +606,22 @@ def _clamp_buys_to_cash(
         return []
     # Mutable working set: symbol -> shares, price, meta
     work: list[list[Any]] = [
-        [o.symbol, float(o.shares), float(o.price), float(o.target_usd), float(o.current_usd)]
+        [o.symbol, float(o.shares), float(o.price), float(o.target_usd), float(o.current_usd), o.target_shares]
         for o in wants
     ]
     while True:
-        total = sum(sh * px for _, sh, px, _, _ in work if sh >= 1)
+        total = sum(sh * px for _, sh, px, _, _, _ in work if sh >= 1)
         if total <= cash + 1e-6:
             break
         # Drop 1 share from the largest notional leg.
-        candidates = [(i, sh * px) for i, (_, sh, px, _, _) in enumerate(work) if sh >= 1]
+        candidates = [(i, sh * px) for i, (_, sh, px, _, _, _) in enumerate(work) if sh >= 1]
         if not candidates:
             break
         i, _ = max(candidates, key=lambda row: row[1])
         work[i][1] -= 1.0
 
     out: list[RebalanceOrder] = []
-    for sym, sh, px, tgt, cur in work:
+    for sym, sh, px, tgt, cur, target_qty in work:
         if sh < 1:
             continue
         out.append(
@@ -551,6 +633,7 @@ def _clamp_buys_to_cash(
                 notional=sh * px,
                 target_usd=tgt,
                 current_usd=cur,
+                target_shares=target_qty,
             )
         )
     return out

@@ -403,8 +403,8 @@ def test_capital_gate_preview_is_used_for_positions_table_text() -> None:
     }
     rows = position_rows(
         [
-            {"symbol": "AAA", "shares": 0.0, "cash": 0.0, "last_price": 100.0, "trough": 99.0},
-            {"symbol": "BBB", "shares": 1.0, "cash": 0.0, "last_price": 50.0, "peak": 55.0},
+            {"symbol": "AAA", "shares": 0.0, "cash": 0.0, "last_price": 100.0, "trough": 99.0, "base_target_shares": 2},
+            {"symbol": "BBB", "shares": 1.0, "cash": 0.0, "last_price": 50.0, "peak": 55.0, "base_target_shares": 2},
         ],
         use_account_cash=True,
         available_cash=100.0,
@@ -578,7 +578,7 @@ def test_unstarted_topup_preview_does_not_show_a_fake_trigger() -> None:
         "reasons": {"AAA": "bounce_gate"},
     }
     row = position_rows(
-        [{"symbol": "AAA", "shares": 1.0, "cash": 0.0, "last_price": 100.0, "peak": 110.0}],
+        [{"symbol": "AAA", "shares": 1.0, "cash": 0.0, "last_price": 100.0, "peak": 110.0, "base_target_shares": 2}],
         use_account_cash=True,
         available_cash=100.0,
         trading_budget_usd=300.0,

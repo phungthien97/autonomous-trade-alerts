@@ -11,6 +11,7 @@ from app.live.modes import TradingMode
 from app.live_worker import run_live_once
 from app.paths import LivePaths
 from app.risk import RiskController
+from tests.allocation_fixtures import seed_fixed_target_set
 
 
 def _worker(paths, broker, now, price, bar):
@@ -41,7 +42,13 @@ def test_extra_pool_bounce_buys_one_share_and_persists_final_position(tmp_path):
     }
     for row in rows.values():
         row["rebalance_signature"] = _signature(100)
-    paths.state_path.write_text(json.dumps({"assets": rows, "allocation_signature": _signature(100)}), encoding="utf-8")
+    state = seed_fixed_target_set(
+        {"assets": rows},
+        symbols=["AAA", "BBB", "CCC", "DDD", "EEE"],
+        budget_usd=100,
+        target_shares={"AAA": 4, "BBB": 1, "CCC": 1, "DDD": 1, "EEE": 1},
+    )
+    paths.state_path.write_text(json.dumps(state), encoding="utf-8")
     positions = {s: row["shares"] for s, row in rows.items()}
     prices = {"AAA": 5, "BBB": 18, "CCC": 18, "DDD": 18, "EEE": 18}
     broker = InMemoryBroker(8, positions=positions, last_prices=prices, fractional=False)
@@ -72,21 +79,24 @@ def test_extra_pool_waits_until_all_base_targets_are_filled(tmp_path):
         allow_fractional_default=False,
     ))
     signature = {"symbols": symbols, "budget_usd": 100}
-    paths.state_path.write_text(json.dumps({
-        "assets": {
-            "AAA": {
-                "cash": 0, "shares": 4, "peak": 5, "trough": 4.8,
-                "last_price": 5, "base_target_shares": 4, "extra_trough": 4.8,
-                "rebalance_signature": signature,
-            },
-            "BBB": {
-                "cash": 50, "shares": 0, "peak": None, "trough": 18,
-                "last_price": 18, "base_target_shares": 1,
-                "rebalance_signature": signature,
+    state = seed_fixed_target_set(
+        {
+            "assets": {
+                "AAA": {
+                    "cash": 0, "shares": 4, "peak": 5, "trough": 4.8,
+                    "last_price": 5, "base_target_shares": 4, "extra_trough": 4.8,
+                },
+                "BBB": {
+                    "cash": 50, "shares": 0, "peak": None, "trough": 18,
+                    "last_price": 18, "base_target_shares": 1,
+                },
             },
         },
-        "allocation_signature": signature,
-    }), encoding="utf-8")
+        symbols=symbols,
+        budget_usd=100,
+        target_shares={"AAA": 4, "BBB": 1},
+    )
+    paths.state_path.write_text(json.dumps(state), encoding="utf-8")
     broker = InMemoryBroker(
         80, positions={"AAA": 4}, last_prices={"AAA": 5, "BBB": 18}, fractional=False,
     )
@@ -109,11 +119,16 @@ def test_normal_sell_keeps_base_cash_reserved_and_updates_shared_pool(tmp_path):
         trading_budget_usd=200, assets=[SymbolParams("AAA", buy_rise_pct=2, sell_drop_pct=5)],
         allow_fractional_default=False,
     ))
-    paths.state_path.write_text(json.dumps({"assets": {"AAA": {
-        "cash": 0, "shares": 2, "peak": 60, "trough": None,
-        "last_price": 60, "base_target_shares": 1,
-        "rebalance_signature": {"symbols": ["AAA"], "budget_usd": 200},
-    }}, "allocation_signature": {"symbols": ["AAA"], "budget_usd": 200}}), encoding="utf-8")
+    state = seed_fixed_target_set(
+        {"assets": {"AAA": {
+            "cash": 0, "shares": 2, "peak": 60, "trough": None,
+            "last_price": 60, "base_target_shares": 1,
+        }}},
+        symbols=["AAA"],
+        budget_usd=200,
+        target_shares={"AAA": 1},
+    )
+    paths.state_path.write_text(json.dumps(state), encoding="utf-8")
     broker = InMemoryBroker(0, positions={"AAA": 2}, last_prices={"AAA": 50}, fractional=False)
 
     _worker(paths, broker, datetime(2026, 9, 23, 15, tzinfo=timezone.utc), 50, "base-sell")

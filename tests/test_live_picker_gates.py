@@ -9,6 +9,7 @@ from app.live_worker import run_live_once
 from app.paths import LivePaths, PickerPaths
 from app.picker.active import ActiveSelection, ActiveSymbol, load_active, save_active
 from app.risk import RiskController
+from tests.allocation_fixtures import seed_fixed_target_set
 
 
 def _setup(tmp_path, monkeypatch):
@@ -244,23 +245,24 @@ def test_new_entry_partial_fill_waits_for_normal_bounce_before_each_topup(tmp_pa
         ),
     )
     checkpoint = datetime.now(timezone.utc).isoformat()
-    signature = {"symbols": ["AAA"], "budget_usd": 20_000.0}
-    paths.state_path.write_text(
-        json.dumps({
+    state = seed_fixed_target_set(
+        {
             "cash_usd": 20_000.0,
             "trading_budget_usd": 20_000.0,
-            "allocation_signature": signature,
             "positions_synced_at_utc": checkpoint,
             "assets": {
                 "AAA": {
                     "cash": 0.0, "shares": 0.0, "peak": None, "trough": None,
                     "last_price": 100.0, "base_target_shares": 100,
-                    "rebalance_signature": signature, "topup_pending": False,
+                    "topup_pending": False,
                 }
             },
-        }),
-        encoding="utf-8",
+        },
+        symbols=["AAA"],
+        budget_usd=20_000.0,
+        target_shares={"AAA": 100},
     )
+    paths.state_path.write_text(json.dumps(state), encoding="utf-8")
 
     broker = InMemoryBroker(
         20_000.0, last_prices={"AAA": 101.0}, fractional=False, partial_fill_ratio=0.5

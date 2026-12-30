@@ -52,6 +52,8 @@ def _positions_from_assets(assets: dict[str, Any]) -> list[dict[str, Any]]:
                 "required_sell_order_id": row.get("required_sell_order_id"),
                 "first_entry_filled_at": row.get("first_entry_filled_at"),
                 "topup_pending": bool(row.get("topup_pending")),
+                "base_target_shares": int(row.get("base_target_shares") or 0),
+                "target_set_id": row.get("target_set_id"),
             }
         )
     rows.sort(key=lambda r: r["symbol"])
@@ -173,6 +175,10 @@ def load_live_status(state_live_dir: Path, *, project_root: Path | None = None) 
             else (last_cycle or {}).get("daily_order_cap") or 5
         ),
         "positions": _positions_from_assets(state.get("assets") or {}),
+        "allocation_target_set": state.get("allocation_target_set")
+        if isinstance(state.get("allocation_target_set"), dict)
+        else None,
+        "allocation_target_error": state.get("allocation_target_error"),
         "capital_allocation_gate_preview": state.get("capital_allocation_gate_preview")
         if isinstance(state.get("capital_allocation_gate_preview"), dict)
         else None,

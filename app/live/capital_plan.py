@@ -1,8 +1,8 @@
-"""Persisted, currency-aware requests to equalize the bot allocation.
+"""Persisted, currency-aware requests to allocate the bot book.
 
-The user saves an intention (for example ``600_000 CAD``), never a stale list
-of share quantities.  The worker converts and re-plans only when it is ready
-to trade during regular US hours.
+The user saves an intention (for example ``600_000 CAD``). At regular-hours
+execution the budget is converted once into an authoritative whole-share
+target set, rather than maintaining dynamic dollar exposure.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ class CapitalPlan:
     note: str | None = None
     budget_usd: float | None = None
     symbols: list[str] | None = None
-    sell_targets: dict[str, float] | None = None
+    target_set_id: str | None = None
     supersedes: str | None = None
     superseded_symbols: list[str] | None = None
 
@@ -67,7 +67,7 @@ def load_capital_plan(path: Path) -> CapitalPlan | None:
             note=str(raw["note"]) if raw.get("note") is not None else None,
             budget_usd=(float(raw["budget_usd"]) if raw.get("budget_usd") is not None else None),
             symbols=(list(raw["symbols"]) if isinstance(raw.get("symbols"), list) else None),
-            sell_targets=(dict(raw["sell_targets"]) if isinstance(raw.get("sell_targets"), dict) else None),
+            target_set_id=(str(raw["target_set_id"]) if raw.get("target_set_id") else None),
             supersedes=(str(raw["supersedes"]) if raw.get("supersedes") else None),
             superseded_symbols=(list(raw["superseded_symbols"])
                                 if isinstance(raw.get("superseded_symbols"), list) else None),

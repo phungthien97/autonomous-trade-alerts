@@ -17,10 +17,12 @@ def build_manual_change_summary(
     held_positions: Mapping[str, Mapping[str, float]] | None = None,
     previous_settings: Mapping[str, Mapping[str, float]] | None = None,
 ) -> dict:
-    """Summarize list, settings, whole-share targets and old holdings to exit.
+    """Summarize list, settings, indicative share counts and old holdings to exit.
 
     ``held_positions`` maps ticker to ``shares`` and ``price``. Values are only
-    estimates from the latest quote; the summary itself never submits orders.
+    estimates from the latest quote; authoritative fixed-share targets are
+    generated later from the live allocation snapshot. This summary never
+    submits orders.
     """
     ordered = [str(row["symbol"]).upper() for row in proposed_rows]
     current = [str(symbol).upper() for symbol in current_symbols]
@@ -116,12 +118,15 @@ def build_manual_change_summary(
         "shared_extra_cash_usd": shared_extra_cash,
         "apply_timing": apply_timing,
         "extra_share_rule": (
-            "After every active stock reaches its base-share target, an affordable "
-            "extra whole share goes to the first stock in this list with a buy signal. "
-            "The bot checks again on later five-minute cycles."
+            "After every active stock reaches its authoritative base-share target, "
+            "an affordable extra whole share goes to the first stock in this list "
+            "with a buy signal. The bot checks again on later five-minute cycles."
         ),
         "order_note": (
-            "This review does not place orders. After confirmation, removed holdings "
-            "and shares above a kept stock's new base target are sold in regular market hours."
+            "This review does not place orders. Share counts here are picker-price "
+            "estimates; the authoritative target set is generated from fresh live "
+            "prices when the allocation is applied. After confirmation, removed "
+            "holdings and shares above a kept stock's authoritative target are "
+            "sold in regular market hours."
         ),
     }

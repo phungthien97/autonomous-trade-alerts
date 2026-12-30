@@ -14,6 +14,7 @@ from app.live.control import (
     DAILY_ORDER_CAP_MIN,
     TRADING_BUDGET_USD_MAX,
     ack_risk,
+    approve_allocation_target_drift,
     bot_book_symbols,
     cancel_scheduled_allocation,
     disable_trading,
@@ -262,13 +263,13 @@ def _render_manual_source_controls(st: Any, project_root: Path, account: Any) ->
                     ], hide_index=True, use_container_width=True)
                 st.dataframe([
                     {"Priority": index, "Stock": row["symbol"],
-                     "Base whole shares": row["base_shares"],
+                     "Estimated shares": row["base_shares"],
                      "Buy bounce": _setting_transition(row["previous_buy_rise"], row["buy_rise"]),
                      "Sell drop": _setting_transition(row["previous_sell_drop"], row["sell_drop"])}
                     for index, row in enumerate(picker_summary["settings"], start=1)
                 ], hide_index=True, use_container_width=True)
                 st.write(
-                    "Extra-share pool inside bot budget after planned base shares: "
+                    "Extra-share pool inside bot budget after estimated base shares: "
                     f"${picker_summary['shared_extra_cash_usd']:,.2f} USD"
                 )
                 st.caption(picker_summary["extra_share_rule"])
@@ -505,15 +506,15 @@ def _render_manual_source_controls(st: Any, project_root: Path, account: Any) ->
                      "Approx. value (USD)": row["value_usd"]}
                     for row in summary["planned_sells"]
                 ], hide_index=True, use_container_width=True)
-            st.write("**Planned base shares and settings**")
+            st.write("**Estimated shares and settings**")
             st.dataframe([
-                {"Priority": index, "Stock": row["symbol"], "Base whole shares": row["base_shares"],
+                {"Priority": index, "Stock": row["symbol"], "Estimated shares": row["base_shares"],
                  "Buy bounce": _setting_transition(row["previous_buy_rise"], row["buy_rise"]),
                  "Sell drop": _setting_transition(row["previous_sell_drop"], row["sell_drop"])}
                 for index, row in enumerate(summary["settings"], start=1)
             ], hide_index=True, use_container_width=True)
             st.write(
-                "Extra-share pool inside bot budget after planned base shares: "
+                "Extra-share pool inside bot budget after estimated base shares: "
                 f"${summary['shared_extra_cash_usd']:,.2f} USD"
             )
             st.caption(summary["extra_share_rule"])
@@ -1041,6 +1042,8 @@ def _account_next_plan(
             return f"{label}: waiting for a price"
         if reason == "order_cap":
             return f"{label}: blocked by daily order cap"
+        if reason == "hard_budget_drift":
+            return f"{label}: blocked because target cost exceeds the hard budget"
         trigger = gate.get("trigger")
         if trigger is not None:
             try:
@@ -1064,30 +1067,23 @@ def _account_next_plan(
         if row.get("sell_trigger") is not None:
             bits.append(f"Sell if ≤ {_money(row.get('sell_trigger'))}")
         bits.append(f"all {_fmt_whole_shares(shares)} sh")
-        # Explain under/over vs equal-sleeve target (Save & rebalance).
         try:
-            target = float(row["equal_target_usd"]) if row.get("equal_target_usd") is not None else None
+            target_qty = float(row.get("base_target_shares") or 0.0)
         except (TypeError, ValueError):
-            target = None
-        value = row.get("stock_value")
-        if value is None:
-            value = row.get("mkt_value")
-        try:
-            value_f = float(value) if value is not None else None
-        except (TypeError, ValueError):
-            value_f = None
-        if target is not None and value_f is not None:
-            gap = value_f - target
-            if gap < -1.0:
-                bits.append(f"under equal target ({_money(value_f)} / {_money(target)})")
-                if row.get("allocation_pending"):
-                    bits.append(_capital_gate_text())
-                else:
-                    bits.append("top-up via Save & rebalance after the configured bounce")
-            elif gap > 1.0:
-                bits.append(f"over equal target ({_money(value_f)} / {_money(target)})")
+            target_qty = 0.0
+        share_gap = target_qty - shares
+        if target_qty > 0:
+            bits.append(f"target {_fmt_whole_shares(target_qty)} sh")
+        if share_gap > 0.999:
+            bits.append(f"under target by {_fmt_whole_shares(share_gap)} sh")
+            if row.get("allocation_pending"):
+                bits.append(_capital_gate_text())
+            else:
+                bits.append("top-up after the configured bounce")
+        elif share_gap < -0.999:
+            bits.append(f"over target by {_fmt_whole_shares(-share_gap)} sh")
         elif row.get("allocation_pending"):
-            bits.append("capital allocation active; exact orders set at market open")
+            bits.append("capital allocation active; position already matches target")
         return " · ".join(bits)
 
     planned = row.get("planned_shares")
@@ -1097,7 +1093,10 @@ def _account_next_plan(
         budget_f = float(budget) if budget is not None else None
     except (TypeError, ValueError):
         budget_f = None
-    if isinstance(planned, int) and planned > 0:
+    target_qty = row.get("base_target_shares")
+    if row.get("allocation_pending") and isinstance(target_qty, int) and target_qty > 0:
+        bits.append(f"Capital target {_fmt_whole_shares(target_qty)} sh")
+    elif isinstance(planned, int) and planned > 0:
         bits.append(f"Buy ~{_fmt_whole_shares(planned)} sh")
         if budget_f is not None:
             bits.append(_money(budget_f))
@@ -1224,6 +1223,7 @@ def _account_holdings_table(
             {
                 "Symbol": row.get("symbol") or "—",
                 "Shares": _fmt_shares(row.get("shares")),
+                "Target shares": _fmt_shares(row.get("base_target_shares")),
                 "Price": _cell(row.get("price")),
                 "Value": _cell(
                     row.get("stock_value") if row.get("stock_value") is not None else row.get("mkt_value")
@@ -1654,7 +1654,7 @@ def _rebalance_order_rows(
                 "Shares": shares_txt,
                 "Price": price_txt,
                 "Notional": show_money(p.get("notional")),
-                "Target": show_money(p.get("target_usd")),
+                "Target shares": p.get("target_shares") if p.get("target_shares") is not None else "—",
             }
         )
     return rows
@@ -1761,12 +1761,12 @@ def _render_allocation_section(
         raw = float(plan.get("amount") or 0.0)
         target_display = float(convert(raw, source, display) or raw)
         if plan.get("status") in {"scheduled", "partial", "deferred"}:
-            target_label = f"Scheduled: {raw:,.2f} {source}"
+            target_label = f"Scheduled budget: {raw:,.2f} {source}"
         else:
-            target_label = f"Current allocation target: {raw:,.2f} {source}"
+            target_label = f"Current budget: {raw:,.2f} {source}"
     elif isinstance(legacy_usd, (int, float)):
         target_display = float(convert(float(legacy_usd), "USD", display) or float(legacy_usd))
-        target_label = f"Current allocation target: {shown(legacy_usd)}"
+        target_label = f"Current budget: {shown(legacy_usd)}"
 
     invested = money.get("invested_usd")
     symbols = _rebalance_symbols(money, status, live_paths)
@@ -1774,14 +1774,44 @@ def _render_allocation_section(
     per_sleeve = (target_display / n) if n else 0.0
     st.subheader("Bot allocation")
     st.caption(
-        "Set the total amount the bot should keep invested. The bot balances the active "
-        "holdings to equal sleeves at the next US market session using fresh prices and FX."
+        "Set the hard budget and approximate initial allocation. At the next US market "
+        "session, the bot converts it once into fixed whole-share targets using fresh "
+        "prices and FX. Later price movement does not retarget shares."
     )
     a, b, c = st.columns(3)
-    a.metric("Target", f"{target_display:,.2f} {display}")
+    a.metric("Budget", f"{target_display:,.2f} {display}")
     b.metric("In stocks", shown(invested))
-    c.metric("Target per holding", f"{per_sleeve:,.2f} {display}" if n else "—")
+    c.metric("Indicative slot", f"{per_sleeve:,.2f} {display}" if n else "—")
     st.caption(f"{target_label} · active holdings: {', '.join(symbols) or '—'}")
+
+    target_set_for_review = status.get("allocation_target_set")
+    if (
+        isinstance(target_set_for_review, dict)
+        and target_set_for_review.get("drift_status") == "over_budget_pending_review"
+    ):
+        drift = target_set_for_review.get("latest_budget_drift") or {}
+        st.warning(
+            "Fixed allocation targets are currently estimated above the hard budget "
+            f"(${float(drift.get('estimated_cost_usd') or 0):,.2f} vs "
+            f"${float(target_set_for_review.get('budget_usd') or 0):,.2f}). "
+            "Allocation buys are paused until prices fall or you approve this estimate."
+        )
+        review_key = widget_key("allocation_drift_ack")
+        acknowledged = st.checkbox(
+            "I understand this may exceed the entered budget and approve the current estimate.",
+            key=review_key,
+        )
+        if st.button(
+            "Approve current allocation cost",
+            key=widget_key("allocation_drift_approve"),
+            disabled=not acknowledged,
+        ):
+            try:
+                approve_allocation_target_drift(live_paths)
+                st.success("Current allocation cost approved.")
+                st.rerun()
+            except Exception as exc:  # noqa: BLE001
+                st.error(str(exc))
 
     if plan and plan.get("status") in {"scheduled", "partial", "deferred"}:
         note = str(plan.get("note") or "Will use fresh broker positions and prices at the next open.")
@@ -1806,7 +1836,7 @@ def _render_allocation_section(
         step=1000.0,
         format="%.2f",
         key=widget_key(f"allocation_target_{display}"),
-        help="Zero exits the bot book. A lower amount releases cash while keeping the remaining holdings even.",
+        help="Zero exits the bot book. A changed amount creates a new fixed-share target set at the next market session.",
     )
     preview_key = widget_key(f"allocation_preview_{display}")
     left, right = st.columns(2)
@@ -1846,7 +1876,8 @@ def _render_allocation_section(
 
     preview = st.session_state.get(preview_key)
     if isinstance(preview, dict):
-        st.caption(f"Estimated equal target: {shown(preview.get('target_per_sleeve'))}")
+        target_bits = ", ".join(f"{sym} {qty} sh" for sym, qty in (preview.get("target_shares") or {}).items())
+        st.caption(f"Indicative slot: {shown(preview.get('target_per_sleeve'))}; estimated targets: {target_bits or '—'}")
         orders = list(preview.get("orders") or [])
         if orders:
             _show_table(st, _rebalance_order_rows(orders, show_money=shown), "Already at target.")
@@ -2129,14 +2160,14 @@ def _render_trading_budget_section(
         key=input_key,
         help=(
             f"Enter amount in {display}. Stored as USD. "
-            "Save & rebalance places equal-sleeve orders; Save wallet only does not."
+            "Save & rebalance converts the budget into fixed whole-share targets and places orders toward them; Save wallet only does not."
         ),
     )
     rebalance_confirm = st.text_input(
         "Type REBALANCE to unlock Save & rebalance",
         value="",
         key="remote_rebalance_confirm",
-        help="Required only for placing equal-sleeve orders. Not needed for Save wallet only.",
+        help="Required only for placing allocation rebalance orders. Not needed for Save wallet only.",
     )
     unlocked = rebalance_confirm.strip().upper() == "REBALANCE"
     can_rebalance = unlocked and trading_on and rth_now and bool(symbols_live)
@@ -2173,9 +2204,13 @@ def _render_trading_budget_section(
                 "budget_usd": usd_val,
                 "plan": plan,
             }
+            target_bits = ", ".join(
+                f"{sym} {qty} sh" for sym, qty in (plan.get("target_shares") or {}).items()
+            )
             st.caption(
-                f"Dry-run target/sleeve {_show(plan.get('target_per_sleeve'))} "
-                "(20 regular-hours hourly closes seed new-stock entries)."
+                f"Dry-run indicative slot {_show(plan.get('target_per_sleeve'))}; "
+                f"fixed-share targets: {target_bits or '—'}. "
+                "Targets are frozen once the real execution creates them."
             )
             orders = list(plan.get("orders") or [])
             if orders:
@@ -2185,7 +2220,7 @@ def _render_trading_budget_section(
                     "No orders.",
                 )
             else:
-                st.info("No orders in preview (already equal, gated, or missing prices).")
+                st.info("No orders in preview (already at target, gated, or missing prices).")
             skipped = list(plan.get("skipped") or [])
             if skipped:
                 st.caption(
@@ -2249,7 +2284,8 @@ def _render_trading_budget_section(
                 plan = preview.get("plan") or {}
                 orders = list(plan.get("orders") or [])
                 st.caption(
-                    f"Preview target per stock: {_show(plan.get('target_per_sleeve'))}. "
+                    f"Preview indicative slot: {_show(plan.get('target_per_sleeve'))}; "
+                    f"targets: {', '.join(f'{sym} {qty} sh' for sym, qty in (plan.get('target_shares') or {}).items()) or '—'}. "
                     f"Confirming may place {sum(1 for row in orders if str(row.get('side')).upper() == 'SELL')} sell(s) "
                     f"and {sum(1 for row in orders if str(row.get('side')).upper() == 'BUY')} buy(s), during US market hours."
                 )
@@ -2283,8 +2319,7 @@ def _render_trading_budget_section(
                         st.session_state["remote_rebalance_flash"] = {
                             "level": "success",
                             "message": (
-                                f"Budget {_show(written)} · target/sleeve "
-                                f"{_show(result.get('target_per_sleeve'))} · "
+                                f"Budget {_show(written)} · fixed targets saved · "
                                 f"{len(result.get('sells') or [])} sell(s), "
                                 f"{len(result.get('buys') or [])} buy(s)."
                             ),
@@ -2310,7 +2345,7 @@ def _render_trading_budget_section(
             "Pro-rata **sells only** of **bot-book** longs (live config ∪ active, incl. exit-only) "
             "down to the **saved** budget — never unmanaged IBKR positions. "
             "budget **0** = flatten bot book. Requires trading enabled + US RTH; pauses the worker. "
-            "Withdraw freed cash in IBKR yourself. For equal sleeves use **Save & rebalance** above."
+            "Withdraw freed cash in IBKR yourself. For fixed-share targets use **Save & rebalance** above."
         )
         st.caption(
             f"Bot book: {', '.join(book_syms) if book_syms else '— (empty → Reduce refused)'}"
@@ -2712,6 +2747,74 @@ def render_live_tab(
     picker = load_picker_status(picker_paths.state_dir)
 
     allocation = status.get("allocation")
+    target_set = status.get("allocation_target_set")
+    target_error = status.get("allocation_target_error")
+    if target_error:
+        st.warning(f"Allocation target generation is waiting for a complete fresh price snapshot: {target_error}")
+    if isinstance(target_set, dict):
+        with st.expander("Fixed allocation targets", expanded=False):
+            st.caption(
+                "These whole-share targets are the authoritative allocation contract. "
+                "They were calculated once from the recorded price snapshot; later price "
+                "movement does not retarget shares."
+            )
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Budget", f"${float(target_set.get('budget_usd') or 0):,.2f}")
+            m2.metric("Estimated cost at creation", f"${float(target_set.get('estimated_cost_usd') or 0):,.2f}")
+            m3.metric("Unallocated estimate", f"${float(target_set.get('estimated_unallocated_usd') or 0):,.2f}")
+            st.caption(
+                f"Created {target_set.get('created_at_utc') or '—'} · source {target_set.get('source') or '—'} · "
+                f"target set {str(target_set.get('target_set_id') or '—')[:12]}"
+            )
+            target_rows = []
+            symbol_meta = target_set.get("symbols") or {}
+            for symbol in target_set.get("active_symbols") or []:
+                meta = symbol_meta.get(symbol) if isinstance(symbol_meta, dict) else {}
+                if not isinstance(meta, dict):
+                    meta = {}
+                target_rows.append(
+                    {
+                        "Symbol": symbol,
+                        "Target shares": (target_set.get("target_shares") or {}).get(symbol, 0),
+                        "Reference price": meta.get("reference_price"),
+                        "Estimated cost": meta.get("estimated_cost_usd"),
+                        "Price source": meta.get("price_source") or "—",
+                        "Price bar": meta.get("price_bar_timestamp") or "—",
+                    }
+                )
+            if target_rows:
+                _show_table(st, target_rows, "No target rows.")
+            drift = target_set.get("latest_budget_drift")
+            if isinstance(drift, dict):
+                diff = float(drift.get("difference_usd") or 0.0)
+                drift_status = str(target_set.get("drift_status") or "within_budget")
+                st.caption(
+                    f"Current estimated full-target cost: ${float(drift.get('estimated_cost_usd') or 0):,.2f} "
+                    f"({diff:+,.2f} vs budget) · status: {drift_status.replace('_', ' ')}"
+                )
+                if drift_status == "over_budget_pending_review":
+                    st.warning(
+                        "The fixed targets now exceed the hard budget at current prices. "
+                        "Allocation buys are blocked until prices fall or you explicitly approve "
+                        "the current estimated cost."
+                    )
+                    approve_key = f"approve_target_drift_{account_id or 'legacy'}"
+                    acknowledged = st.checkbox(
+                        "I understand this may exceed the entered budget and approve the current estimate.",
+                        key=approve_key,
+                    )
+                    if st.button(
+                        "Approve current target cost",
+                        key=f"approve_target_drift_button_{account_id or 'legacy'}",
+                        disabled=not acknowledged,
+                    ):
+                        try:
+                            approve_allocation_target_drift(live_paths)
+                            st.success("Current target cost approved.")
+                            st.rerun()
+                        except Exception as exc:  # noqa: BLE001
+                            st.error(str(exc))
+
     if isinstance(allocation, dict):
         with st.expander("Base shares and extra-share pool", expanded=False):
             st.write(
@@ -2900,8 +3003,8 @@ def render_live_tab(
             fx_note
             + f"Orders today are capped at **{cap}/symbol** (Safety & limits). "
             "The shared counter includes ordinary strategy and capital-allocation/reduce orders "
-            "that reach the broker. Signal buys use **buy pool**; equal sleeves use "
-            "**Save & rebalance**."
+            "that reach the broker. Signal buys use **buy pool**; allocation targets are fixed "
+            "whole-share targets once generated."
         )
         if status.get("marks_source") == "ibkr":
             st.caption(
@@ -2920,8 +3023,9 @@ def render_live_tab(
                 "Buy sizes below are estimates using the current bot budget. "
                 "While an allocation is active, Next buy/sell uses the capital-plan gate; "
                 "ordinary re-entry triggers are paused. Strategy low/high are the separate "
-                "trailing-strategy memory. The allocation recalculates share amounts with "
-                "fresh prices and FX during market hours."
+                "trailing-strategy memory. The allocation converts the budget once into fixed "
+                "whole-share targets from a fresh market-hours price snapshot; later price moves "
+                "do not retarget shares."
             )
         _show_table(
             st,

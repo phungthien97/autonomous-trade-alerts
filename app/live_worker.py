@@ -57,8 +57,17 @@ from app.picker.active import (
 from app.picker.apply import maybe_apply_pending
 from app.picker.apply_live import remove_symbol_from_live_config
 from app.picker.pending import load_pending
-from app.picker.soft_change import plan_base_shares
 from app.live.account_nav import upsert_account_nav
+from app.live.allocation_targets import (
+    TargetGenerationError,
+    allocation_signature as build_allocation_signature,
+    broker_target_price_snapshot,
+    ensure_allocation_target_set,
+    evaluate_target_budget_drift,
+    rows_match_target_set,
+    target_drift_approved,
+    target_set_is_current,
+)
 from app.live.allocation import (
     AllocationStore,
     all_base_shares_funded,
@@ -469,74 +478,123 @@ def run_live_once(
         for symbol in config.symbols
         if not (active_flags.get(str(symbol).upper()) and active_flags[str(symbol).upper()].exit_only)
     ]
-    allocation_signature = {
-        "symbols": allocation_symbols,
-        "budget_usd": config.trading_budget_usd,
-    }
+    allocation_budget_usd = float(
+        config.trading_budget_usd
+        if config.trading_budget_usd is not None
+        else config.total_cash
+    )
+    allocation_signature = build_allocation_signature(allocation_symbols, allocation_budget_usd)
     previous_signature = raw.get("allocation_signature")
+    existing_target_set = raw.get("allocation_target_set")
+    cycle_start_target_set_id = str((existing_target_set or {}).get("target_set_id") or "") if isinstance(existing_target_set, dict) else ""
+    target_contract_missing = bool(config.symbols) and not target_set_is_current(
+        existing_target_set,
+        allocation_symbols,
+        allocation_budget_usd,
+    )
+    target_rows_missing = bool(config.symbols) and target_set_is_current(
+        existing_target_set,
+        allocation_symbols,
+        allocation_budget_usd,
+    ) and not rows_match_target_set(raw, existing_target_set, allocation_symbols)
     needs_allocation_change = bool(raw.get("allocation_change_pending")) or (
         isinstance(previous_signature, dict) and previous_signature != allocation_signature
-    ) or (previous_signature is None and bool(config.symbols))
+    ) or (previous_signature is None and bool(config.symbols)) or target_contract_missing or target_rows_missing
+    allocation_target_contract_changed = False
     if needs_allocation_change:
-        mark_prices = {str(k).upper(): float(v) for k, v in price_by_symbol.items()}
-        price_book = getattr(broker, "inner", broker)
-        for key, value in (getattr(price_book, "last_prices", {}) or {}).items():
-            mark_prices.setdefault(str(key).upper(), float(value))
-        live_positions = {str(k).upper(): float(v) for k, v in broker_pos.items()}
-        invested = invested_usd(live_positions, mark_prices)
-        effective_budget = budget_state(
-            float(config.trading_budget_usd or config.total_cash),
-            cash_usd=float(snapshot.spendable_usd),
-            invested_usd=invested,
-        ).effective_usd
-        active_symbols = [
-            str(symbol).upper()
-            for symbol in config.symbols
-            if not (active_flags.get(str(symbol).upper()) and active_flags[str(symbol).upper()].exit_only)
-        ]
-        exit_symbols = [
-            str(symbol).upper()
-            for symbol in config.symbols
-            if active_flags.get(str(symbol).upper()) and active_flags[str(symbol).upper()].exit_only
-        ]
-        base_plan = plan_base_shares(
-            config.symbols,
-            live_positions,
-            mark_prices,
-            effective_budget,
-            exit_only_symbols=exit_symbols,
-            entry_pending_symbols=[
-                symbol for symbol, flags in active_flags.items() if flags.entry_pending
-            ],
-            fee_schedule=fee_schedule,
+        capital_plan_for_targets = load_capital_plan(paths.capital_plan_path)
+        capital_owns_target_generation = bool(
+            capital_plan_for_targets
+            and capital_plan_for_targets.status in {PENDING, PARTIAL, DEFERRED}
         )
-        allocation_change_ready = True
-        for symbol in config.symbols:
-            key = str(symbol).upper()
-            row = assets.setdefault(key, {})
-            if row.get("rebalance_signature") == allocation_signature:
-                continue
-            held = float(live_positions.get(key, 0.0) or 0.0)
-            if key not in exit_symbols and key not in mark_prices:
-                allocation_change_ready = False
-                continue
-            if key not in exit_symbols and float(mark_prices.get(key, 0.0) or 0.0) <= 0:
-                allocation_change_ready = False
-                continue
-            row["base_target_shares"] = int(base_plan.base_shares.get(key, 0))
-            row["required_sell_qty"] = float(base_plan.required_sell_shares.get(key, 0.0))
-            flags = active_flags.get(key)
-            if key in base_plan.topup_shares and held > 0 and not (flags and flags.exit_only):
-                px = float(mark_prices.get(key, 0.0) or 0.0)
-                if px > 0:
-                    row["topup_pending"] = True
-                    row["topup_trough"] = px
+        if not capital_owns_target_generation and not rth_ok:
+            message = "waiting for US regular market hours to generate fixed allocation targets"
+            print(f"allocation target generation waiting: {message}")
+            raw["allocation_target_error"] = message
+        elif not capital_owns_target_generation:
+            mark_prices = {str(k).upper(): float(v) for k, v in price_by_symbol.items()}
+            price_book = getattr(broker, "inner", broker)
+            for key, value in (getattr(price_book, "last_prices", {}) or {}).items():
+                mark_prices.setdefault(str(key).upper(), float(value))
+            live_positions = {str(k).upper(): float(v) for k, v in broker_pos.items()}
+            active_symbols = [
+                str(symbol).upper()
+                for symbol in config.symbols
+                if not (active_flags.get(str(symbol).upper()) and active_flags[str(symbol).upper()].exit_only)
+            ]
+            exit_symbols = [
+                str(symbol).upper()
+                for symbol in config.symbols
+                if active_flags.get(str(symbol).upper()) and active_flags[str(symbol).upper()].exit_only
+            ]
+            entry_pending_symbols = [
+                str(symbol).upper() for symbol, flags in active_flags.items() if flags.entry_pending
+            ]
+            exit_positions = {
+                symbol: float(live_positions.get(symbol, 0.0) or 0.0) for symbol in exit_symbols
+            }
+            exit_only_invested = invested_usd(exit_positions, mark_prices)
+            wallet_usd = float(
+                config.trading_budget_usd
+                if config.trading_budget_usd is not None
+                else config.total_cash
+            )
+            prior_target_id = str((raw.get("allocation_target_set") or {}).get("target_set_id") or "")
+            target_created_at = now_utc.isoformat()
+            target_prices = dict(mark_prices)
+            target_price_sources = {
+                symbol: ("worker_price_input" if symbol in price_by_symbol else "broker_last_price")
+                for symbol in active_symbols
+            }
+            target_price_bar_timestamps = {str(k).upper(): str(v) for k, v in bar_ts_by_symbol.items()}
+            try:
+                if not target_set_is_current(raw.get("allocation_target_set"), active_symbols, wallet_usd):
+                    target_price_symbols = list(dict.fromkeys([*active_symbols, *exit_symbols]))
+                    target_prices = broker_target_price_snapshot(broker, target_price_symbols)
+                    target_price_sources = {
+                        symbol: "broker_live_quote_snapshot" for symbol in target_price_symbols
+                    }
+                    target_price_bar_timestamps = {
+                        symbol: target_created_at for symbol in target_price_symbols
+                    }
+                    exit_only_invested = invested_usd(exit_positions, target_prices)
+                target_set, targets_changed = ensure_allocation_target_set(
+                    raw,
+                    configured_symbols=config.symbols,
+                    active_symbols=active_symbols,
+                    positions=live_positions,
+                    prices=target_prices,
+                    budget_usd=wallet_usd,
+                    exit_only_symbols=exit_symbols,
+                    entry_pending_symbols=entry_pending_symbols,
+                    exit_only_invested_usd=exit_only_invested,
+                    fee_schedule=fee_schedule,
+                    source="worker_allocation",
+                    price_sources=target_price_sources,
+                    price_bar_timestamps=target_price_bar_timestamps,
+                    created_at=target_created_at,
+                )
+            except TargetGenerationError as exc:
+                print(f"allocation target generation waiting: {exc}")
+                raw["allocation_target_error"] = str(exc)
             else:
-                row["topup_pending"] = False
-                row["topup_trough"] = None
-            row["rebalance_signature"] = allocation_signature
-        if allocation_change_ready:
-            raw["allocation_change_pending"] = False
+                raw.pop("allocation_target_error", None)
+                allocation_target_contract_changed = str(target_set.get("target_set_id") or "") != prior_target_id
+                if allocation_target_contract_changed:
+                    audit.append("allocation_target_set_created", {
+                        "target_set_id": target_set.get("target_set_id"),
+                        "source": target_set.get("source"),
+                        "budget_usd": target_set.get("budget_usd"),
+                        "target_shares": target_set.get("target_shares"),
+                        "estimated_cost_usd": target_set.get("estimated_cost_usd"),
+                        "estimated_unallocated_usd": target_set.get("estimated_unallocated_usd"),
+                        "created_at_utc": target_set.get("created_at_utc"),
+                        "reason": "Fixed allocation targets created: " + ", ".join(
+                            f"{symbol} {shares} sh"
+                            for symbol, shares in (target_set.get("target_shares") or {}).items()
+                        ),
+                    })
+                raw["allocation_change_pending"] = False
     required_sells_pending = any(
         float((assets.get(str(symbol).upper()) or {}).get("required_sell_qty") or 0.0) > 1e-9
         for symbol in config.symbols
@@ -729,6 +787,30 @@ def run_live_once(
         str(symbol).upper() for symbol in config.symbols
         if str(symbol).upper() in allocation_targets
     ]
+    allocation_target_set = raw.get("allocation_target_set")
+    current_target_set_id = str((allocation_target_set or {}).get("target_set_id") or "") if isinstance(allocation_target_set, dict) else ""
+    if current_target_set_id != cycle_start_target_set_id:
+        allocation_target_contract_changed = True
+    allocation_drift_blocks = False
+    if isinstance(allocation_target_set, dict):
+        allocation_drift = evaluate_target_budget_drift(
+            allocation_target_set,
+            positions=allocation_positions,
+            prices=allocation_prices,
+            fee_schedule=fee_schedule,
+            evaluated_at=now_utc.isoformat(),
+        )
+        allocation_drift_blocks = bool(allocation_drift.get("over_budget")) and not target_drift_approved(
+            allocation_target_set,
+            allocation_drift,
+        )
+        if allocation_drift_blocks:
+            allocation_target_set["drift_status"] = "over_budget_pending_review"
+        elif allocation_drift.get("over_budget"):
+            allocation_target_set["drift_status"] = "approved_over_budget"
+        else:
+            allocation_target_set["drift_status"] = "within_budget"
+        allocation_target_set["latest_budget_drift"] = allocation_drift
     base_funding_complete = all_base_shares_funded(
         allocation_priority, allocation_targets, allocation_positions
     )
@@ -736,7 +818,7 @@ def run_live_once(
         priority=allocation_priority, targets=allocation_targets,
         positions=allocation_positions, prices=allocation_prices,
         cash_usd=float(snapshot.spendable_usd), budget_usd=allocation_budget,
-        existing=prior_allocation if not needs_allocation_change else None,
+        existing=prior_allocation if not allocation_target_contract_changed else None,
         schedule=fee_schedule,
     )
     allocation_store.save(allocation_state)
@@ -1015,8 +1097,16 @@ def run_live_once(
                     signal = None
                     gate_reason = "entry_bounce_waiting"
                     signal_reason = f"Entry waiting for bounce from 20-hour low ${seed_low:.2f}"
+        target_shares = max(0.0, float(stored.get("base_target_shares") or 0.0))
+        if (
+            broker_shares > 0
+            and target_shares > broker_shares + 1e-9
+            and not stored.get("topup_pending")
+            and signal != "SELL"
+        ):
+            stored["topup_pending"] = True
+            stored["topup_trough"] = price
         if stored.get("topup_pending") and broker_shares > 0 and signal != "SELL":
-            target_shares = max(0.0, float(stored.get("base_target_shares") or 0.0))
             if broker_shares >= target_shares - 1e-9:
                 stored["topup_pending"] = False
                 stored["topup_trough"] = None
@@ -1036,6 +1126,10 @@ def run_live_once(
             signal = "BUY"
             extra_buy_order = True
             signal_reason = f"Extra-pool bounce reached from ${float(stored.get('extra_trough') or price):.2f}"
+        if signal == "BUY" and allocation_drift_blocks:
+            signal = None
+            gate_reason = "hard_budget_drift"
+            signal_reason = "Fixed allocation target exceeds the hard budget at current prices — review required"
         # This is the final BUY gate. Entry, top-up, and extra-pool logic above
         # may propose a buy, but none may override an unresolved allocation.
         if capital_pending and not flattening and signal == "BUY":
@@ -1100,6 +1194,7 @@ def run_live_once(
                     invested_usd=invested,
                     spendable_usd=float(snapshot.spendable_usd),
                     exit_only_invested_usd=exit_only_inv,
+                    target_shares=allocation_targets,
                 )
                 pool = max(0.0, float(pool) - float(inflight_buy_usd))
                 acct_ccy = str(getattr(snapshot, "account_currency", "") or "").upper()
@@ -1120,22 +1215,18 @@ def run_live_once(
                     price=price,
                     allow_fractional=allow_frac,
                 )
-                # Never size a flat signal buy above equal sleeve target
-                # (deployable = budget − exit_only invested if any leftovers remain).
-                if config.trading_budget_usd is not None and n_active > 0:
-                    buy_cap = min(
-                        float(buy_cap),
-                        equal_sleeve_target_usd(
-                            sizing_budget,
-                            n_active,
-                            exit_only_invested_usd=exit_only_inv,
-                        ),
-                    )
+                # Fixed whole-share targets are authoritative. Dollar sleeves are
+                # indicative only; the exact base-cost cap is applied below.
                 if stored.get("topup_pending") and broker_shares > 0:
                     # Keep the retained sleeve's reserved rebalance money for
                     # this buy. Flat-sleeve sizing subtracts that reserve.
                     target_shares = max(0.0, float(stored.get("base_target_shares") or 0.0))
-                    topup_gap = max(0.0, target_shares - broker_shares) * max(0.0, float(price))
+                    topup_gap_shares = max(0.0, target_shares - broker_shares)
+                    topup_gap = topup_gap_shares * max(0.0, float(price))
+                    if topup_gap_shares > 0 and price > 0:
+                        topup_gap += estimate_equity_order_fees(
+                            "BUY", topup_gap_shares, price, fee_schedule
+                        )["total"]
                     remaining_wallet = max(0.0, sizing_budget - invested)
                     buy_cap = min(
                         topup_gap,
@@ -1610,7 +1701,15 @@ def run_live_once(
         )
 
     raw["assets"] = assets
-    raw["allocation_signature"] = allocation_signature
+    final_target_set = raw.get("allocation_target_set")
+    if target_set_is_current(final_target_set, allocation_symbols, allocation_budget_usd) and rows_match_target_set(
+        raw,
+        final_target_set,
+        allocation_symbols,
+    ):
+        raw["allocation_signature"] = allocation_signature
+    else:
+        raw.pop("allocation_signature", None)
     end_snapshot = broker.get_account_snapshot()
     end_report = reconcile(
         LocalSleeveState(
@@ -1924,6 +2023,18 @@ def run_live_once(
             order_cap = _daily_order_cap(config)
             for symbol in gate_symbols:
                 key = str(symbol).upper()
+                target_qty = int((allocation_targets or {}).get(key, 0) or 0)
+                held_qty = float(gate_positions.get(key, 0.0) or 0.0)
+                if allocation_drift_blocks and target_qty > held_qty + 1e-9:
+                    allowed[key] = False
+                    reasons[key] = "hard_budget_drift"
+                    detail = details.setdefault(key, {})
+                    if isinstance(detail, dict):
+                        detail["gate"] = "hard_budget_drift"
+                        detail["reason"] = "hard_budget_drift"
+                        detail["allowed"] = False
+                        detail["hard_budget_drift"] = allocation_drift
+                    continue
                 if not bool((allowed or {}).get(key)):
                     continue
                 if orders_today_for_symbol(raw, key) < order_cap:
@@ -1941,6 +2052,7 @@ def run_live_once(
                 "allowed": allowed,
                 "reasons": reasons,
                 "details": details,
+                "target_shares": dict(allocation_targets),
                 "price_basis": "worker_hourly_price_snapshot",
             }
         except Exception as exc:  # noqa: BLE001 - display preview must not stop trading

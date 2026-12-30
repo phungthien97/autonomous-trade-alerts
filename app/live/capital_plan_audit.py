@@ -10,6 +10,9 @@ _WAITING_LABELS = {
     "entry_bounce_waiting": "waiting for a first-entry price bounce",
     "entry_history_pending": "waiting for enough hourly price history",
     "cash_clamp": "waiting for enough available cash",
+    "hard_budget_drift": "waiting for hard-budget review",
+    "target_price_pending": "waiting for allocation target prices",
+    "target_generation_pending": "waiting to generate allocation targets",
 }
 _ZERO_QUANTITY = "zero_quantity"
 
@@ -139,9 +142,18 @@ def capital_plan_summary(result: dict[str, Any] | None) -> dict[str, Any]:
     else:
         base = f"Capital allocation status is {status}"
 
+    target_set = result.get("allocation_target_set") if isinstance(result.get("allocation_target_set"), dict) else {}
+    target_bits = ", ".join(
+        f"{symbol} {int(shares or 0)} sh"
+        for symbol, shares in (target_set.get("target_shares") or {}).items()
+    )
+    target_text = f" Targets: {target_bits}." if target_bits else ""
     return {
         "status": status,
         "budget_usd": result.get("budget_usd"),
+        "target_set_id": target_set.get("target_set_id"),
+        "target_shares": target_set.get("target_shares"),
+        "target_set_created_at_utc": target_set.get("created_at_utc"),
         "error": result.get("error"),
         "source": "Capital Plan",
         "sleeve": "Portfolio",
@@ -152,5 +164,5 @@ def capital_plan_summary(result: dict[str, Any] | None) -> dict[str, Any]:
         "blocking_detail": blocking_detail,
         "order_count": order_count,
         "order_summary": order_summary,
-        "reason": base.rstrip(".") + "." + _budget_text(result.get("budget_usd")),
+        "reason": base.rstrip(".") + "." + target_text + _budget_text(result.get("budget_usd")),
     }

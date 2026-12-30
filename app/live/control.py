@@ -20,6 +20,19 @@ from app.broker.base import order_fill_timestamp
 from app.audit.fills import record_broker_order
 from app.fees import default_ibkr_us_stock_schedule, estimate_equity_order_fees
 from app.live.config import load_live_config, save_live_config
+from app.live.allocation_targets import (
+    TargetGenerationError,
+    broker_target_price_snapshot,
+    calculate_allocation_target_set,
+    clean_symbols,
+    ensure_allocation_target_set,
+    evaluate_target_budget_drift,
+    ordered_allocation_symbols,
+    target_drift_approved,
+    target_set_is_current,
+    target_set_public_summary,
+    sync_rows_from_target_set,
+)
 from app.live.order_counters import (
     COUNTED_ORDER_STATUSES,
     orders_today_for_symbol,
@@ -288,6 +301,50 @@ def cancel_scheduled_allocation(paths: LivePaths | None = None) -> dict[str, Any
     return {"id": plan.id, "status": plan.status, "note": plan.note}
 
 
+def approve_allocation_target_drift(paths: LivePaths | None = None) -> dict[str, Any]:
+    """Approve the currently evaluated over-budget fixed-share target cost.
+
+    The approval is bounded to the evaluated cost. If the estimate rises further,
+    execution becomes blocked again and needs a fresh approval.
+    """
+    chosen = _paths(paths)
+    raw = _state_for_update(chosen)
+    target_set = raw.get("allocation_target_set")
+    if not isinstance(target_set, dict):
+        raise ValueError("no allocation target set exists")
+    evaluation = target_set.get("latest_budget_drift")
+    if not isinstance(evaluation, dict) or not evaluation.get("over_budget"):
+        raise ValueError("allocation target set is not currently over budget")
+    approved_cost = float(evaluation.get("estimated_cost_usd") or 0.0)
+    approval = {
+        "approved_at_utc": datetime.now(timezone.utc).isoformat(),
+        "approved_estimated_cost_usd": approved_cost,
+        "budget_usd": float(target_set.get("budget_usd") or 0.0),
+        "difference_usd": float(evaluation.get("difference_usd") or 0.0),
+        "approval_scope": "current_estimated_cost_only",
+    }
+    target_set["budget_drift_approval"] = approval
+    target_set["drift_status"] = "approved_over_budget"
+    raw["allocation_target_set"] = target_set
+    _write_state(chosen, raw)
+    AuditLog(chosen.audit_log_path).append(
+        "allocation_target_drift_approved",
+        {
+            "target_set_id": target_set.get("target_set_id"),
+            **approval,
+            "reason": (
+                "User approved current over-budget fixed-target estimate: "
+                f"${approved_cost:,.2f} vs ${float(target_set.get('budget_usd') or 0.0):,.2f} budget."
+            ),
+        },
+    )
+    return {
+        "target_set_id": target_set.get("target_set_id"),
+        "drift_status": target_set.get("drift_status"),
+        "budget_drift_approval": dict(approval),
+    }
+
+
 def bot_book_symbols(paths: LivePaths | None = None) -> list[str]:
     """Symbols the bot may touch: live config ∪ active_selection (incl. exit_only).
 
@@ -308,7 +365,7 @@ def bot_book_symbols(paths: LivePaths | None = None) -> list[str]:
         config = load_live_config(chosen.config_path)
         for sym in config.symbols:
             _add(sym)
-    picker_paths = PickerPaths(project_root=chosen.project_root)
+    picker_paths = PickerPaths(project_root=chosen.project_root, account_id=chosen.account_id)
     active = load_active(picker_paths.active_selection_path)
     if active is not None:
         for row in active.symbols:
@@ -360,11 +417,16 @@ def preview_reduce_to_budget(
     ]
 
 
+def _market_data_broker(broker: Any) -> Any:
+    return getattr(broker, "inner", broker)
+
+
 def _broker_prices_with_sources(
     broker: Any,
     symbols: Sequence[str] | None = None,
 ) -> tuple[dict[str, float], dict[str, str]]:
     """Best-effort USD last prices, plus the source used for each price."""
+    broker = _market_data_broker(broker)
     prices: dict[str, float] = {}
     sources: dict[str, str] = {}
     price_book = getattr(broker, "last_prices", None) or {}
@@ -374,7 +436,7 @@ def _broker_prices_with_sources(
             sources[str(sym).upper()] = "broker_price_book"
         except (TypeError, ValueError):
             continue
-    ib = getattr(broker, "ib", None)
+    ib = getattr(_market_data_broker(broker), "ib", None)
     if ib is not None and hasattr(ib, "portfolio"):
         for p in ib.portfolio():
             sym = getattr(getattr(p, "contract", None), "symbol", None)
@@ -609,7 +671,7 @@ def preview_allocation_gate(
 
 def _exit_only_symbols(paths: LivePaths) -> set[str]:
     """Symbols currently marked exit_only in active_selection (rotate leftovers)."""
-    picker_paths = PickerPaths(project_root=paths.project_root)
+    picker_paths = PickerPaths(project_root=paths.project_root, account_id=paths.account_id)
     active = load_active(picker_paths.active_selection_path)
     if active is None:
         return set()
@@ -632,6 +694,99 @@ def _exit_only_invested_usd(
     return invested_usd(subset, prices)
 
 
+def _allocation_symbol_context(paths: LivePaths, symbols: Sequence[str]) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Return configured, active, entry-pending, and exit-only allocation symbols."""
+    requested = clean_symbols(symbols)
+    configured: list[str] = []
+    if paths.config_path.exists():
+        configured = clean_symbols(load_live_config(paths.config_path).symbols)
+    picker_paths = PickerPaths(project_root=paths.project_root, account_id=paths.account_id)
+    active = load_active(picker_paths.active_selection_path)
+    exit_only = sorted({str(row.symbol).upper() for row in active.symbols if row.exit_only}) if active else []
+    entry_pending = sorted({str(row.symbol).upper() for row in active.symbols if row.entry_pending}) if active else []
+    ordered = ordered_allocation_symbols(configured or requested, requested, exit_only)
+    exits = set(exit_only)
+    active_symbols = [symbol for symbol in ordered if symbol not in exits]
+    return ordered, active_symbols, entry_pending, exit_only
+
+
+def _target_generation_summary(
+    exc: TargetGenerationError,
+    *,
+    symbols: Sequence[str],
+    budget_usd: float,
+    dry_run: bool,
+) -> dict[str, Any]:
+    ordered = clean_symbols(symbols)
+    target = float(budget_usd) / len(ordered) if ordered else 0.0
+    missing = set(exc.missing_symbols)
+    result = RebalancePlanResult(
+        skipped=[
+            RebalanceSkip(
+                symbol=symbol,
+                reason="target_price_pending" if symbol in missing else "target_generation_pending",
+                target_usd=target,
+                current_usd=0.0,
+            )
+            for symbol in ordered
+        ],
+        target_per_sleeve=target,
+        n_symbols=len(ordered),
+        deployable_budget_usd=max(0.0, float(budget_usd)),
+    )
+    summary = _rebalance_summary(result, dry_run=dry_run, budget_usd=float(budget_usd))
+    summary["target_generation_pending"] = True
+    summary["target_generation_error"] = str(exc)
+    return summary
+
+
+def _current_or_transient_target_set(
+    state: Mapping[str, Any],
+    *,
+    configured_symbols: Sequence[str],
+    active_symbols: Sequence[str],
+    positions: Mapping[str, float],
+    prices: Mapping[str, float],
+    budget_usd: float,
+    exit_only_symbols: Sequence[str],
+    entry_pending_symbols: Sequence[str],
+    exit_only_invested_usd: float,
+    source: str,
+    allocation_id: str | None = None,
+    amount: float | None = None,
+    currency: str | None = None,
+    account_currency: str | None = None,
+    usd_cad_rate: float | None = None,
+    price_sources: Mapping[str, str] | None = None,
+    price_bar_timestamps: Mapping[str, str] | None = None,
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    existing = state.get("allocation_target_set") if isinstance(state, Mapping) else None
+    if target_set_is_current(existing, active_symbols, float(budget_usd)):
+        return dict(existing)
+    target_set, _ = calculate_allocation_target_set(
+        configured_symbols=configured_symbols,
+        active_symbols=active_symbols,
+        positions=positions,
+        prices=prices,
+        budget_usd=float(budget_usd),
+        exit_only_symbols=exit_only_symbols,
+        entry_pending_symbols=entry_pending_symbols,
+        exit_only_invested_usd=exit_only_invested_usd,
+        fee_schedule=default_ibkr_us_stock_schedule(),
+        source=source,
+        allocation_id=allocation_id,
+        amount=amount,
+        currency=currency,
+        account_currency=account_currency,
+        usd_cad_rate=usd_cad_rate,
+        price_sources=price_sources,
+        price_bar_timestamps=price_bar_timestamps,
+        created_at=created_at,
+    )
+    return target_set
+
+
 def _order_row(o: Any) -> dict[str, Any]:
     return {
         "symbol": o.symbol,
@@ -641,6 +796,7 @@ def _order_row(o: Any) -> dict[str, Any]:
         "notional": round(float(o.notional), 2),
         "target_usd": round(float(o.target_usd), 2),
         "current_usd": round(float(o.current_usd), 2),
+        "target_shares": getattr(o, "target_shares", None),
     }
 
 
@@ -651,6 +807,7 @@ def _skip_row(s: Any) -> dict[str, Any]:
         "target_usd": round(float(s.target_usd), 2),
         "current_usd": round(float(s.current_usd), 2),
         "price": None if s.price is None else round(float(s.price), 4),
+        "target_shares": getattr(s, "target_shares", None),
     }
 
 
@@ -693,8 +850,9 @@ def preview_rebalance_to_equal(
     bounce_ok: Mapping[str, bool] | None = None,
     gate_reasons: Mapping[str, str] | None = None,
     exit_only_invested_usd: float = 0.0,
+    target_shares: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Dry-run equal-sleeve rebalance (no orders)."""
+    """Dry-run fixed-share rebalance (no orders)."""
     plan = plan_rebalance_to_equal(
         symbols,
         positions,
@@ -704,6 +862,7 @@ def preview_rebalance_to_equal(
         bounce_ok=bounce_ok,
         gate_reasons=gate_reasons,
         exit_only_invested_usd=float(exit_only_invested_usd),
+        target_shares=target_shares,
     )
     return _rebalance_summary(plan, dry_run=True, budget_usd=float(budget_usd))
 
@@ -749,6 +908,32 @@ def preview_rebalance_from_broker(
     else:
         spendable = float(spendable_usd)
     exit_only_inv = _exit_only_invested_usd(chosen, positions, prices)
+    counter_state = _state_for_update(chosen)
+    configured_symbols, active_symbols, entry_pending_symbols, context_exit_syms = _allocation_symbol_context(
+        chosen, syms
+    )
+    if set(context_exit_syms) != set(exit_syms):
+        exit_syms = set(context_exit_syms)
+    snap_for_meta = broker.get_account_snapshot()
+    fx_rates = getattr(snap_for_meta, "fx_rates", None) or {}
+    try:
+        target_set = _current_or_transient_target_set(
+            counter_state,
+            configured_symbols=configured_symbols,
+            active_symbols=active_symbols,
+            positions=positions,
+            prices=prices,
+            budget_usd=float(budget_usd),
+            exit_only_symbols=sorted(exit_syms),
+            entry_pending_symbols=entry_pending_symbols,
+            exit_only_invested_usd=exit_only_inv,
+            source="manual_rebalance_preview",
+            account_currency=str(getattr(snap_for_meta, "account_currency", "USD")),
+            usd_cad_rate=(float(fx_rates.get("USD")) if fx_rates.get("USD") is not None else None),
+            price_sources=price_sources,
+        )
+    except TargetGenerationError as exc:
+        return _target_generation_summary(exc, symbols=syms, budget_usd=float(budget_usd), dry_run=True)
     summary = preview_rebalance_to_equal(
         symbols=syms,
         positions=positions,
@@ -758,8 +943,9 @@ def preview_rebalance_from_broker(
         bounce_ok=bounce_ok,
         gate_reasons=gate_reasons,
         exit_only_invested_usd=exit_only_inv,
+        target_shares=target_set.get("target_shares") or {},
     )
-    counter_state = _state_for_update(chosen)
+    summary["allocation_target_set"] = target_set_public_summary(target_set)
     reset_order_counters_if_new_day(counter_state)
     return _apply_order_cap_preview(
         summary,
@@ -784,6 +970,7 @@ def _rebalance_summary(
         "deployable_budget_usd": round(float(plan.deployable_budget_usd), 2),
         "exit_only_invested_usd": round(float(plan.exit_only_invested_usd), 2),
         "target_per_sleeve": round(float(plan.target_per_sleeve), 2),
+        "target_shares": dict(plan.target_shares or {}),
         "n_symbols": int(plan.n_symbols),
         "sells": sells,
         "buys": buys,
@@ -874,9 +1061,39 @@ def _sync_state_after_rebalance(
         if sym in assets:
             assets[sym]["shares"] = max(0.0, float(sh))
 
+    # Reconcile the fixed-share row contract after fills. In particular, a
+    # completed allocation sell must clear required_sell_qty so the ordinary
+    # worker does not sell the same excess a second time.
+    target_set = raw.get("allocation_target_set")
+    if isinstance(target_set, dict) and target_set.get("target_shares"):
+        context_symbols = list(target_set.get("active_symbols") or sorted(positions))
+        configured, active_symbols, entry_pending_symbols, exit_symbols = _allocation_symbol_context(
+            paths, context_symbols
+        )
+        entry_pending_symbols = [
+            symbol for symbol in entry_pending_symbols if symbol not in {str(s).upper() for s in bought}
+        ]
+        sync_rows_from_target_set(
+            raw,
+            target_set=target_set,
+            configured_symbols=configured,
+            active_symbols=active_symbols,
+            positions=positions,
+            exit_only_symbols=exit_symbols,
+            entry_pending_symbols=entry_pending_symbols,
+            reference_prices=prices,
+        )
+        for sym, fill in (buy_fills or {}).items():
+            row = assets.get(str(sym).upper())
+            if not isinstance(row, dict) or not row.get("topup_pending"):
+                continue
+            fill_price = float(fill.get("avg_price", 0.0) or 0.0)
+            if fill_price > 0:
+                row["topup_trough"] = fill_price
+
     _write_state(paths, raw)
 
-    picker_paths = PickerPaths(project_root=paths.project_root)
+    picker_paths = PickerPaths(project_root=paths.project_root, account_id=paths.account_id)
     active = load_active(picker_paths.active_selection_path)
     if active is not None:
         dirty = False
@@ -896,12 +1113,13 @@ def execute_rebalance_to_equal(
     paths: LivePaths | None = None,
     pause_worker: bool = True,
     now: datetime | None = None,
-    sell_targets: Mapping[str, float] | None = None,
     state: dict[str, Any] | None = None,
     entry_closes: Mapping[str, Sequence[float]] | None = None,
     allocation_id: str | None = None,
+    allocation_amount: float | None = None,
+    allocation_currency: str | None = None,
 ) -> dict[str, Any]:
-    """Equal-sleeve rebalance: SELL overweight, BUY underweight after a bounce.
+    """Rebalance toward the authoritative fixed-share allocation target set.
 
     Stops live-worker for the duration when ``pause_worker`` and not dry_run.
     """
@@ -924,7 +1142,8 @@ def execute_rebalance_to_equal(
         reset_order_counters_if_new_day(counter_state, now)
         order_cap = _configured_daily_order_cap(chosen)
         cap_skips: list[RebalanceSkip] = []
-        set_trading_budget_usd(chosen, float(budget_usd), state=counter_state)
+        if not dry_run:
+            set_trading_budget_usd(chosen, float(budget_usd), state=counter_state)
         positions = {
             str(k).upper(): float(v) for k, v in (broker.get_positions() or {}).items()
         }
@@ -945,6 +1164,104 @@ def execute_rebalance_to_equal(
                     prices[key] = px
                     price_sources[key] = "state_last_price"
 
+        configured_symbols, active_symbols, entry_pending_symbols, context_exit_syms = _allocation_symbol_context(
+            chosen, syms
+        )
+        if set(context_exit_syms) != set(exit_syms):
+            exit_syms = set(context_exit_syms)
+        exit_only_inv = _exit_only_invested_usd(chosen, positions, prices)
+        target_snapshot = broker.get_account_snapshot()
+        target_fx_rates = getattr(target_snapshot, "fx_rates", None) or {}
+        prior_target_id = str((counter_state.get("allocation_target_set") or {}).get("target_set_id") or "")
+        try:
+            target_prices = dict(prices)
+            target_price_sources = dict(price_sources)
+            target_price_bar_timestamps: dict[str, str] = {}
+            target_exit_only_inv = exit_only_inv
+            existing_target_set = counter_state.get("allocation_target_set")
+            target_created_at = (now or datetime.now(timezone.utc)).isoformat()
+            if not target_set_is_current(existing_target_set, active_symbols, float(budget_usd)):
+                target_price_symbols = list(dict.fromkeys([*active_symbols, *sorted(exit_syms)]))
+                target_prices = broker_target_price_snapshot(broker, target_price_symbols)
+                target_price_sources = {symbol: "broker_live_quote_snapshot" for symbol in target_price_symbols}
+                target_price_bar_timestamps = {symbol: target_created_at for symbol in target_price_symbols}
+                target_exit_positions = {
+                    symbol: float(positions.get(symbol, 0.0) or 0.0) for symbol in exit_syms
+                }
+                target_exit_only_inv = invested_usd(target_exit_positions, target_prices)
+            if dry_run:
+                target_set = _current_or_transient_target_set(
+                    counter_state,
+                    configured_symbols=configured_symbols,
+                    active_symbols=active_symbols,
+                    positions=positions,
+                    prices=target_prices,
+                    budget_usd=float(budget_usd),
+                    exit_only_symbols=sorted(exit_syms),
+                    entry_pending_symbols=entry_pending_symbols,
+                    exit_only_invested_usd=target_exit_only_inv,
+                    source="capital_plan_preview" if allocation_id else "manual_rebalance_preview",
+                    allocation_id=allocation_id,
+                    amount=allocation_amount,
+                    currency=allocation_currency,
+                    account_currency=str(getattr(target_snapshot, "account_currency", "USD")),
+                    usd_cad_rate=(float(target_fx_rates.get("USD")) if target_fx_rates.get("USD") is not None else None),
+                    price_sources=target_price_sources,
+                    price_bar_timestamps=target_price_bar_timestamps,
+                    created_at=target_created_at,
+                )
+                targets_changed = False
+            else:
+                target_set, targets_changed = ensure_allocation_target_set(
+                    counter_state,
+                    configured_symbols=configured_symbols,
+                    active_symbols=active_symbols,
+                    positions=positions,
+                    prices=target_prices,
+                    budget_usd=float(budget_usd),
+                    exit_only_symbols=sorted(exit_syms),
+                    entry_pending_symbols=entry_pending_symbols,
+                    exit_only_invested_usd=target_exit_only_inv,
+                    fee_schedule=default_ibkr_us_stock_schedule(),
+                    source="capital_plan" if allocation_id else "manual_rebalance",
+                    allocation_id=allocation_id,
+                    amount=allocation_amount,
+                    currency=allocation_currency,
+                    account_currency=str(getattr(target_snapshot, "account_currency", "USD")),
+                    usd_cad_rate=(float(target_fx_rates.get("USD")) if target_fx_rates.get("USD") is not None else None),
+                    price_sources=target_price_sources,
+                    price_bar_timestamps=target_price_bar_timestamps,
+                    created_at=target_created_at,
+                )
+        except TargetGenerationError as exc:
+            return _target_generation_summary(
+                exc,
+                symbols=syms,
+                budget_usd=float(budget_usd),
+                dry_run=dry_run,
+            )
+        target_id = str(target_set.get("target_set_id") or "")
+        if targets_changed:
+            _write_state(chosen, counter_state)
+        if not dry_run and target_id and target_id != prior_target_id:
+            AuditLog(chosen.audit_log_path).append(
+                "allocation_target_set_created",
+                {
+                    "target_set_id": target_id,
+                    "source": target_set.get("source"),
+                    "allocation_id": target_set.get("allocation_id"),
+                    "budget_usd": target_set.get("budget_usd"),
+                    "target_shares": target_set.get("target_shares"),
+                    "estimated_cost_usd": target_set.get("estimated_cost_usd"),
+                    "estimated_unallocated_usd": target_set.get("estimated_unallocated_usd"),
+                    "created_at_utc": target_set.get("created_at_utc"),
+                    "reason": "Fixed allocation targets created: " + ", ".join(
+                        f"{symbol} {shares} sh"
+                        for symbol, shares in (target_set.get("target_shares") or {}).items()
+                    ),
+                },
+            )
+
         bounce_ok, gate_reasons, gate_details = _allocation_gate_map(
             chosen,
             syms,
@@ -957,7 +1274,41 @@ def execute_rebalance_to_equal(
             price_sources=price_sources,
             now=now,
         )
-        snap = broker.get_account_snapshot()
+        drift_eval = evaluate_target_budget_drift(
+            target_set,
+            positions=positions,
+            prices=prices,
+            fee_schedule=default_ibkr_us_stock_schedule(),
+            evaluated_at=(now or datetime.now(timezone.utc)).isoformat(),
+        )
+        drift_is_approved = target_drift_approved(target_set, drift_eval)
+        drift_blocks_buys = bool(drift_eval.get("over_budget")) and not drift_is_approved
+        if drift_blocks_buys:
+            target_set["drift_status"] = "over_budget_pending_review"
+        elif drift_eval.get("over_budget") and drift_is_approved:
+            target_set["drift_status"] = "approved_over_budget"
+        else:
+            target_set["drift_status"] = "within_budget"
+        target_set["latest_budget_drift"] = drift_eval
+        if not dry_run and isinstance(counter_state.get("allocation_target_set"), dict):
+            if str((counter_state.get("allocation_target_set") or {}).get("target_set_id") or "") == str(target_set.get("target_set_id") or ""):
+                counter_state["allocation_target_set"] = dict(target_set)
+                _write_state(chosen, counter_state)
+        if drift_blocks_buys:
+            from math import floor
+            for sym in syms:
+                key = str(sym).upper()
+                target_qty = int((target_set.get("target_shares") or {}).get(key, 0) or 0)
+                held_qty = int(floor(max(0.0, float(positions.get(key, 0.0) or 0.0)) + 1e-9))
+                if target_qty > held_qty:
+                    bounce_ok[key] = False
+                    gate_reasons[key] = "hard_budget_drift"
+                    details = dict(gate_details.get(key) or {})
+                    details["hard_budget_drift"] = drift_eval
+                    details["gate"] = "hard_budget_drift"
+                    gate_details[key] = details
+
+        snap = target_snapshot
         spendable = float(getattr(snap, "spendable_usd", 0.0) or 0.0)
         exit_only_inv = _exit_only_invested_usd(chosen, positions, prices)
 
@@ -970,34 +1321,17 @@ def execute_rebalance_to_equal(
             bounce_ok=bounce_ok,
             gate_reasons=gate_reasons,
             exit_only_invested_usd=exit_only_inv,
+            target_shares=target_set.get("target_shares") or {},
         )
-        if sell_targets is not None:
-            fixed_sells = []
-            from math import floor
-            for sym, target_shares in sell_targets.items():
-                key = str(sym).upper()
-                px = float(prices.get(key) or 0.0)
-                held = max(0.0, float(positions.get(key, 0.0) or 0.0))
-                qty = min(float(floor(held)), float(floor(max(0.0, held - float(target_shares)))))
-                if px > 0 and qty >= 1:
-                    fixed_sells.append(RebalanceOrder(key, "SELL", qty, px, qty * px,
-                                                      float(plan.target_per_sleeve), held * px))
-            plan = RebalancePlanResult(
-                orders=fixed_sells + plan.buys,
-                skipped=plan.skipped,
-                target_per_sleeve=plan.target_per_sleeve,
-                n_symbols=plan.n_symbols,
-                deployable_budget_usd=plan.deployable_budget_usd,
-                exit_only_invested_usd=plan.exit_only_invested_usd,
-            )
         summary = _rebalance_summary(plan, dry_run=dry_run, budget_usd=float(budget_usd))
+        summary["allocation_target_set"] = target_set_public_summary(target_set)
         if dry_run:
             summary = _apply_order_cap_preview(summary, counter_state, order_cap)
         summary["gate_details"] = gate_details
         if dry_run or not plan.orders:
             return summary
 
-        ib = getattr(broker, "ib", None)
+        ib = getattr(_market_data_broker(broker), "ib", None)
         sold_syms: list[str] = []
         submitted_sells: list[RebalanceOrder] = []
         for o in plan.sells:
@@ -1075,6 +1409,7 @@ def execute_rebalance_to_equal(
             bounce_ok=bounce_ok,
             gate_reasons=gate_reasons,
             exit_only_invested_usd=exit_only_inv_after,
+            target_shares=target_set.get("target_shares") or {},
         )
         bought_syms: list[str] = []
         submitted_buys: list[RebalanceOrder] = []
@@ -1147,18 +1482,13 @@ def execute_rebalance_to_equal(
             n_symbols=plan.n_symbols,
             deployable_budget_usd=plan_buys.deployable_budget_usd,
             exit_only_invested_usd=plan_buys.exit_only_invested_usd,
+            target_shares={str(k).upper(): int(v or 0) for k, v in (target_set.get("target_shares") or {}).items()},
         )
         out = _rebalance_summary(
             final_plan, dry_run=False, budget_usd=float(budget_usd), executed=True
         )
         out["gate_details"] = gate_details
-        if sell_targets is None:
-            out["sell_targets"] = {
-                o.symbol: max(0.0, float(positions.get(o.symbol, 0.0) or 0.0) - float(o.shares))
-                for o in submitted_sells
-            }
-        else:
-            out["sell_targets"] = {str(k).upper(): float(v) for k, v in sell_targets.items()}
+        out["allocation_target_set"] = target_set_public_summary(target_set)
         return out
     finally:
         if worker_paused:
@@ -1235,20 +1565,31 @@ def execute_scheduled_allocation(
                 paths=chosen,
                 pause_worker=False,
                 now=now,
-                sell_targets=plan.sell_targets,
                 state=state,
                 entry_closes=entry_closes,
                 allocation_id=plan.id,
+                allocation_amount=plan.amount,
+                allocation_currency=plan.currency,
             )
         skipped = list(result.get("skipped") or [])
-        retryable_reasons = {"bounce_gate", "cash_clamp", "entry_history_pending", "entry_bounce_waiting", "order_cap"}
+        retryable_reasons = {
+            "bounce_gate",
+            "cash_clamp",
+            "entry_history_pending",
+            "entry_bounce_waiting",
+            "order_cap",
+            "hard_budget_drift",
+            "target_price_pending",
+            "target_generation_pending",
+        }
         retryable = [row for row in skipped if row.get("reason") in retryable_reasons]
         blocking = [row for row in skipped if row.get("reason") not in retryable_reasons | {"zero_quantity"}]
         plan.result = {**result, "budget_usd": budget_usd}
+        target_set = result.get("allocation_target_set")
+        if isinstance(target_set, dict) and target_set.get("target_set_id"):
+            plan.target_set_id = str(target_set.get("target_set_id"))
         if plan.symbols is None:
             plan.symbols = list(symbols)
-        if plan.sell_targets is None:
-            plan.sell_targets = dict(result.get("sell_targets") or {})
         if blocking:
             plan.status = DEFERRED
             plan.note = "Allocation needs review: " + ", ".join(
@@ -1370,7 +1711,7 @@ def execute_reduce_to_budget(
                 )
             return summary
 
-        ib = getattr(broker, "ib", None)
+        ib = getattr(_market_data_broker(broker), "ib", None)
 
         def submit_counted_reduce_order(symbol: str, side: str, quantity: float):
             if str(side).upper() != "SELL":

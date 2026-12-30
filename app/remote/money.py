@@ -290,7 +290,9 @@ def position_rows(
     }
     total = float(nav) if nav and nav > 0 else book_nav(positions)
     flat_n = sum(1 for row in (positions or []) if float(row.get("shares") or 0.0) <= 0)
-    # Equal-sleeve target for dashboard copy: (budget − exit_only) / N actives.
+    # Indicative dollar sleeve value for dashboard copy. Authoritative sizing is
+    # the fixed target-share contract; exit-only transition inventory does not
+    # permanently shrink active slots.
     equal_target = None
     target_budget_usd = (
         float(allocation_target_usd)
@@ -299,25 +301,16 @@ def position_rows(
     )
     if use_account_cash and target_budget_usd is not None and float(target_budget_usd) > 0:
         n_eq = 0
-        exit_only_inv = 0.0
         for prow in positions or []:
             psym = str(prow.get("symbol") or "")
             pflag = flags.get(psym) if psym else None
-            shares_p = float(prow.get("shares") or 0.0)
-            try:
-                px_p = float(prow.get("price") or 0.0)
-            except (TypeError, ValueError):
-                px_p = 0.0
             if pflag and pflag.get("exit_only"):
-                if shares_p > 0 and px_p > 0:
-                    exit_only_inv += shares_p * px_p
                 continue
             n_eq += 1
         if n_eq <= 0:
             n_eq = len(positions or [])
         if n_eq > 0:
-            deployable = max(0.0, float(target_budget_usd) - exit_only_inv)
-            equal_target = deployable / float(n_eq)
+            equal_target = float(target_budget_usd) / float(n_eq)
     gate_details: dict[str, dict[str, Any]] = {}
     gate_allowed: dict[str, bool] = {}
     gate_reasons: dict[str, str] = {}
@@ -342,8 +335,6 @@ def position_rows(
     if use_account_cash and available_cash is not None and flat_n > 0:
         # available_cash is already flat_buy_pool (underweight longs reserved).
         buy_budget = max(0.0, float(available_cash)) / float(flat_n)
-        if equal_target is not None:
-            buy_budget = min(buy_budget, float(equal_target))
 
     out: list[dict[str, Any]] = []
     for row in positions or []:
@@ -443,6 +434,8 @@ def position_rows(
                 "required_sell_order_id": row.get("required_sell_order_id"),
                 "first_entry_filled_at": row.get("first_entry_filled_at"),
                 "topup_pending": bool(row.get("topup_pending")),
+                "base_target_shares": int(row.get("base_target_shares") or 0),
+                "target_set_id": row.get("target_set_id"),
                 "market_open": market_open,
                 "global_blocker": global_blocker,
             }
@@ -729,7 +722,12 @@ def live_money_snapshot(
                 for r in picker_active
                 if r.get("symbol") and not r.get("exit_only")
             ] or syms
-        # Flat signal buys reserve underweight long gaps (e.g. P at 70k of 100k).
+        target_map = {
+            str(r.get("symbol") or "").upper(): int(r.get("base_target_shares") or 0)
+            for r in book_positions
+            if r.get("symbol")
+        }
+        # Flat signal buys reserve fixed-share top-up gaps in underweight longs.
         buy_pool_usd = flat_buy_pool_usd(
             trading_budget_usd,
             symbols=syms,
@@ -737,6 +735,7 @@ def live_money_snapshot(
             prices=px_map,
             invested_usd=invested_usd_marks,
             spendable_usd=float(spendable_for_shares),
+            target_shares=target_map,
         ) if trading_budget_usd is not None else unused_raw
         if trading_budget_usd is not None:
             unused_usd = unused_budget(float(trading_budget_usd), invested_usd_marks)

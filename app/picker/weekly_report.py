@@ -236,7 +236,7 @@ def _account_report(root: Path, account, now: datetime) -> tuple[list[str], floa
                 months = row.get("monthly_results") or []
                 latest = months[-1] if months else {}
                 lines.append(
-                    f"    {index}. {row.get('symbol')}: {int(row.get('shares_budget') or 0)} base shares"
+                    f"    {index}. {row.get('symbol')}: {int(row.get('shares_budget') or 0)} estimated shares"
                     f"{' (VOO fallback)' if row.get('fallback') else ''}; "
                     f"buy {float(row.get('buy_rise') or 0) * 100:g}%, "
                     f"sell {float(row.get('sell_drop') or 0) * 100:g}%, "

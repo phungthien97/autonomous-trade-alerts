@@ -37,7 +37,7 @@ Priority meanings:
 | 5 | P1 | In progress | Capital-plan order counting/cap semantics | Shared-cap policy implemented/deployed; awaiting supervised regular-hours cycle. |
 | 6 | P1 | Open | Remote deployment not reproducible from git | Still hot-deploying targeted files; no clean remote baseline yet. |
 | 7 | P1 | Open | Strategy economics/whipsaw losses | Requires separate economic validation before real money. |
-| 8 | P1 | Open | Dollar targets conflict with share targets | Design not yet fixed. |
+| 8 | P1 | In progress | Dollar targets conflict with share targets | Fixed-share target-set model implemented locally; awaiting deployment and supervised cycle. |
 | 9 | P1 | Open | Mixed allocation price-source freshness | Design not yet fixed. |
 | 10 | P2 | Done | Bounce gate before zero-quantity completion | Fixed, deployed, verified, and closed. |
 | 11 | P2 | Open | Picker may select negative-edge names | Needs policy decision and backtest review. |
@@ -599,16 +599,33 @@ Keep this table synchronized whenever a numbered item changes state.
   can continue chasing a different share target, causing over- or
   under-allocation relative to the user-approved dollar plan.
 
-  **Fix direction.**
+  **Chosen design.** Fixed whole-share targets are authoritative. The entered
+  CAD/USD amount is a hard budget and approximate initial allocation. During a
+  regular-hours allocation execution the budget is converted once, atomically,
+  into whole-share targets using one dedicated fresh broker-quote snapshot.
+  Later price movement does not retarget shares. Capital-plan orders, ordinary
+  base top-ups, required allocation sells, base/extra accounting, previews, and
+  dashboard target displays all consume the same versioned target set.
 
-  - Choose one authoritative allocation model: fixed-dollar sleeve or fixed
-    share sleeve.
-  - If fixed-dollar is authoritative, derive share targets only at execution
-    time and do not let stale share targets outlive the plan.
-  - If fixed-share is authoritative, make the capital plan explicitly freeze
-    and report those share targets.
-  - Store target provenance: plan ID, calculation time, price, FX rate, and
-    rounding rule.
+  **Implementation status.**
+
+  - Target-set provenance includes target-set ID, source, allocation ID,
+    amount/currency, budget, reference prices, price source/timestamps,
+    estimated cost, unallocated cash, account currency, FX rate, and creation
+    time.
+  - Missing target prices abort the whole generation attempt and retry; they
+    no longer leave a mixed partially updated target state.
+  - If current prices later make the fixed target set exceed the hard budget,
+    allocation buys pause until prices fall or the user explicitly approves the
+    current estimated cost. Approval is bounded to that cost only.
+  - Picker share counts are now presented as estimates; the live target set is
+    authoritative.
+  - Local regression coverage includes atomic retry, capital-plan execution,
+    partial fills, required-sell cleanup, dry-run non-mutation, hard-budget
+    drift approval, worker integration, and dashboard copy.
+
+  **Remaining verification.** Deploy to Paper, migrate existing hidden targets,
+  create/confirm the corrected allocation, and supervise a regular-hours cycle.
 
   **Acceptance criteria.**
 

@@ -752,7 +752,7 @@ def test_reduce_respects_existing_shared_daily_order_cap(tmp_path) -> None:
     assert risk["open_incident"]["kind"] == "max_orders"
 
 
-def test_zero_quantity_allocation_completes_even_when_topup_gate_waits(tmp_path) -> None:
+def test_allocation_completes_without_trade_when_position_already_matches_fixed_target(tmp_path) -> None:
     paths = _paths(tmp_path)
     schedule_allocation(paths, amount=100.0, currency="USD")
     broker = InMemoryBroker(
@@ -768,7 +768,8 @@ def test_zero_quantity_allocation_completes_even_when_topup_gate_waits(tmp_path)
     )
 
     assert result is not None and result["status"] == COMPLETED
-    assert result["skipped"][0]["reason"] == "zero_quantity"
+    assert result["skipped"] == []
+    assert result["allocation_target_set"]["target_shares"]["AAA"] == 3
     assert not broker.orders
     plan = load_capital_plan(paths.capital_plan_path)
     assert plan is not None and plan.status == COMPLETED
@@ -1140,3 +1141,199 @@ def test_worker_topup_gate_preview_does_not_seed_persistent_trough_after_hours(t
     assert detail["fresh_start"] is True
     assert "AAA" not in state.get("rebalance_troughs", {})
     assert "AAA" not in state.get("rebalance_trough_meta", {})
+
+
+def test_scheduled_allocation_records_fixed_target_provenance(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=1000.0, currency="USD")
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0}, fractional=False)
+
+    result = execute_scheduled_allocation(
+        broker,
+        paths=paths,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+    )
+
+    assert result is not None
+    target_set = result.get("allocation_target_set")
+    assert isinstance(target_set, dict)
+    assert target_set["amount"] == 1000.0
+    assert target_set["currency"] == "USD"
+    assert target_set["budget_usd"] == 1000.0
+    assert target_set["target_shares"]["AAA"] > 0
+    assert target_set["symbols"]["AAA"]["reference_price"] == 100.0
+    assert target_set["symbols"]["AAA"]["estimated_cost_usd"] <= 1000.0
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    row = state["assets"]["AAA"]
+    assert row["base_target_shares"] == target_set["target_shares"]["AAA"]
+    assert row["target_set_id"] == target_set["target_set_id"]
+    assert state["allocation_target_set"]["target_set_id"] == target_set["target_set_id"]
+
+
+def test_completed_allocation_sell_clears_required_sell_row(tmp_path) -> None:
+    from app.live.control import execute_rebalance_to_equal
+
+    paths = _paths(tmp_path)
+    broker = InMemoryBroker(
+        0.0,
+        positions={"AAA": 5.0},
+        last_prices={"AAA": 30.0},
+    )
+
+    result = execute_rebalance_to_equal(
+        broker,
+        symbols=["AAA"],
+        budget_usd=150.0,
+        dry_run=False,
+        paths=paths,
+        pause_worker=False,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        allocation_id="plan-1",
+    )
+
+    assert result["orders"]
+    assert broker.get_positions()["AAA"] == 4.0
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    row = state["assets"]["AAA"]
+    assert row["base_target_shares"] == 4
+    assert row["required_sell_qty"] == 0.0
+
+
+def test_partial_first_allocation_fill_sets_fixed_target_topup(tmp_path) -> None:
+    from app.live.control import execute_rebalance_to_equal
+
+    paths = _paths(tmp_path)
+    broker = InMemoryBroker(
+        1000.0,
+        last_prices={"AAA": 30.0},
+        fractional=False,
+        partial_fill_ratio=0.5,
+    )
+
+    result = execute_rebalance_to_equal(
+        broker,
+        symbols=["AAA"],
+        budget_usd=150.0,
+        dry_run=False,
+        paths=paths,
+        pause_worker=False,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        entry_closes={"AAA": [29.0] * 20},
+        allocation_id="plan-1",
+    )
+
+    assert result["orders"]
+    assert broker.get_positions()["AAA"] == pytest.approx(2.0)
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    row = state["assets"]["AAA"]
+    assert row["base_target_shares"] == 4
+    assert row["topup_pending"] is True
+    assert row["topup_trough"] == pytest.approx(30.0)
+
+
+def test_allocation_dry_run_does_not_mutate_budget_or_target_state(tmp_path) -> None:
+    from app.live.control import execute_rebalance_to_equal
+
+    paths = _paths(tmp_path)
+    config = load_live_config(paths.config_path)
+    config.trading_budget_usd = 1000.0
+    save_live_config(paths.config_path, config)
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+
+    result = execute_rebalance_to_equal(
+        broker,
+        symbols=["AAA"],
+        budget_usd=500.0,
+        dry_run=True,
+        paths=paths,
+        pause_worker=False,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        entry_closes={"AAA": [98.0] * 20},
+        allocation_id="preview-plan",
+    )
+
+    assert result["allocation_target_set"]["target_shares"]["AAA"] > 0
+    assert load_live_config(paths.config_path).trading_budget_usd == 1000.0
+    if paths.state_path.exists():
+        state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+        assert "allocation_target_set" not in state
+        assert state.get("trading_budget_usd") != 500.0
+
+
+def test_capital_allocation_retries_atomically_after_missing_target_price(tmp_path) -> None:
+    paths = LivePaths(project_root=tmp_path)
+    paths.state_dir.mkdir(parents=True)
+    save_live_config(
+        paths.config_path,
+        LiveConfig(
+            symbols=["AAA", "BBB"],
+            assets=[SymbolParams("AAA"), SymbolParams("BBB")],
+            trading_enabled=True,
+        ),
+    )
+    schedule_allocation(paths, amount=500.0, currency="USD")
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0}, fractional=False)
+    kwargs = dict(
+        paths=paths,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        entry_closes={"AAA": [98.0] * 20, "BBB": [48.0] * 20},
+    )
+
+    first = execute_scheduled_allocation(broker, **kwargs)
+    assert first is not None and first["status"] == PARTIAL
+    assert not broker.orders
+    assert first["skipped"][0]["reason"] == "target_generation_pending"
+    state = json.loads(paths.state_path.read_text(encoding="utf-8")) if paths.state_path.exists() else {}
+    assert "allocation_target_set" not in state
+
+    broker.last_prices["BBB"] = 50.0
+    second = execute_scheduled_allocation(broker, **kwargs)
+    assert second is not None
+    assert broker.orders
+    target_set = second["allocation_target_set"]
+    assert set(target_set["target_shares"]) == {"AAA", "BBB"}
+    assert target_set["symbols"]["AAA"]["price_source"] == "broker_live_quote_snapshot"
+
+
+def test_hard_budget_drift_blocks_then_explicit_approval_allows_allocation(tmp_path) -> None:
+    from app.live.control import approve_allocation_target_drift
+
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=500.0, currency="USD")
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0}, fractional=False)
+    at = datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc)
+
+    first = execute_scheduled_allocation(
+        broker,
+        paths=paths,
+        now=at,
+        entry_closes={"AAA": [99.5] * 20},
+    )
+    assert first is not None and first["status"] == PARTIAL
+    assert first["skipped"][0]["reason"] == "entry_bounce_waiting"
+    assert not broker.orders
+
+    broker.last_prices["AAA"] = 200.0
+    second = execute_scheduled_allocation(
+        broker,
+        paths=paths,
+        now=at,
+        entry_closes={"AAA": [100.0] * 20},
+    )
+    assert second is not None and second["status"] == PARTIAL
+    assert second["skipped"][0]["reason"] == "hard_budget_drift"
+    assert not broker.orders
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert state["allocation_target_set"]["drift_status"] == "over_budget_pending_review"
+
+    approval = approve_allocation_target_drift(paths)
+    assert approval["budget_drift_approval"]["approved_estimated_cost_usd"] > 500.0
+    third = execute_scheduled_allocation(
+        broker,
+        paths=paths,
+        now=at,
+        entry_closes={"AAA": [100.0] * 20},
+    )
+    assert third is not None
+    assert broker.orders
+    assert third["allocation_target_set"]["drift_status"] == "approved_over_budget"
