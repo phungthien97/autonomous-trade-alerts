@@ -37,6 +37,11 @@ def archive_live_state(paths: LivePaths, backup_root: Path, *, label: str) -> Pa
         shutil.copytree(paths.state_dir, dest / "live-pre-reset")
     else:
         (dest / "live-pre-reset").mkdir(parents=True, exist_ok=True)
+    # Active picker rows control the same experiment (symbols, thresholds, and
+    # entry/exit-only flags), so preserve them with the live-state archive.
+    picker_dir = paths.state_dir.parent / "picker"
+    if picker_dir.exists():
+        shutil.copytree(picker_dir, dest / "picker-pre-reset")
     return dest
 
 

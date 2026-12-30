@@ -34,9 +34,13 @@ def test_archive_clear_and_write_clean_baseline_state(tmp_path):
     AuditLog(paths.audit_log_path).append("fill", {"symbol": "AAA", "side": "SELL"})
     for name in ("allocation.json", "capital_plan.json", "idempotency.json", "baseline_value.csv"):
         (paths.state_dir / name).write_text("{}", encoding="utf-8")
+    picker = paths.state_dir.parent / "picker"
+    picker.mkdir(parents=True)
+    (picker / "active_selection.json").write_text('{"symbols": []}', encoding="utf-8")
 
     archive = archive_live_state(paths, tmp_path / "backups", label="item7-test")
     assert (archive / "live-pre-reset" / "config.json").exists()
+    assert (archive / "picker-pre-reset" / "active_selection.json").exists()
     preserved = preserve_post_flatten_audit(paths, archive)
     assert preserved is not None and preserved.exists()
     removed = clear_experiment_files(paths)

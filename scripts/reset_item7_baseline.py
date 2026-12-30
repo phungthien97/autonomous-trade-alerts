@@ -39,8 +39,21 @@ def _json(payload):
     print(json.dumps(payload, indent=2, sort_keys=True))
 
 
-def cancel_account_open_orders(broker: IbkrBroker, account_id: str, *, dry_run: bool) -> int:
-    rows = broker.get_open_orders(account_id)
+def cancel_account_open_orders(
+    broker: IbkrBroker,
+    account_id: str,
+    symbols: list[str],
+    *,
+    dry_run: bool,
+) -> int:
+    """Cancel open orders only for symbols in the scoped bot book."""
+    allowed = {str(symbol).upper() for symbol in symbols}
+    rows = []
+    for trade in broker.get_open_orders(account_id):
+        contract = getattr(trade, "contract", None)
+        symbol = str(getattr(contract, "symbol", "") or "").upper()
+        if symbol in allowed:
+            rows.append(trade)
     if dry_run:
         return len(rows)
     ib = getattr(broker, "ib", None)
@@ -101,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
 
         archive = archive_live_state(paths, backup_root, label="item7-baseline-reset")
         broker = IbkrBroker(account_id=args.account_id)
-        cancelled = cancel_account_open_orders(broker, args.account_id, dry_run=False)
+        cancelled = cancel_account_open_orders(broker, args.account_id, book, dry_run=False)
         positions = scoped_bot_positions(paths, broker.get_positions(args.account_id) or {})
         flatten_longs(
             broker,
