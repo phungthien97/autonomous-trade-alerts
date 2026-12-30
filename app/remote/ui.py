@@ -2406,6 +2406,13 @@ def _render_trading_budget_section(
                             f"Reduce done: {len(sells)} sell(s), "
                             f"≈ {_show(result.get('notional', 0))}"
                         )
+                        skipped = result.get("skipped") or []
+                        if skipped:
+                            details = ", ".join(
+                                f"{row.get('symbol', 'unknown')} ({str(row.get('reason', 'skipped')).replace('_', ' ')})"
+                                for row in skipped
+                            )
+                            st.warning(f"Some reduce orders were skipped: {details}")
                         if sells:
                             _show_table(
                                 st,

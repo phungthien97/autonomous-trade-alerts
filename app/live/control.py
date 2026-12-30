@@ -71,7 +71,14 @@ def _write_state(paths: LivePaths, state: Mapping[str, Any]) -> None:
     paths.state_path.parent.mkdir(parents=True, exist_ok=True)
     temp = paths.state_path.with_suffix(paths.state_path.suffix + ".tmp")
     temp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    temp.replace(paths.state_path)
+    for attempt in range(5):
+        try:
+            temp.replace(paths.state_path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
 
 
 def _configured_daily_order_cap(paths: LivePaths) -> int:
@@ -1349,6 +1356,18 @@ def execute_reduce_to_budget(
                     for s in plan
                     if orders_today_for_symbol(counter_state, s.symbol) >= order_cap
                 ]
+                capped = {
+                    str(row["symbol"]).upper()
+                    for row in summary["skipped"]
+                    if row.get("reason") == "order_cap"
+                }
+                summary["sells"] = [
+                    row for row in summary["sells"]
+                    if str(row.get("symbol") or "").upper() not in capped
+                ]
+                summary["notional"] = round(
+                    sum(float(row["notional"]) for row in summary["sells"]), 2
+                )
             return summary
 
         ib = getattr(broker, "ib", None)

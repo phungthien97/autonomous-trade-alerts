@@ -721,6 +721,17 @@ def test_reduce_respects_existing_shared_daily_order_cap(tmp_path) -> None:
         last_prices={"AAA": 100.0},
     )
 
+    preview = execute_reduce_to_budget(
+        broker,
+        budget_usd=0.0,
+        dry_run=True,
+        paths=paths,
+        pause_worker=False,
+        now=now,
+    )
+    assert preview["sells"] == []
+    assert any(row["reason"] == "order_cap" for row in preview["skipped"])
+
     result = execute_reduce_to_budget(
         broker,
         budget_usd=0.0,
