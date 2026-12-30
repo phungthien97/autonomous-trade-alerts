@@ -38,7 +38,7 @@ Priority meanings:
 | 6 | P1 | Open | Remote deployment not reproducible from git | Still hot-deploying targeted files; no clean remote baseline yet. |
 | 7 | P1 | Open | Strategy economics/whipsaw losses | Requires separate economic validation before real money. |
 | 8 | P1 | Done | Dollar targets conflict with share targets | Fixed-share 800k CAD Paper allocation completed with aligned targets. |
-| 9 | P1 | Open | Mixed allocation price-source freshness | Scheduled capital allocation now uses one timestamped snapshot; ordinary worker price inputs remain mixed. |
+| 9 | P1 | Done | Mixed allocation price-source freshness | Confirmed hourly/minute oracles are separated; Paper delayed minute data is explicit and slippage is excluded. |
 | 10 | P2 | Done | Bounce gate before zero-quantity completion | Fixed, deployed, verified, and closed. |
 | 11 | P2 | Open | Picker may select negative-edge names | Needs policy decision and backtest review. |
 | 12 | P2 | Open | Misleading currency/equity labels | Not yet fixed. |
@@ -692,48 +692,94 @@ Keep this table synchronized whenever a numbered item changes state.
 
 ---
 
-- [ ] **9. P1 — Allocation uses mixed price sources without a unified freshness contract**
+- [x] **9. P1 — Allocation uses mixed price sources without a unified freshness contract**
 
-  **Problem statement.** Allocation pricing can use broker portfolio marks for
+  **Problem statement.** Allocation pricing could use broker portfolio marks for
   held symbols and completed hourly bars for flat symbols. These inputs have
-  different timestamp and freshness semantics, but they are treated as a single
-  price map.
+  different timestamp and freshness semantics, but they were treated as a single
+  price map. Separately, IBKR's still-forming hourly/minute bars could be
+  mistaken for complete bars because wall-clock completion does not mean the
+  delayed feed has finished delivering the bar.
 
-  **Evidence.**
+  **Original evidence.**
 
-  - `_broker_prices()` first uses broker/portfolio prices when available.
-  - For missing symbols, it falls back to `latest_hourly_closes()`.
-  - Capital-plan results record a price but not enough source/freshness metadata
-    to compare decisions consistently.
+  - `_broker_prices()` first used broker/portfolio prices when available.
+  - For missing symbols, it fell back to `latest_hourly_closes()`.
+  - Capital-plan results recorded a price but not enough source/freshness
+    metadata to compare decisions consistently.
 
-  **Why this matters.** Bounce gates, sizing, and expected prices should be
-  based on a clearly defined price source. Mixing live-ish portfolio marks and
-  completed hourly bars can produce inconsistent decisions across symbols.
+  **Live failure evidence.** Before the fix, Paper sold all 444 SN at about
+  16:00 UTC using the still-forming 15:00 UTC hourly bar, then sold all 404
+  CRWD at about 17:00 UTC using the still-forming 16:00 UTC hourly bar. The
+  audit rows hardcoded `bar_complete: true`; delayed Paper data had not actually
+  finished those bars. The resulting flat SN/CRWD state was left unchanged for
+  observation rather than manually repaired.
 
-  **Partial progress — 2026-12-30.** Scheduled capital allocation no longer
-  mixes held-position portfolio marks with flat-symbol hourly bars. It uses one
-  complete timestamped intraday snapshot for conversion, gates, drift
-  evaluation, and sizing. The first production target set used the same delayed
-  14:33 UTC one-minute bar timestamp for every active symbol. Early-RTH worker
-  cycles can now run allocation-only before the first completed hourly decision
-  bar, and the predictable hourly warmup no longer creates a false outage.
-  Ordinary worker signal/top-up evaluation still uses the older mixed price
-  inputs, and Paper market data is delayed rather than real-time, so this item
-  remains open.
+  **Resolution — 2026-12-30.**
 
-  **Fix direction.**
+  - Established three explicit price domains:
+    - confirmed one-minute broker bars for allocation sizing, target-completion
+      risk, hard-budget evaluation, execution references, manual rebalance, and
+      reduce-to-budget;
+    - confirmed regular-hours hourly bars for ordinary trailing buy/sell
+      strategy decisions;
+    - broker portfolio/account marks for valuation/display only.
+  - A current-session bar is treated as complete only when the feed has advanced
+    into a later bar. Wall-clock time alone is no longer sufficient, and the
+    opening 09:30-10:00 ET half-hour bar is handled by the next bar start.
+  - Allocation snapshots are atomic: every symbol must share the same confirmed
+    minute-bar start or the whole snapshot fails closed. There is no portfolio
+    mark, stale state price, Yahoo, or streaming-quote fallback in allocation
+    sizing.
+  - Paper explicitly accepts delayed minute bars up to 30 minutes after bar
+    end. Other/real-money modes use a strict five-minute policy and therefore
+    fail closed if delayed allocation data is present.
+  - Worker rows, allocation gates, target sets, order intents, order audit rows,
+    and fill audit rows now carry source, bar start/end, capture time, age,
+    confirmation method, and delay classification.
+  - Dashboard health and allocation/reduce previews surface the confirmed
+    minute snapshot and explicitly label delayed Paper minute data, including
+    approximate age.
+  - Slippage calibration now uses only real-time-like confirmed-minute execution
+    references. Delayed Paper references, stale references, hourly decision
+    references, portfolio marks, test price-book references, and older
+    unlabelled legacy fills are excluded so market movement during the data
+    delay is not misclassified as broker execution slippage.
+  - The existing fixed-share target set remains grandfathered rather than
+    being regenerated merely because the oracle contract changed.
 
-  - Define a single allocation price oracle with explicit source, timestamp,
-    freshness, and fallback rules.
-  - Persist source/timestamp for every sizing and bounce decision.
-  - If live quotes are desired, implement them as a deliberate quote source
-    rather than an implicit side effect of portfolio position status.
+  **Paper validation — 2026-12-30.**
+
+  - Deployment backup: `/home/ubuntu/autonomous-trade-backups/price-oracle-deploy-20261230T170655Z`.
+  - At 17:12 UTC the worker still used the confirmed 15:00 UTC hourly bar
+    because the delayed feed had not yet confirmed 16:00. At 17:17 UTC it
+    adopted the 16:00 UTC hourly bar only after the feed had advanced into the
+    17:00 hour. This directly validates the completion rule.
+  - Allocation snapshots used one common confirmed minute timestamp for all
+    symbols, for example 17:06 UTC with `confirmation_method=later_bar_present`,
+    `data_delay_class=delayed_accepted`, and observed age about 15.7 minutes.
+  - Worker decision rows showed distinct hourly decision provenance and minute
+    execution references rather than one blurred price.
+  - Read-only manual rebalance and reduce-to-budget dry runs both used only
+    `ibkr_confirmed_minute_trade_close`; no portfolio-mark or state fallback
+    appeared.
+  - Recent legacy/delayed Paper fills measure as `None` for execution-slippage
+    calibration and therefore cannot contaminate the normal slippage estimate.
+  - Full test suite after deployment: **515 passed locally** and **515 passed
+    on the Paper VPS**.
+
+  **Residual real-money constraint.** Paper currently accepts delayed data by
+  explicit user decision. That is visible and auditable, but it is not a
+  real-money freshness policy. Before real-money use, market-data freshness and
+  subscription status must be reviewed again; strict mode is designed to fail
+  closed rather than trade real money on delayed allocation data.
 
   **Acceptance criteria.**
 
-  - Every allocation decision records price source and timestamp.
-  - All symbols in the same plan use a consistent freshness policy.
-  - Tests cover held versus flat symbols and stale/missing price cases.
+  - Every allocation decision records price source and timestamp — satisfied.
+  - All symbols in the same plan use a consistent freshness policy — satisfied.
+  - Tests cover held versus flat symbols and stale/missing price cases —
+    satisfied by committed regression coverage.
 
 ---
 
