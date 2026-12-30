@@ -37,8 +37,8 @@ Priority meanings:
 | 5 | P1 | In progress | Capital-plan order counting/cap semantics | Shared-cap policy implemented/deployed; awaiting supervised regular-hours cycle. |
 | 6 | P1 | Open | Remote deployment not reproducible from git | Still hot-deploying targeted files; no clean remote baseline yet. |
 | 7 | P1 | Open | Strategy economics/whipsaw losses | Requires separate economic validation before real money. |
-| 8 | P1 | In progress | Dollar targets conflict with share targets | Fixed-share target-set model implemented locally; awaiting deployment and supervised cycle. |
-| 9 | P1 | Open | Mixed allocation price-source freshness | Design not yet fixed. |
+| 8 | P1 | In progress | Dollar targets conflict with share targets | Fixed-share model implemented/deployed; corrected 800k CAD Paper allocation scheduled; awaiting supervised regular-hours cycle. |
+| 9 | P1 | Open | Mixed allocation price-source freshness | Scheduled capital allocation now uses one timestamped snapshot; ordinary worker price inputs remain mixed. |
 | 10 | P2 | Done | Bounce gate before zero-quantity completion | Fixed, deployed, verified, and closed. |
 | 11 | P2 | Open | Picker may select negative-edge names | Needs policy decision and backtest review. |
 | 12 | P2 | Open | Misleading currency/equity labels | Not yet fixed. |
@@ -620,12 +620,23 @@ Keep this table synchronized whenever a numbered item changes state.
     current estimated cost. Approval is bounded to that cost only.
   - Picker share counts are now presented as estimates; the live target set is
     authoritative.
+  - Scheduled capital allocation uses the same complete internally consistent
+    snapshot for target conversion, gates, drift evaluation, and order sizing.
+    The preferred broker source is a mutually timestamped completed one-minute
+    RTH bar snapshot, with exact source and bar timestamps persisted; complete
+    live quotes remain a fallback when that bar snapshot is unavailable.
+  - The Paper deployment is hot-patched with the implementation. The legacy
+    dynamic-dollar plan was cancelled before the next open, and a corrected
+    800,000 CAD allocation (`2b2bab9c21cb40a1975d701650c9cd29`) is scheduled
+    under the fixed-share model.
   - Local regression coverage includes atomic retry, capital-plan execution,
     partial fills, required-sell cleanup, dry-run non-mutation, hard-budget
-    drift approval, worker integration, and dashboard copy.
+    drift approval, first-cycle price-source consistency, worker integration,
+    and dashboard copy.
 
-  **Remaining verification.** Deploy to Paper, migrate existing hidden targets,
-  create/confirm the corrected allocation, and supervise a regular-hours cycle.
+  **Remaining verification.** Supervise the first regular-hours execution of
+  the corrected Paper allocation; confirm target-set creation, row alignment,
+  order quantities, order-cap accounting, and any hard-budget drift behavior.
 
   **Acceptance criteria.**
 
@@ -652,6 +663,12 @@ Keep this table synchronized whenever a numbered item changes state.
   **Why this matters.** Bounce gates, sizing, and expected prices should be
   based on a clearly defined price source. Mixing live-ish portfolio marks and
   completed hourly bars can produce inconsistent decisions across symbols.
+
+  **Partial progress — 2026-12-30.** Scheduled capital allocation no longer
+  mixes held-position portfolio marks with flat-symbol hourly bars. It uses one
+  complete timestamped intraday snapshot for conversion, gates, drift
+  evaluation, and sizing. Ordinary worker signal/top-up evaluation still uses
+  the older mixed price inputs, so this item remains open.
 
   **Fix direction.**
 
