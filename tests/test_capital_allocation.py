@@ -914,14 +914,14 @@ def test_held_topup_ratchets_and_triggers_only_after_same_plan_bounce(tmp_path) 
 
     first = execute_rebalance_to_equal(
         broker,
-        dry_run=True,
+        dry_run=False,
         now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
         **kwargs,
     )
     broker.last_prices["AAA"] = 98.0
     second = execute_rebalance_to_equal(
         broker,
-        dry_run=True,
+        dry_run=False,
         now=datetime(2026, 9, 23, 15, 0, tzinfo=timezone.utc),
         **kwargs,
     )
@@ -1388,3 +1388,31 @@ def test_successful_target_creation_clears_stale_target_error(tmp_path) -> None:
     assert result.get("allocation_target_set", {}).get("target_set_id")
     state = json.loads(paths.state_path.read_text(encoding="utf-8"))
     assert "allocation_target_error" not in state
+
+
+def test_allocation_dry_run_does_not_seed_or_ratchet_topup_trough(tmp_path) -> None:
+    from app.live.control import execute_rebalance_to_equal
+
+    paths = _paths(tmp_path)
+    broker = InMemoryBroker(
+        1000.0,
+        positions={"AAA": 1.0},
+        last_prices={"AAA": 100.0},
+        fractional=False,
+    )
+
+    result = execute_rebalance_to_equal(
+        broker,
+        symbols=["AAA"],
+        budget_usd=500.0,
+        dry_run=True,
+        paths=paths,
+        pause_worker=False,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        allocation_id="preview-plan",
+    )
+
+    assert result["skipped"][0]["reason"] == "bounce_gate"
+    state = json.loads(paths.state_path.read_text(encoding="utf-8")) if paths.state_path.exists() else {}
+    assert "AAA" not in (state.get("rebalance_troughs") or {})
+    assert "AAA" not in (state.get("rebalance_trough_meta") or {})

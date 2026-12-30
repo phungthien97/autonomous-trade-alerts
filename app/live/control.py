@@ -1324,6 +1324,7 @@ def execute_rebalance_to_equal(
             allocation_id=allocation_id,
             price_sources=price_sources,
             now=now,
+            persist=not dry_run,
         )
         drift_eval = evaluate_target_budget_drift(
             target_set,
