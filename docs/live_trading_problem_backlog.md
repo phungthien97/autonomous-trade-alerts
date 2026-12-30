@@ -292,8 +292,8 @@ Keep this table synchronized whenever a numbered item changes state.
     was about 498.00. The old fresh-trough behavior required about 510.85 and
     eventually filled at 511.70 before the price fell back toward 506.62.
   - Existing design docs already prescribed the hybrid rule in
-    `docs/picker_implementation_promptbook.md` lines 182-190 and
-    `docs/trading_decision_review_todo.md` lines 89-91.
+    `archive/docs/picker_implementation_promptbook.md` lines 182-190 and
+    `archive/docs/trading_decision_review.md` lines 89-91.
 
   **Chosen design.**
 

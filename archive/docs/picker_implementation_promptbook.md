@@ -1,7 +1,7 @@
 # Picker Improvement Implementation Promptbook
 
 This is a sequence of small, test-driven prompts for implementing
-[`picker_improvements_plan.md`](picker_improvements_plan.md). Run them in order.
+[`picker_improvements_plan.md`](../../docs/picker_improvements_plan.md). Run them in order.
 
 ## Sizing review
 

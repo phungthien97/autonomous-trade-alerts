@@ -5,13 +5,13 @@ This application runs an hourly price-signal strategy through an IBKR account. T
 ## Main guides
 
 - [Picker plan](docs/picker_improvements_plan.md): agreed behavior in plain language.
-- [Implementation checklist](docs/todo.md): work status, in order.
 - [Architecture guide](docs/architecture.md): how picker, worker, broker, and dashboard connect.
+- [Live trading problem backlog](docs/live_trading_problem_backlog.md): active operational and trading correctness issues.
 - [Release checklist](docs/release_checklist.md): steps required before any Live deployment.
 - [Deployment operations](deploy/ibgateway/README.md): Gateway host and service configuration.
 - [Testing guide](docs/development_testing.md): local commands and safe test setup.
 
-Older research and implementation notes are under [docs/archieved](docs/archieved/). They are historical and may describe behavior that has since changed.
+Historical research, incident reviews, and completed implementation notes are under [archive/docs](archive/docs/). They are historical and may describe behavior that has since changed.
 
 ## Runtime overview
 

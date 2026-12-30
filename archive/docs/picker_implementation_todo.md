@@ -4,8 +4,8 @@ Status: **Complete — sections 1–18 implemented and verified.**
 
 Source documents:
 
-- [Product plan](docs/picker_improvements_plan.md)
-- [Implementation promptbook](docs/picker_implementation_promptbook.md)
+- [Product plan](../../docs/picker_improvements_plan.md)
+- [Implementation promptbook](picker_implementation_promptbook.md)
 
 ## Working rules
 
