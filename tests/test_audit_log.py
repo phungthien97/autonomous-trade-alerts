@@ -1,6 +1,7 @@
 from app.audit import AuditLog
 from app.audit.history import load_decision_history
 from datetime import date, datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 
 
 def test_append_two_events_and_grow(tmp_path) -> None:
@@ -24,7 +25,7 @@ def test_account_history_filters_and_two_year_retention(tmp_path) -> None:
     log.append("fill", {"symbol": "AAPL", "source": "Manual", "side": "BUY"})
     rows = log.read_all()
     assert rows[0]["account_id"] == "U123"
-    today = datetime.now(timezone.utc).date()
+    today = datetime.now(ZoneInfo("America/New_York")).date()
     filtered = load_decision_history(tmp_path, account_id="U123", start_date=today,
                                      end_date=today, symbol="aapl", source="Manual",
                                      decision_type="fill")
