@@ -81,8 +81,8 @@ def broker_target_price_snapshot_details(
     """Collect one dedicated positive-price snapshot plus provenance.
 
     The function never mixes price sources inside one target set. It prefers a
-    complete in-memory/test price book, then complete live broker quotes, then
-    a mutually timestamped completed intraday historical snapshot. Missing
+    complete in-memory/test price book, then a mutually timestamped completed
+    intraday historical snapshot, then complete live broker quotes. Missing
     prices fail the whole generation attempt atomically.
     """
     wanted = clean_symbols(symbols)
@@ -106,29 +106,6 @@ def broker_target_price_snapshot_details(
             {symbol: "broker_price_book" for symbol in wanted},
             {symbol: captured for symbol in wanted},
         )
-
-    live_prices: dict[str, float] = {}
-    quote = getattr(quote_broker, "get_last_price", None)
-    if callable(quote):
-        for symbol in wanted:
-            try:
-                value = quote(symbol, timeout_sec=timeout_sec)
-            except TypeError:
-                value = quote(symbol)
-            except Exception:  # noqa: BLE001
-                value = None
-            try:
-                px = float(value) if value is not None else 0.0
-            except (TypeError, ValueError):
-                px = 0.0
-            if px > 0:
-                live_prices[symbol] = px
-        if len(live_prices) == len(wanted):
-            return (
-                {symbol: float(live_prices[symbol]) for symbol in wanted},
-                {symbol: "broker_live_quote" for symbol in wanted},
-                {symbol: captured for symbol in wanted},
-            )
 
     intraday = getattr(quote_broker, "latest_intraday_closes", None)
     if callable(intraday):
@@ -155,6 +132,29 @@ def broker_target_price_snapshot_details(
                 )
         except Exception:  # noqa: BLE001
             pass
+
+    live_prices: dict[str, float] = {}
+    quote = getattr(quote_broker, "get_last_price", None)
+    if callable(quote):
+        for symbol in wanted:
+            try:
+                value = quote(symbol, timeout_sec=timeout_sec)
+            except TypeError:
+                value = quote(symbol)
+            except Exception:  # noqa: BLE001
+                value = None
+            try:
+                px = float(value) if value is not None else 0.0
+            except (TypeError, ValueError):
+                px = 0.0
+            if px > 0:
+                live_prices[symbol] = px
+        if len(live_prices) == len(wanted):
+            return (
+                {symbol: float(live_prices[symbol]) for symbol in wanted},
+                {symbol: "broker_live_quote" for symbol in wanted},
+                {symbol: captured for symbol in wanted},
+            )
 
     available = sorted(set(book_prices) | set(live_prices))
     missing = [symbol for symbol in wanted if symbol not in available]

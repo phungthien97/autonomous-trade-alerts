@@ -1366,3 +1366,25 @@ def test_first_target_execution_uses_generation_snapshot_not_mixed_execution_pri
     assert broker.orders
     assert result["allocation_target_set"]["symbols"]["AAA"]["reference_price"] == 100.0
     assert result["allocation_target_set"]["drift_status"] == "within_budget"
+
+
+def test_successful_target_creation_clears_stale_target_error(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    paths.state_path.write_text(json.dumps({
+        "assets": {"AAA": {"shares": 0.0}},
+        "allocation_target_error": "waiting for US regular market hours to generate fixed allocation targets",
+    }), encoding="utf-8")
+    schedule_allocation(paths, amount=500.0, currency="USD")
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0}, fractional=False)
+
+    result = execute_scheduled_allocation(
+        broker,
+        paths=paths,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        entry_closes={"AAA": [98.0] * 20},
+    )
+
+    assert result is not None
+    assert result.get("allocation_target_set", {}).get("target_set_id")
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert "allocation_target_error" not in state

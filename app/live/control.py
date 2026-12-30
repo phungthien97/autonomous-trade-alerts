@@ -1290,6 +1290,8 @@ def execute_rebalance_to_equal(
             price_sources = dict(target_price_sources)
 
         target_id = str(target_set.get("target_set_id") or "")
+        if target_id:
+            counter_state.pop("allocation_target_error", None)
         if targets_changed:
             _write_state(chosen, counter_state)
         if not dry_run and target_id and target_id != prior_target_id:

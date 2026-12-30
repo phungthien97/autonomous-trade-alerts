@@ -388,6 +388,7 @@ class IbkrBroker:
         use_rth: bool = True,
         duration: str = "2 D",
         bar_size: str = "1 min",
+        max_age: timedelta = timedelta(minutes=25),
     ) -> tuple[dict[str, float], dict[str, str], dict[str, list[float]]]:
         """Latest mutually timestamped completed intraday closes per symbol.
 
@@ -457,6 +458,8 @@ class IbkrBroker:
         if not common:
             return {}, {}, closes
         latest = max(common)
+        if latest + bar_delta < now_utc - max_age:
+            return {}, {}, closes
         prices = {symbol: series_by_symbol[symbol][latest] for symbol in wanted}
         bars = {symbol: latest.isoformat() for symbol in wanted}
         return prices, bars, closes

@@ -706,6 +706,12 @@ def run_live_once(
         raw["cash_usd"] = report.corrected.cash
         snapshot = broker.get_account_snapshot()
         config = load_live_config(paths.config_path)
+        allocation_budget_usd = float(
+            config.trading_budget_usd
+            if config.trading_budget_usd is not None
+            else config.total_cash
+        )
+        allocation_signature = build_allocation_signature(allocation_symbols, allocation_budget_usd)
         capital_plan = load_capital_plan(paths.capital_plan_path)
         capital_pending = bool(capital_plan and capital_plan.status in {PENDING, PARTIAL, DEFERRED})
 
