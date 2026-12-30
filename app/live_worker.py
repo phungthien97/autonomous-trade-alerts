@@ -2206,6 +2206,22 @@ def _latest_prices(
     return prices, bars, closes, "yahoo_fallback"
 
 
+def _early_rth_hourly_warmup(now_utc: datetime, *, minutes: float = 75.0) -> bool:
+    """True while the first completed current-session hourly bar is not due yet.
+
+    Paper IBKR often only has delayed data. Even with real-time data, the first
+    regular-session hourly bar cannot complete immediately after the 09:30 open.
+    Treating this predictable warmup as a broker outage creates false recovery
+    cycles; after the warmup window, missing prices again fail closed.
+    """
+    if not is_us_equity_rth(now_utc):
+        return False
+    local = now_utc.astimezone(ZoneInfo("America/New_York"))
+    open_at = local.replace(hour=9, minute=30, second=0, microsecond=0)
+    elapsed = (local - open_at).total_seconds() / 60.0
+    return 0.0 <= elapsed < float(minutes)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run one live-variant cycle")
     parser.add_argument("--mode", required=True, choices=[m.value for m in TradingMode if m != TradingMode.sim])
@@ -2308,6 +2324,23 @@ def main(argv: list[str] | None = None) -> int:
         if is_us_equity_rth(now):
             plan = load_capital_plan(paths.capital_plan_path)
             allocation_only = bool(plan and plan.status in {PENDING, PARTIAL})
+        if not allocation_only and str(args.broker).lower() == "ibkr" and _early_rth_hourly_warmup(now):
+            print("No completed hourly decision prices yet; early-session warmup", file=sys.stderr)
+            _write_last_cycle(
+                paths,
+                {
+                    "ok": True,
+                    "error": None,
+                    "skipped": "early_rth_hourly_warmup",
+                    "at_utc": now.isoformat(),
+                    "at_eastern": datetime.now(ZoneInfo("America/Toronto")).strftime(
+                        "%Y-%m-%d %I:%M:%S %p %Z"
+                    ),
+                    "mode": config.mode.value,
+                    "price_source": price_source,
+                },
+            )
+            return 0
         if not allocation_only:
             print("No prices available; skipping cycle", file=sys.stderr)
             from app.live.outage import mark_outage

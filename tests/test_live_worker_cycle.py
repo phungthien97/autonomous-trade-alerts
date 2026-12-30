@@ -6,7 +6,7 @@ from app.audit.log import AuditLog
 from app.broker import InMemoryBroker
 from app.live.config import LiveConfig, SymbolParams, save_live_config
 from app.live.modes import TradingMode
-from app.live_worker import main, run_live_once
+from app.live_worker import _early_rth_hourly_warmup, main, run_live_once
 from app.paths import LivePaths
 from app.risk import RiskController
 
@@ -23,6 +23,14 @@ def _ready(tmp_path, mode: TradingMode) -> LivePaths:
     )
     save_live_config(paths.config_path, config)
     return paths
+
+
+def test_early_rth_hourly_warmup_window() -> None:
+    assert _early_rth_hourly_warmup(datetime(2026, 12, 30, 14, 30, tzinfo=timezone.utc)) is True
+    assert _early_rth_hourly_warmup(datetime(2026, 12, 30, 15, 44, tzinfo=timezone.utc)) is True
+    assert _early_rth_hourly_warmup(datetime(2026, 12, 30, 15, 45, tzinfo=timezone.utc)) is False
+    assert _early_rth_hourly_warmup(datetime(2026, 12, 30, 13, 30, tzinfo=timezone.utc)) is False
+    assert _early_rth_hourly_warmup(datetime(2026, 9, 26, 14, 35, tzinfo=timezone.utc)) is False
 
 
 def test_buy_then_sell_memory(tmp_path, monkeypatch) -> None:
