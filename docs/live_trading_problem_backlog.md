@@ -42,7 +42,7 @@ Priority meanings:
 | 10 | P2 | Done | Bounce gate before zero-quantity completion | Fixed, deployed, verified, and closed. |
 | 11 | P2 | Done | Picker may select negative-edge names | Edge is confirmed diagnostic-only; reporting now labels the policy and cost evidence. |
 | 12 | P2 | Done | Misleading currency/equity labels | Native/USD state semantics, dashboard reconciliation, and legacy equity artifact annotations are deployed. |
-| 13 | P2 | In progress | Audit/event noise and misleading semantics | Read-side grouping, explicit causality, capital-plan transition logging, and outage classification are prepared locally; after-close deployment and production verification are pending. |
+| 13 | P2 | In progress | Audit/event noise and misleading semantics | Read-side grouping, explicit causality, capital-plan transition logging, and outage classification are pushed; after-close deployment and production verification are pending. |
 | 14 | P2 | Open | IBC auto-accepts incoming API dialogs | Hardening automation/runbook pushed; after-close VPS deployment, Gateway restart, and verification are pending. |
 | 15 | P3 | Done | CRLF deployment scripts | LF is enforced and Linux deployment/status/health tooling is validated. |
 | 16 | P3 | Done | Large picker artifacts/no retention control | Compact/detail artifact split, verified VPS migration, and weekly automated retention are implemented. |
@@ -1187,9 +1187,9 @@ Keep this table synchronized whenever a numbered item changes state.
 
   **Implementation status — 2026-12-31.**
 
-  Implementation is prepared locally but has not yet been deployed or verified
-  in production. The audit remains append-only; historical rows are not
-  rewritten.
+  Implementation is pushed in commit `cc05ae6` but has not yet been deployed or
+  verified in production. The audit remains append-only; historical rows are
+  not rewritten.
 
   - `AuditLog` now accepts additive top-level `actor`, `cause`, and
     `initiated_by` metadata. Worker/control/executor/outage/picker/reset audit
