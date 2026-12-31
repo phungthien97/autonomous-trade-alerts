@@ -26,6 +26,15 @@ from app.picker.windows import six_month_ranking_windows
 ET = ZoneInfo("America/New_York")
 
 
+def _edge_policy_metadata() -> dict[str, str | bool]:
+    return {
+        "selection_gate": False,
+        "role": "diagnostic_only",
+        "interpretation": "latest-month after-fee strategy return minus same-symbol buy-and-hold return",
+        "note": "Negative edge warns that active trading lagged passive exposure; it does not qualify or disqualify a candidate.",
+    }
+
+
 @dataclass(frozen=True)
 class RankingRunResult:
     ok: bool
@@ -161,6 +170,7 @@ def run_ranking(
             "aborted": True,
             "dry_run": dry_run,
             "failure_pct": fetched.failure_pct,
+            "edge_policy": _edge_policy_metadata(),
             "skipped": [{"symbol": s, "reason": r} for s, r in fetched.skipped],
             "selected": [],
         }
@@ -318,6 +328,7 @@ def run_ranking(
             "fallback_failed": True, "fallback": fallback_result,
             "months": window_labels, "candidate_budget": candidate_budget,
             "failure_pct": fetched.failure_pct,
+            "edge_policy": _edge_policy_metadata(),
             "skipped": [{"symbol": s, "reason": r} for s, r in fetched.skipped],
             "ranked": ranked_rows, "selected": [],
         }
@@ -354,6 +365,7 @@ def run_ranking(
         "months": window_labels,
         "candidate_budget": candidate_budget,
         "score_rule": "six monthly after-fee returns; selected settings from newest month",
+        "edge_policy": _edge_policy_metadata(),
         "slippage_calibration": slippage_calibration,
         "fallback": fallback_result,
         "review_only": not queue_pending,

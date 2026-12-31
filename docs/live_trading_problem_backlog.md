@@ -40,7 +40,7 @@ Priority meanings:
 | 8 | P1 | Done | Dollar targets conflict with share targets | Fixed-share 800k CAD Paper allocation completed with aligned targets. |
 | 9 | P1 | Done | Mixed allocation price-source freshness | Confirmed hourly/minute oracles are separated; Paper delayed minute data is explicit and slippage is excluded. |
 | 10 | P2 | Done | Bounce gate before zero-quantity completion | Fixed, deployed, verified, and closed. |
-| 11 | P2 | Open | Picker may select negative-edge names | Needs policy decision and backtest review. |
+| 11 | P2 | Done | Picker may select negative-edge names | Edge is confirmed diagnostic-only; reporting now labels the policy and cost evidence. |
 | 12 | P2 | Done | Misleading currency/equity labels | Native/USD state semantics, dashboard reconciliation, and legacy equity artifact annotations are deployed. |
 | 13 | P2 | Open | Audit/event noise and misleading semantics | Capital-plan rows are clearer now, but noise/coalescing/causality remain open. |
 | 14 | P2 | Open | IBC auto-accepts incoming API dialogs | Optional hardening; needs approved Gateway restart. |
@@ -1012,7 +1012,7 @@ Keep this table synchronized whenever a numbered item changes state.
 
 ---
 
-- [ ] **11. P2 — Picker can select names where the strategy underperforms buy-and-hold**
+- [x] **11. P2 — Picker can select names where the strategy underperforms buy-and-hold**
 
   **Problem statement.** Current picker rules require positive strategy return
   but do not require positive edge versus buy-and-hold. As a result, several
@@ -1025,22 +1025,79 @@ Keep this table synchronized whenever a numbered item changes state.
   - PANW edge about −5.6%.
   - SN and ACN have positive edge.
 
-  **Why this matters.** A positive-returning but negative-edge strategy may be
-  worse than simply holding the stock. If the picker’s purpose is to find names
-  where active trading adds value, negative edge is a warning sign.
+  **Research review — 2026-12-31.**
 
-  **Fix direction.**
+  - This behavior was already an explicit picker-design decision: the picker
+    plan says same-stock buy-and-hold comparisons remain visible but are not
+    qualification rules. The selector tests also intentionally allow a
+    high-return negative-edge candidate while excluding negative absolute
+    returns.
+  - Positive edge is not synonymous with a good opportunity. It often means
+    the stock declined and the active strategy avoided part of that decline.
+    For example, latest-run ACN had only about +3.2% strategy return but
+    +5.5% edge because same-stock buy-and-hold was about −2.3%.
+  - Negative edge is not synonymous with a bad stock. In a strong uptrend,
+    the strategy can make a large absolute profit while trailing passive
+    exposure. Latest-run FTNT made about +28.8% in the strategy simulation
+    versus +39.6% buy-and-hold; PANW made about +20.4% versus +26.0%.
+  - A hard latest-positive-edge gate would therefore have removed some of the
+    strongest absolute-return candidates. In the latest run, the selected
+    five averaged about 14.0% latest-month strategy return, while the
+    positive-edge-gated replacement five averaged only about 5.1%.
+  - Exploratory forward counterfactuals over four short weekly periods also
+    did not support a hard positive-edge gate. That sample is too small for
+    statistical proof, but it provides no reason to override the documented
+    absolute-return policy.
+  - Negative edge has different causes. CRWD had about 11 latest-month round
+    trips and roughly 5.9% estimated cost drag, so turnover/whipsaw costs are
+    central. FTNT and PANW had only about 3 round trips, roughly 1.8% cost
+    drag, and about 90% time in market, so their negative edge mainly reflects
+    opportunity cost from selling and re-entering during strong uptrends.
+  - The item-7 strategy matrix points to trading-rule design as the more
+    promising lever: on the five current symbols in the July-December research
+    window, current settings produced about 23.1% return, −27.8% mean edge,
+    254 round trips, and 23 rapid whipsaws, while a uniform 3%/5% variant with
+    two entry confirmations produced about 43.3% return, −7.6% mean edge, 71
+    round trips, and zero rapid whipsaws. This is directional research evidence,
+    not yet production validation.
+  - Exact edge magnitudes are currently conservative because the latest picker
+    simulations inherited an approximately 50 bps sell-slippage assumption
+    from a small pre-fix sample. The direction of the evidence is useful, but
+    exact edge values should not be treated as precise.
 
-  - Decide whether selection should require positive edge, a minimum edge
-    threshold, or only positive absolute return.
-  - Document the decision and expose edge prominently in selection review.
-  - Backtest the effect of adding an edge gate before changing production rules.
+  **Decision — diagnostic-only edge policy.**
+
+  Same-stock buy-and-hold edge remains a diagnostic of active-trading drag,
+  not a picker qualification, exclusion, or ranking gate. The picker continues
+  to select for positive, repeatable, cost-adjusted absolute strategy returns.
+  Negative-edge evidence should primarily inform item-7 strategy validation
+  and later turnover/entry/exit research. Revisit a gate or penalty only if
+  forward evidence shows that a specific rule improves cost-adjusted absolute
+  returns, not merely because positive edge sounds desirable.
+
+  **Implemented reporting clarification.**
+
+  - The picker email now labels edge explicitly as diagnostic and states that
+    it is not a selection gate.
+  - Ranking JSON now carries machine-readable `edge_policy` metadata with
+    `selection_gate: false` and `role: diagnostic_only`.
+  - The Monday account report now states the diagnostic-only policy, shows
+    selected-candidate edge explicitly, and correctly looks up latest-month
+    fee/slippage details from the full ranked rows instead of reporting zero
+    because compact selected rows omit monthly details.
+  - Architecture documentation now states that same-stock buy-and-hold edge is
+    diagnostic but not a qualification or exclusion rule.
+  - The stale selector-test comment that implied negative-edge names were
+    excluded was corrected; the test behavior itself already documented the
+    intended diagnostic-only policy.
 
   **Acceptance criteria.**
 
-  - Selection policy is explicitly documented.
-  - Picker reports show pass/fail reasons for edge, not just return.
-  - Tests cover negative-edge candidates under the chosen policy.
+  - Selection policy is explicitly documented — satisfied.
+  - Picker reports label edge as diagnostic-only rather than implying an
+    edge pass/fail gate — satisfied.
+  - Tests cover negative-edge candidates and the clarified reporting —
+    satisfied.
 
 ---
 

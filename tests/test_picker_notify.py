@@ -37,6 +37,8 @@ def test_success_email_contains_tickers_and_deltas() -> None:
     assert "six-month +30.0%" in body
     assert "positive months 5/6" in body
     assert "latest +20.0%" in body
+    assert "edge +10.0%, diagnostic" in body
+    assert "not a selection gate" in body
     assert "What happens next" in body
     assert "edge=" not in body  # no raw jargon decimals
 

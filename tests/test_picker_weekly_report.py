@@ -129,3 +129,32 @@ def test_one_corrupt_account_does_not_hide_the_other_account(tmp_path, monkeypat
     assert "Good (A1)" in report["body"]
     assert "Broken (B2)" in report["body"]
     assert "bad account state" in report["body"]
+
+
+def test_monday_summary_shows_diagnostic_edge_and_ranked_cost_details(tmp_path):
+    AccountRegistry(tmp_path / "bot_accounts.json").save({
+        "A1": BotAccount("A1", "Paper", 1000, "automatic", "ready"),
+    })
+    picker = PickerPaths(tmp_path, "A1")
+    _write(picker.ranking_runs_dir / "20261226_054501.json", {
+        "run_id": "20261226_054501",
+        "dry_run": False,
+        "selected": [{
+            "symbol": "AAA", "buy_rise": .01, "sell_drop": .02,
+            "strategy_return": .10, "compounded_return": .20, "edge": .05,
+            "shares_budget": 10,
+        }],
+        "ranked": [{
+            "symbol": "AAA",
+            "monthly_results": [{"fees_paid": 12.0, "slippage_paid": 34.0}],
+        }],
+    })
+
+    report = build_monday_summary(
+        tmp_path, now=datetime(2026, 12, 28, 9, 0, tzinfo=ET)
+    )
+
+    assert "diagnostic only, not a selection gate" in report["body"]
+    assert "edge +5.00% vs B&H" in report["body"]
+    assert "latest-month fees $12.00" in report["body"]
+    assert "slippage $34.00" in report["body"]

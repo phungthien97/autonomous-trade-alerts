@@ -144,6 +144,11 @@ def _account_report(root: Path, account, now: datetime) -> tuple[list[str], floa
     rank_status = _read_json(picker_paths.last_rank_status_path)
     rank_report = _latest_rank_report(picker_paths)
     proposed = list(rank_report.get("selected") or [])
+    ranked_by_symbol = {
+        str(row.get("symbol")): row
+        for row in (rank_report.get("ranked") or [])
+        if isinstance(row, dict) and row.get("symbol")
+    }
 
     label = account.alias or account.account_id
     lines = [
@@ -165,6 +170,8 @@ def _account_report(root: Path, account, now: datetime) -> tuple[list[str], floa
         )
     else:
         lines.append("  9:30 AM change: no valid change is currently queued.")
+    if proposed:
+        lines.append("  Own-buy-and-hold edge is diagnostic only, not a selection gate.")
 
     if account.stock_source == "manual":
         lines.append(f"  Manual list and priority: {' → '.join(manual_symbols) or '(not saved)'}")
@@ -233,7 +240,8 @@ def _account_report(root: Path, account, now: datetime) -> tuple[list[str], floa
             )
             lines.append("  Proposed automatic list and priority:")
             for index, row in enumerate(proposed[:5], start=1):
-                months = row.get("monthly_results") or []
+                ranked = ranked_by_symbol.get(str(row.get("symbol")), {})
+                months = row.get("monthly_results") or ranked.get("monthly_results") or []
                 latest = months[-1] if months else {}
                 lines.append(
                     f"    {index}. {row.get('symbol')}: {int(row.get('shares_budget') or 0)} estimated shares"
@@ -242,6 +250,7 @@ def _account_report(root: Path, account, now: datetime) -> tuple[list[str], floa
                     f"sell {float(row.get('sell_drop') or 0) * 100:g}%, "
                     f"strategy {_format_pct(row.get('strategy_return'))}, "
                     f"compounded {_format_pct(row.get('compounded_return'))}, "
+                    f"edge {_format_pct(row.get('edge'))} vs B&H, "
                     f"latest-month fees ${float(latest.get('fees_paid') or 0):,.2f}, "
                     f"slippage ${float(latest.get('slippage_paid') or 0):,.2f}."
                 )

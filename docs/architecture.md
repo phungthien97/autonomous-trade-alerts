@@ -34,7 +34,7 @@ The all-account page summarizes accounts. An account's own page controls that ac
 
 ## Picker rules
 
-The automatic picker considers S&P 500 stocks. It uses six monthly tests and keeps a stock only when at least four months are profitable, compounded return is positive, and the most recent month is positive. It ranks passing stocks by compounded return, then applies the agreed tie-break rules. It selects at most five.
+The automatic picker considers S&P 500 stocks. It uses six monthly tests and keeps a stock only when at least four months are profitable, compounded return is positive, and the most recent month is positive. It ranks passing stocks by compounded return, then applies the agreed tie-break rules. It selects at most five. Same-stock buy-and-hold edge is reported as a diagnostic of active-trading drag, but it is not a qualification or exclusion rule.
 
 The buy/sell settings come from an optimization using the latest one week of hourly prices. Manual stocks also receive settings from the latest one-week simulation, while the picker continues producing a recommendation for review.
 

@@ -112,7 +112,9 @@ def build_success_email_body(
             lines.append(
                 f"  {i}. {row.symbol:<5}  six-month {_pct(row.compounded_return)}"
                 f"   positive months {row.profitable_months}/6"
-                f"   latest {_pct(row.strategy_return)} (B&H {_pct(row.bh_return) if row.bh_return is not None else 'n/a'})"
+                f"   latest {_pct(row.strategy_return)}"
+                f" (B&H {_pct(row.bh_return) if row.bh_return is not None else 'n/a'};"
+                f" edge {_pct(row.edge)}, diagnostic)"
             )
             lines.extend(_profile_lines(row.symbol, profiles))
             lines.append(
@@ -122,6 +124,8 @@ def build_success_email_body(
 
     lines.extend(
         [
+            "",
+            "Own-buy-and-hold edge is diagnostic only; it is not a selection gate.",
             "",
             "Changes vs current sleeves",
             f"  Adding:   {', '.join(added) if added else '(none)'}",

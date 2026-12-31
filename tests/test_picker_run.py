@@ -64,6 +64,8 @@ def test_run_ranking_writes_pending(tmp_path: Path, monkeypatch) -> None:
     assert report["ranked"]
     assert len(report["months"]) == 6
     assert report["candidate_budget"] == 200.0
+    assert report["edge_policy"]["selection_gate"] is False
+    assert report["edge_policy"]["role"] == "diagnostic_only"
     assert "monthly_returns" in report["ranked"][0]
     assert "fees_paid" in report["ranked"][0]["monthly_results"][-1]
     assert "slippage_paid" in report["ranked"][0]["monthly_results"][-1]

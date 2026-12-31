@@ -5,7 +5,7 @@ def test_select_symbols_ranks_by_strategy_profit_without_buy_hold_gate() -> None
     rows = [
         # High edge but tiny profit — should rank below bigger profits
         {"symbol": "COHR", "edge": 0.25, "strategy_return": 0.01, "buy_rise": 0.02, "sell_drop": 0.03, "skipped": False},
-        # Negative edge despite big profit — excluded
+        # Negative edge despite big profit — eligible because edge is diagnostic-only
         {"symbol": "MRNA", "edge": -0.20, "strategy_return": 0.50, "buy_rise": 0.02, "sell_drop": 0.03, "skipped": False},
         # Negative strategy despite positive edge (SKYD-style) — excluded
         {"symbol": "SKYD", "edge": 0.23, "strategy_return": -0.09, "buy_rise": 0.02, "sell_drop": 0.03, "skipped": False},
