@@ -42,12 +42,12 @@ Priority meanings:
 | 10 | P2 | Done | Bounce gate before zero-quantity completion | Fixed, deployed, verified, and closed. |
 | 11 | P2 | Done | Picker may select negative-edge names | Edge is confirmed diagnostic-only; reporting now labels the policy and cost evidence. |
 | 12 | P2 | Done | Misleading currency/equity labels | Native/USD state semantics, dashboard reconciliation, and legacy equity artifact annotations are deployed. |
-| 13 | P2 | In progress | Audit/event noise and misleading semantics | Read-side grouping, explicit causality, capital-plan transition logging, and outage classification are pushed; after-close deployment and production verification are pending. |
-| 14 | P2 | Open | IBC auto-accepts incoming API dialogs | Hardening automation/runbook pushed; after-close VPS deployment, Gateway restart, and verification are pending. |
+| 13 | P2 | In progress | Audit/event noise and misleading semantics | Read-side grouping, explicit causality, capital-plan transition logging, and outage classification are deployed; forward production evidence is still being collected. |
+| 14 | P2 | Open | IBC auto-accepts incoming API dialogs | Hardening automation/runbook is deployed, but preflight corrections, controlled Gateway restart, and verification remain pending. |
 | 15 | P3 | Done | CRLF deployment scripts | LF is enforced and Linux deployment/status/health tooling is validated. |
 | 16 | P3 | Done | Large picker artifacts/no retention control | Compact/detail artifact split, verified VPS migration, and weekly automated retention are implemented. |
 | 17 | P2 | Open | Baseline benchmark FX/intraday reporting can mislead | Broker ledger USD/CAD appears frozen in valuation snapshots, and same-session benchmark comparisons need explicit preliminary labeling. |
-| 18 | P0 | In progress | Queued outside-RTH orders bypass execution controls | Conservative queue-expiry fix implemented locally with regression coverage; deployment and production verification are still pending. |
+| 18 | P0 | In progress | Queued outside-RTH orders bypass execution controls | Conservative queue-expiry fix is deployed and the first post-deploy cycle is healthy; natural production expiry evidence is still pending. |
 | 19 | P1 | Open | Control-plane writes race worker saves | A mid-cycle config/control write was reproduced being overwritten by the worker's stale end-of-cycle save. |
 | 20 | P1 | Open | New-account budget can seed to full account cash | Registry budget is not written to live config; a missing live budget auto-seeds from full spendable cash. |
 | 21 | P1 | Open | Paper/live account-type validation is incomplete | Mode/port/env separation exists, but the connected account type is not validated before order submission. |
@@ -117,10 +117,11 @@ at the time of execution.
 wrapper stops `live-worker.timer` but not an already-running
 `live-worker.service`, and it does not create timestamped backups of the IBC or
 Gateway configuration files before mutation. Separately, item 18 means parked
-orders must not be allowed to execute through the production queue-flush path
-at the next open. A conservative item-18 expiry fix is now implemented locally,
-but production remains vulnerable until that fix is deployed and verified;
-deployment of item 13/14 alone does not fix the defect.
+orders must not execute through the old production queue-flush path. The
+conservative item-18 expiry fix has now been deployed in commit `7b599fa`,
+and the first post-deploy worker cycle succeeded. The next regular-session
+open still needs explicit inspection because no natural parked row had expired
+in production yet. This deployment does not correct the item-14 wrapper gaps.
 
 - Start only after the regular market close at 16:00 America/New_York.
 - The configured Gateway auto-restart window is around 23:45 UTC (18:45 EST).
@@ -1443,8 +1444,10 @@ grouping/causality/outage presentation without disrupting the baseline.
 
   **Implementation status — 2026-12-31.**
 
-  Implementation is pushed in commit `cc05ae6` but has not yet been deployed or
-  verified in production. The audit remains append-only; historical rows are
+  Implementation is deployed as part of commit `7b599fa` (including original
+  implementation commit `cc05ae6`). The first post-deploy worker cycle
+  completed successfully, but forward production noise/causality evidence is
+  still being collected. The audit remains append-only; historical rows are
   not rewritten.
 
   - `AuditLog` now accepts additive top-level `actor`, `cause`, and
@@ -1493,8 +1496,10 @@ grouping/causality/outage presentation without disrupting the baseline.
     events needing review, 4 expected configured Gateway-restart windows, 3
     abnormal position-drift events, and 1 expected regular-session warmup.
   - No strategy, picker-selection, sizing, ordering, or item-#7 pass/fail
-    measurement semantics were changed. VPS deployment and live-dashboard
-    verification remain pending because the controlled baseline is active.
+    measurement semantics were changed. VPS deployment completed in commit
+    `7b599fa`; the deployment suite passed `589` tests and the first
+    post-deploy worker cycle was healthy. Live-dashboard/forward-audit
+    verification remains pending.
 
   **Acceptance criteria.**
 
@@ -1566,9 +1571,9 @@ grouping/causality/outage presentation without disrupting the baseline.
   Correct those preflight gaps before using `restart-verify`; this is tracked
   with the broader in-flight-order maintenance problem in item 23.
 
-  - Runtime application is still pending deliberately: the VPS remained on the
-    pre-existing setting during preparation because activation requires an
-    approved after-close Gateway restart.
+  - Runtime application is still pending deliberately: preparation code is now
+    deployed, but the VPS remains on the pre-existing setting because activation
+    requires the corrected preflight plus an approved controlled Gateway restart.
 
   **Acceptance criteria.**
 
@@ -1767,11 +1772,11 @@ grouping/causality/outage presentation without disrupting the baseline.
 
   **Why this matters.** This one path can violate hard budget control, daily order caps, first-entry trailing protection, allocation target membership, minute-oracle fail-closed sizing, and accurate position reconciliation. A stale order can reopen a pruned symbol as an unmanaged position, and clearing the queue before execution can lose remaining intents after a crash.
 
-  **Interim operational mitigation.** Until the code fix is deployed, do not treat “queue currently empty” as sufficient protection because it can repopulate after the close. Either pause automated trading before overnight signal generation, or use an explicit operator-reviewed pre-open procedure that inspects and clears parked intents before the first regular-session worker cycle.
+  **Interim operational mitigation.** Before deployment, “queue currently empty” was not sufficient protection because the queue could repopulate after the close. The conservative expiry fix is now deployed, so manual queue clearing should not be necessary solely to prevent stale queued-order execution. Until item closure, still inspect the queue and audit before and after the next regular-session open and treat any `queue:<symbol>:filled` action as an incident.
 
   **Implementation update — 2026-12-31 after the 19:22 UTC refresh.**
 
-  A conservative local fix has been implemented but not yet deployed. The old
+  A conservative fix has been implemented and deployed to Paper. The old
   `flush_pending_queue()` execution shortcut has been removed. At the first
   regular-hours worker cycle, `expire_pending_queue()` now audits every parked
   row as `queue_dropped` with reason `stale_outside_rth_intent`, clears the
@@ -1781,9 +1786,23 @@ grouping/causality/outage presentation without disrupting the baseline.
   first-entry, and reconciliation paths. Regression coverage now includes
   oversized queued buys, removed symbols, queued sells, counter/first-entry
   bookkeeping, preservation of provenance in expiry audit rows, and a fresh
-  recalculated order after expiry. Full local suite: `589 passed in 14.53s`.
-  Production is still undeployed at `d63dd023daee`, so this item remains
-  in progress rather than done.
+  recalculated order after expiry. Full local suite: `589 passed in 14.53s`;
+  the VPS deployment suite also passed with `589 passed in 13.57s`.
+
+  **Deployment evidence — 2026-12-31 21:09 UTC.** The normal Paper deployment
+  script deployed exact commit `7b599faf52cefe3da9c7a32f960d97d340581001` at
+  `2026-12-31T21:05:16Z`, replacing `d63dd023daee`. The remote checkout was
+  clean; dashboard, Gateway, Xvfb, firewall service, and worker timer were
+  active. Static production inspection found `expire_pending_queue` references
+  and no remaining `flush_pending_queue` reference in `app/live_worker.py` or
+  `app/live/executor.py`. The first post-deploy worker cycle at
+  `2026-12-31T21:08:22Z` completed successfully outside RTH with no actions,
+  no skip, no position drift, queue empty, `orders_today=2`, and existing
+  positions unchanged (`CRWD=7`, `FTNT=9`). Those positions were ordinary
+  direct fills before deployment with first-entry metadata initialized
+  (`CRWD` order `2868`, `FTNT` order `2870`). Because the queue was empty,
+  no natural parked production row has expired yet; this item therefore
+  remains in progress pending regular-session production evidence.
 
   **Fix direction.** The implemented conservative direction is to delete direct execution of parked intents and recalculate fresh decisions at the open. Any future attempt to restore executable queued orders must be treated as a new design review: it would need expiry, current-book membership, affordability, target membership, minute-oracle freshness, hard-budget drift, daily-cap enforcement, ordinary post-fill bookkeeping, and crash-safe consumption before submission.
 
@@ -1942,8 +1961,9 @@ grouping/causality/outage presentation without disrupting the baseline.
 The original repair order below has largely been completed. As of the
 2026-12-31 deep-audit refresh, the practical order is now:
 
-1. Deploy and verify the conservative queued-order expiry fix (item 18) before
-   another overnight queue can flush at a regular-session open.
+1. Verify the deployed conservative queued-order expiry behavior (item 18) at
+   the next regular-session open; treat any queue-originated fill as an
+   incident and close the item only after production expiry evidence exists.
 2. Correct the item-14 maintenance wrapper's worker-service/backup preflight
    gaps (items 14 and 23), then perform the approved after-close Gateway
    hardening verification.
