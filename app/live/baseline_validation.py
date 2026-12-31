@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import csv
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
+from zoneinfo import ZoneInfo
 
 from app.live.roundtrip_report import fill_from_event, load_audit_events, parse_ts
+from app.live.session import is_nyse_holiday
+
+NY = ZoneInfo("America/New_York")
 
 VALUE_FIELDS = (
     "at_utc",
@@ -59,6 +63,67 @@ def load_baseline_metadata(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError, TypeError):
         return None
     return raw if isinstance(raw, dict) and raw.get("start_at_utc") else None
+
+
+def regular_session_close_utc(day: date) -> datetime:
+    """Regular-session close for a NYSE trading date, as UTC."""
+    return datetime(day.year, day.month, day.day, 16, 0, tzinfo=NY).astimezone(timezone.utc)
+
+
+def regular_session_dates_from(start_at_utc: datetime, count: int) -> list[date]:
+    """First ``count`` NYSE regular-session dates relevant to a baseline start.
+
+    The start date itself counts when the baseline begins before that session's
+    close. A post-close/weekend/holiday start therefore begins with the next
+    trading session. Early closes are still regular trading sessions for this
+    validation count.
+    """
+    if count < 1:
+        return []
+    start = parse_ts(start_at_utc)
+    if start is None:
+        raise ValueError("baseline start timestamp invalid")
+    local_start = start.astimezone(NY)
+    day = local_start.date()
+    sessions: list[date] = []
+    for _ in range(120):
+        if len(sessions) >= count:
+            break
+        if day.weekday() < 5 and not is_nyse_holiday(day):
+            close_local = datetime(day.year, day.month, day.day, 16, 0, tzinfo=NY)
+            if close_local > local_start:
+                sessions.append(day)
+        day += timedelta(days=1)
+    if len(sessions) < count:
+        raise RuntimeError(f"could not find {count} NYSE sessions within 120 calendar days")
+    return sessions
+
+
+def baseline_stage_schedule(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Exact NYSE session dates and UTC end times for the two-stage validation."""
+    start = parse_ts(metadata.get("start_at_utc"))
+    if start is None:
+        raise ValueError("baseline start timestamp invalid")
+    stage1_count = int(metadata.get("stage1_sessions") or 10)
+    stage2_count = int(metadata.get("stage2_sessions") or 30)
+    sessions = regular_session_dates_from(start, stage1_count + stage2_count)
+
+    def payload(rows: list[date]) -> dict[str, Any]:
+        if not rows:
+            return {"session_count": 0, "dates": [], "start_date": None, "end_date": None, "end_at_utc": None}
+        return {
+            "session_count": len(rows),
+            "dates": [row.isoformat() for row in rows],
+            "start_date": rows[0].isoformat(),
+            "end_date": rows[-1].isoformat(),
+            "end_at_utc": regular_session_close_utc(rows[-1]).isoformat(),
+        }
+
+    return {
+        "session_calendar": "NYSE regular sessions; early-close days count as sessions",
+        "stage1": payload(sessions[:stage1_count]),
+        "stage2": payload(sessions[stage1_count:stage1_count + stage2_count]),
+    }
 
 
 def baseline_cash_flows(events: list[dict[str, Any]], *, start_at_utc: datetime) -> dict[str, float]:

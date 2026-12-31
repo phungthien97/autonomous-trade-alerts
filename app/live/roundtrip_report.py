@@ -10,11 +10,15 @@ import argparse
 import csv
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo
+
+from app.live.session import is_nyse_holiday
 
 EPS = 1e-9
+NY = ZoneInfo("America/New_York")
 
 OPERATIONAL_REASON_PARTS = (
     "required sell",
@@ -44,6 +48,41 @@ def parse_ts(value: object) -> datetime | None:
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=timezone.utc)
     return stamp.astimezone(timezone.utc)
+
+
+def trading_seconds_between(start: datetime | None, end: datetime | None) -> float | None:
+    """Elapsed time intersected with NYSE regular sessions.
+
+    This prevents a 15:59→next-open 09:31 round trip from looking like a long
+    hold merely because most of the wall-clock elapsed time was overnight.
+    Early-close sessions are approximated as full sessions; the dominant overnight
+    and weekend bias is removed.
+    """
+    if start is None or end is None:
+        return None
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    start = start.astimezone(timezone.utc)
+    end = end.astimezone(timezone.utc)
+    if end <= start:
+        return 0.0
+    total = 0.0
+    day = start.astimezone(NY).date()
+    last_day = end.astimezone(NY).date()
+    while day <= last_day:
+        if day.weekday() < 5 and not is_nyse_holiday(day):
+            open_local = datetime.combine(day, time(9, 30), tzinfo=NY)
+            close_local = datetime.combine(day, time(16, 0), tzinfo=NY)
+            open_utc = open_local.astimezone(timezone.utc)
+            close_utc = close_local.astimezone(timezone.utc)
+            overlap_start = max(start, open_utc)
+            overlap_end = min(end, close_utc)
+            if overlap_end > overlap_start:
+                total += (overlap_end - overlap_start).total_seconds()
+        day += timedelta(days=1)
+    return total
 
 
 def _float(value: object) -> float | None:
@@ -264,6 +303,7 @@ def cycle_summary(cycle: CycleAccumulator, *, sleeve_capital_usd: float | None =
     start = fills[0].ts if fills else None
     end = fills[-1].ts if fills else None
     duration_seconds = (end - start).total_seconds() if start and end else None
+    trading_duration_seconds = trading_seconds_between(start, end)
     provenance_missing_fills = sum(1 for fill in fills if not fill.provenance_complete)
     loss = max(0.0, -net_pnl)
     loss_pct_sleeve = None
@@ -272,8 +312,8 @@ def cycle_summary(cycle: CycleAccumulator, *, sleeve_capital_usd: float | None =
     if sleeve_capital_usd is not None and sleeve_capital_usd > 0:
         loss_pct_sleeve = loss / float(sleeve_capital_usd)
         rapid_whipsaw_loss = bool(
-            duration_seconds is not None
-            and duration_seconds <= 2 * 3600
+            trading_duration_seconds is not None
+            and trading_duration_seconds <= 2 * 3600
             and loss_pct_sleeve > 0.01
         )
         large_cycle_loss = bool(loss_pct_sleeve > 0.03)
@@ -285,6 +325,8 @@ def cycle_summary(cycle: CycleAccumulator, *, sleeve_capital_usd: float | None =
         "end_ts": end.isoformat() if end else None,
         "duration_seconds": duration_seconds,
         "duration_hours": duration_seconds / 3600.0 if duration_seconds is not None else None,
+        "trading_duration_seconds": trading_duration_seconds,
+        "trading_duration_hours": trading_duration_seconds / 3600.0 if trading_duration_seconds is not None else None,
         "quantity": qty,
         "buy_quantity": buy_qty,
         "sell_quantity": sell_qty,
@@ -419,7 +461,7 @@ def write_report(report: dict[str, Any], *, json_path: Path, csv_path: Path | No
         return
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     fields = [
-        "symbol", "classification", "start_ts", "end_ts", "duration_hours", "quantity",
+        "symbol", "classification", "start_ts", "end_ts", "duration_hours", "trading_duration_hours", "quantity",
         "buy_fill_avg", "sell_fill_avg", "buy_order_reference_avg", "sell_order_reference_avg",
         "buy_decision_reference_avg", "sell_decision_reference_avg", "gross_pnl",
         "decision_reference_pnl", "decision_to_order_market_cost", "order_to_fill_execution_cost",
@@ -457,11 +499,14 @@ def build_report(
         "sleeve_capital_usd": sleeve,
     }
     summary = report["summary"]
+    summary["aggregate_loss_threshold_exceeded"] = bool(
+        summary["aggregate_ordinary_signal_loss"] > 0.02 * float(baseline_capital_usd)
+    )
     summary["stage1_hard_fail"] = bool(
         summary["rapid_whipsaw_loss_count"]
         or summary["large_cycle_loss_count"]
         or summary["all_provenance_missing_fill_count"]
-        or summary["aggregate_ordinary_signal_loss"] > 0.02 * float(baseline_capital_usd)
+        or summary["aggregate_loss_threshold_exceeded"]
     )
     return report
 

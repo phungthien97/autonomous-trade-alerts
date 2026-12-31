@@ -58,6 +58,18 @@ def test_rapid_whipsaw_guardrail_and_operational_classification():
     assert report["summary"]["net_pnl_ordinary_signal_cycles"] == 0
 
 
+def test_rapid_whipsaw_uses_trading_hours_across_overnight_gap():
+    events = [
+        _event("2027-01-04T20:30:00+00:00", "BUY", 10, 100, 100, 100),
+        _event("2027-01-05T14:45:00+00:00", "SELL", 10, 97, 97, 97),
+    ]
+    report = reconstruct_cycles(events, sleeve_capital_usd=2000)
+    row = report["cycles"][0]
+    assert row["duration_hours"] > 2.0
+    assert row["trading_duration_hours"] == 0.75
+    assert row["rapid_whipsaw_loss"] is True
+
+
 def test_missing_provenance_is_reported_not_guessed(tmp_path):
     row = _event("2027-01-04T15:00:00+00:00", "BUY", 1, 100, 100, 100)
     row["payload"].pop("decision_price")

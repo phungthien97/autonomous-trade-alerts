@@ -1,0 +1,532 @@
+"""Offline strategy-variant matrix for item-7 research.
+
+The runner evaluates whole-share, fee-aware variants on the same regular-hours
+hourly bars. It is a research harness, not live-trading code. The default
+sizing model treats each symbol as an independent equal-dollar sleeve; this is
+an approximation of the live fixed-target system and is documented in output.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from dataclasses import asdict, dataclass, field
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+from zoneinfo import ZoneInfo
+
+from app.data import download_hourly
+from app.fees import FeeSchedule, default_ibkr_us_stock_schedule
+from app.live.config import load_live_config
+from app.picker.simulator import SEED_BAR_COUNT, _buy_quantity, _commission_fees
+from app.picker.windows import filter_regular_hours_hourly_closes
+
+ET = ZoneInfo("America/New_York")
+
+
+@dataclass(frozen=True)
+class StrategyVariant:
+    name: str
+    buy_rise: float | None = None
+    sell_drop: float | None = None
+    use_symbol_settings: bool = False
+    entry_start_minutes_after_open: int = 0
+    entry_confirmations: int = 1
+    min_holding_bars: int = 0
+    cooldown_bars_after_sell: int = 0
+
+
+DEFAULT_VARIANTS = (
+    StrategyVariant("current_symbol_settings", use_symbol_settings=True),
+    StrategyVariant("uniform_1_2", buy_rise=0.01, sell_drop=0.02),
+    StrategyVariant("uniform_2_3", buy_rise=0.02, sell_drop=0.03),
+    StrategyVariant("uniform_3_5", buy_rise=0.03, sell_drop=0.05),
+    StrategyVariant("uniform_5_5", buy_rise=0.05, sell_drop=0.05),
+    StrategyVariant("uniform_3_5_open30", buy_rise=0.03, sell_drop=0.05, entry_start_minutes_after_open=30),
+    StrategyVariant("uniform_3_5_open60", buy_rise=0.03, sell_drop=0.05, entry_start_minutes_after_open=60),
+    StrategyVariant("uniform_3_5_confirm2", buy_rise=0.03, sell_drop=0.05, entry_confirmations=2),
+    StrategyVariant("uniform_3_5_open30_confirm2", buy_rise=0.03, sell_drop=0.05, entry_start_minutes_after_open=30, entry_confirmations=2),
+    StrategyVariant("current_settings_open30", use_symbol_settings=True, entry_start_minutes_after_open=30),
+)
+
+
+@dataclass(frozen=True)
+class SymbolBars:
+    timestamps: list[datetime]
+    closes: list[float]
+    seed_closes: list[float]
+
+
+@dataclass
+class ControlledSimulationResult:
+    strategy_final_value: float
+    bh_final_value: float
+    strategy_return: float
+    bh_return: float
+    edge: float
+    round_trips: int
+    orders: list[dict] = field(default_factory=list)
+    fees_paid: float = 0.0
+    slippage_paid: float = 0.0
+    parked_profit: float = 0.0
+    cash: float = 0.0
+    shares: int = 0
+    zero_quantity_signals: int = 0
+    rapid_whipsaw_loss_count: int = 0
+    large_cycle_loss_count: int = 0
+    closed_roundtrip_pnls: list[float] = field(default_factory=list)
+    closed_roundtrip_hours: list[float] = field(default_factory=list)
+    bars_held: int = 0
+    bars_total: int = 0
+
+    @property
+    def time_in_market_pct(self) -> float:
+        return self.bars_held / self.bars_total if self.bars_total else 0.0
+
+
+def _minutes_after_open(ts: datetime) -> float | None:
+    if not isinstance(ts, datetime):
+        return None
+    local = ts.astimezone(ET) if ts.tzinfo else ts.replace(tzinfo=ET)
+    open_at = local.replace(hour=9, minute=30, second=0, microsecond=0)
+    return (local - open_at).total_seconds() / 60.0
+
+
+def _duration_hours(start: object, end: object) -> float | None:
+    if not isinstance(start, datetime) or not isinstance(end, datetime):
+        return None
+    return max(0.0, (end - start).total_seconds() / 3600.0)
+
+
+def simulate_controlled_strategy(
+    timestamps: Sequence[datetime],
+    prices: Sequence[float],
+    *,
+    seed_closes: Sequence[float],
+    buy_rise: float,
+    sell_drop: float,
+    budget_usd: float,
+    schedule: FeeSchedule | None = None,
+    entry_start_minutes_after_open: int = 0,
+    entry_confirmations: int = 1,
+    min_holding_bars: int = 0,
+    cooldown_bars_after_sell: int = 0,
+) -> ControlledSimulationResult:
+    """Replay one symbol with optional entry timing/confirmation/cooldown controls."""
+    fees = schedule or default_ibkr_us_stock_schedule()
+    seed = [float(x) for x in seed_closes]
+    values = [float(x) for x in prices]
+    if len(seed) < SEED_BAR_COUNT:
+        raise ValueError(f"need {SEED_BAR_COUNT} prior RTH hourly closes")
+    if len(timestamps) != len(values):
+        raise ValueError("timestamps and prices must have the same length")
+    if any(x <= 0 for x in seed + values):
+        raise ValueError("simulation prices must be positive")
+    if entry_confirmations < 1:
+        raise ValueError("entry_confirmations must be >= 1")
+
+    budget = max(0.0, float(budget_usd))
+    cash = budget
+    shares = 0
+    peak: float | None = None
+    trough: float | None = min(seed[-SEED_BAR_COUNT:])
+    parked_profit = 0.0
+    fees_paid = 0.0
+    slippage_paid = 0.0
+    round_trips = 0
+    zero_quantity_signals = 0
+    orders: list[dict] = []
+    closed_pnls: list[float] = []
+    closed_hours: list[float] = []
+    rapid_whipsaws = 0
+    large_losses = 0
+    bars_held = 0
+    confirmation_count = 0
+    entry_bar_index: int | None = None
+    entry_timestamp: datetime | None = None
+    entry_cost_basis = 0.0
+    last_sell_bar_index: int | None = None
+
+    for index, (ts, reference_price) in enumerate(zip(timestamps, values, strict=True)):
+        if shares > 0:
+            bars_held += 1
+            peak = max(float(peak or reference_price), reference_price)
+            trigger = peak * (1.0 - float(sell_drop))
+            held_bars = index - int(entry_bar_index or 0)
+            if reference_price <= trigger and held_bars >= max(0, int(min_holding_bars)):
+                sell_slippage = fees.sell_slippage_bps if fees.sell_slippage_bps is not None else fees.slippage_bps
+                fill_price = reference_price * (1.0 - sell_slippage / 10_000.0)
+                fee = _commission_fees("SELL", shares, fill_price, fees)
+                slippage = (reference_price - fill_price) * shares
+                proceeds = max(0.0, shares * fill_price - fee)
+                total_cash = cash + proceeds
+                parked = max(0.0, total_cash - budget)
+                cash = min(budget, total_cash)
+                parked_profit += parked
+                fees_paid += fee
+                slippage_paid += slippage
+                cycle_pnl = proceeds - entry_cost_basis
+                closed_pnls.append(cycle_pnl)
+                hours = _duration_hours(entry_timestamp, ts)
+                if hours is not None:
+                    closed_hours.append(hours)
+                    if hours <= 2.0 and cycle_pnl < -0.01 * budget:
+                        rapid_whipsaws += 1
+                if cycle_pnl < -0.03 * budget:
+                    large_losses += 1
+                orders.append({
+                    "bar_index": index,
+                    "timestamp": ts.isoformat() if isinstance(ts, datetime) else str(ts),
+                    "side": "SELL",
+                    "quantity": shares,
+                    "reference_price": reference_price,
+                    "fill_price": fill_price,
+                    "fees": fee,
+                    "slippage": slippage,
+                    "parked_profit": parked,
+                    "cycle_net_pnl": cycle_pnl,
+                    "reason": f"price fell to/below {trigger:.8f} from peak {peak:.8f}",
+                })
+                shares = 0
+                peak = None
+                trough = reference_price
+                round_trips += 1
+                entry_bar_index = None
+                entry_timestamp = None
+                entry_cost_basis = 0.0
+                last_sell_bar_index = index
+                confirmation_count = 0
+            continue
+
+        if last_sell_bar_index is not None and index - last_sell_bar_index < max(0, int(cooldown_bars_after_sell)):
+            continue
+        trough = min(float(trough or reference_price), reference_price)
+        trigger = trough * (1.0 + float(buy_rise))
+        minutes_after_open = _minutes_after_open(ts)
+        if (
+            entry_start_minutes_after_open > 0
+            and minutes_after_open is not None
+            and minutes_after_open < entry_start_minutes_after_open
+        ):
+            confirmation_count = 0
+            continue
+        if reference_price < trigger:
+            confirmation_count = 0
+            continue
+        confirmation_count += 1
+        if confirmation_count < entry_confirmations:
+            continue
+        quantity, fee, fill_price = _buy_quantity(cash, reference_price, fees)
+        if quantity <= 0:
+            zero_quantity_signals += 1
+            continue
+        slippage = (fill_price - reference_price) * quantity
+        cost = quantity * fill_price + fee
+        cash -= cost
+        shares = quantity
+        peak = reference_price
+        trough = None
+        fees_paid += fee
+        slippage_paid += slippage
+        entry_bar_index = index
+        entry_timestamp = ts if isinstance(ts, datetime) else None
+        entry_cost_basis = cost
+        confirmation_count = 0
+        orders.append({
+            "bar_index": index,
+            "timestamp": ts.isoformat() if isinstance(ts, datetime) else str(ts),
+            "side": "BUY",
+            "quantity": quantity,
+            "reference_price": reference_price,
+            "fill_price": fill_price,
+            "fees": fee,
+            "slippage": slippage,
+            "parked_profit": 0.0,
+            "reason": f"price bounced to/above {trigger:.8f} from seeded low",
+        })
+
+    mark = values[-1] if values else (seed[-1] if seed else 0.0)
+    strategy_final = cash + shares * mark + parked_profit
+    bh_shares, bh_fee, bh_fill = _buy_quantity(budget, values[0], fees) if values else (0, 0.0, 0.0)
+    bh_cash = max(0.0, budget - bh_shares * bh_fill - bh_fee) if values else budget
+    bh_final = bh_cash + bh_shares * mark
+    denom = budget if budget > 0 else 1.0
+    strategy_return = strategy_final / denom - 1.0 if budget > 0 else 0.0
+    bh_return = bh_final / denom - 1.0 if budget > 0 else 0.0
+    return ControlledSimulationResult(
+        strategy_final_value=strategy_final,
+        bh_final_value=bh_final,
+        strategy_return=strategy_return,
+        bh_return=bh_return,
+        edge=strategy_return - bh_return,
+        round_trips=round_trips,
+        orders=orders,
+        fees_paid=fees_paid,
+        slippage_paid=slippage_paid,
+        parked_profit=parked_profit,
+        cash=cash,
+        shares=shares,
+        zero_quantity_signals=zero_quantity_signals,
+        rapid_whipsaw_loss_count=rapid_whipsaws,
+        large_cycle_loss_count=large_losses,
+        closed_roundtrip_pnls=closed_pnls,
+        closed_roundtrip_hours=closed_hours,
+        bars_held=bars_held,
+        bars_total=len(values),
+    )
+
+
+def load_yahoo_symbol_bars(symbol: str, *, start: date, end: date) -> SymbolBars:
+    """Download RTH hourly bars plus the preceding 20-bar seed window."""
+    fetch_start = start - timedelta(days=21)
+    frame = download_hourly(symbol, start=fetch_start.isoformat(), end=(end + timedelta(days=1)).isoformat())
+    timestamps = list(frame["Datetime"])
+    closes = [float(value) for value in frame["Close"]]
+    timestamps, closes = filter_regular_hours_hourly_closes(timestamps, closes)
+    seed: list[float] = []
+    eval_ts: list[datetime] = []
+    eval_closes: list[float] = []
+    for ts, close in zip(timestamps, closes, strict=True):
+        local_day = ts.astimezone(ET).date() if isinstance(ts, datetime) and ts.tzinfo else ts.date()
+        if local_day < start:
+            seed.append(float(close))
+        elif start <= local_day <= end:
+            eval_ts.append(ts)
+            eval_closes.append(float(close))
+    if len(seed) < SEED_BAR_COUNT:
+        raise ValueError(f"{symbol}: insufficient seed bars ({len(seed)} < {SEED_BAR_COUNT})")
+    if len(eval_closes) < 2:
+        raise ValueError(f"{symbol}: insufficient evaluation bars")
+    return SymbolBars(timestamps=eval_ts, closes=eval_closes, seed_closes=seed[-SEED_BAR_COUNT:])
+
+
+def load_symbol_settings(path: Path | None, symbols: Sequence[str]) -> dict[str, dict[str, float]]:
+    if path is None:
+        return {}
+    config = load_live_config(path)
+    settings: dict[str, dict[str, float]] = {}
+    for row in config.assets:
+        symbol = str(row.symbol).upper()
+        settings[symbol] = {
+            "buy_rise": float(row.buy_rise_pct) / 100.0,
+            "sell_drop": float(row.sell_drop_pct) / 100.0,
+        }
+    missing = [str(symbol).upper() for symbol in symbols if str(symbol).upper() not in settings]
+    if missing:
+        raise ValueError(f"live config missing settings for: {', '.join(missing)}")
+    return settings
+
+
+def _variant_parameters(variant: StrategyVariant, symbol: str, symbol_settings: Mapping[str, Mapping[str, float]]) -> tuple[float, float]:
+    if variant.use_symbol_settings:
+        row = symbol_settings.get(symbol.upper())
+        if row is None:
+            raise ValueError(f"missing current settings for {symbol}")
+        return float(row["buy_rise"]), float(row["sell_drop"])
+    if variant.buy_rise is None or variant.sell_drop is None:
+        raise ValueError(f"variant {variant.name} needs thresholds or use_symbol_settings")
+    return float(variant.buy_rise), float(variant.sell_drop)
+
+
+def _metrics_row(symbol: str, result: ControlledSimulationResult) -> dict[str, Any]:
+    closed = result.closed_roundtrip_pnls
+    return {
+        "symbol": symbol,
+        "strategy_final_value": result.strategy_final_value,
+        "bh_final_value": result.bh_final_value,
+        "strategy_return": result.strategy_return,
+        "bh_return": result.bh_return,
+        "edge_vs_own_buyhold": result.edge,
+        "round_trips": result.round_trips,
+        "orders": len(result.orders),
+        "fees_paid": result.fees_paid,
+        "slippage_paid": result.slippage_paid,
+        "zero_quantity_signals": result.zero_quantity_signals,
+        "rapid_whipsaw_loss_count": result.rapid_whipsaw_loss_count,
+        "large_cycle_loss_count": result.large_cycle_loss_count,
+        "time_in_market_pct": result.time_in_market_pct,
+        "mean_closed_roundtrip_pnl": sum(closed) / len(closed) if closed else None,
+        "cash": result.cash,
+        "shares": result.shares,
+    }
+
+
+def run_strategy_matrix(
+    *,
+    bars_by_symbol: Mapping[str, SymbolBars],
+    variants: Sequence[StrategyVariant],
+    symbol_settings: Mapping[str, Mapping[str, float]],
+    budget_usd: float = 10_000.0,
+    sleeve_count: int | None = None,
+    include_orders: bool = False,
+) -> dict[str, Any]:
+    symbols = [str(symbol).upper() for symbol in bars_by_symbol]
+    sleeves = int(sleeve_count or len(symbols) or 1)
+    sleeve_budget = float(budget_usd) / max(1, sleeves)
+    rows: list[dict[str, Any]] = []
+    for variant in variants:
+        per_symbol: list[dict[str, Any]] = []
+        for symbol in symbols:
+            bars = bars_by_symbol[symbol]
+            buy_rise, sell_drop = _variant_parameters(variant, symbol, symbol_settings)
+            result = simulate_controlled_strategy(
+                bars.timestamps,
+                bars.closes,
+                seed_closes=bars.seed_closes,
+                buy_rise=buy_rise,
+                sell_drop=sell_drop,
+                budget_usd=sleeve_budget,
+                entry_start_minutes_after_open=variant.entry_start_minutes_after_open,
+                entry_confirmations=variant.entry_confirmations,
+                min_holding_bars=variant.min_holding_bars,
+                cooldown_bars_after_sell=variant.cooldown_bars_after_sell,
+            )
+            row = _metrics_row(symbol, result)
+            if include_orders:
+                row["order_log"] = result.orders
+                row["closed_roundtrip_pnls"] = result.closed_roundtrip_pnls
+                row["closed_roundtrip_hours"] = result.closed_roundtrip_hours
+            per_symbol.append(row)
+        invested_symbols = len(per_symbol)
+        final_total = sum(float(row["strategy_final_value"]) for row in per_symbol)
+        bh_total = sum(float(row["bh_final_value"]) for row in per_symbol)
+        assigned_capital = sleeve_budget * invested_symbols
+        unassigned_cash = max(0.0, float(budget_usd) - assigned_capital)
+        final_total += unassigned_cash
+        bh_total += unassigned_cash
+        capital_total = float(budget_usd)
+        rows.append({
+            "variant": variant.name,
+            "parameters": {key: value for key, value in asdict(variant).items() if key != "name"},
+            "portfolio_final_value": final_total,
+            "unassigned_cash_usd": unassigned_cash,
+            "portfolio_return": final_total / capital_total - 1.0 if capital_total > 0 else 0.0,
+            "buyhold_final_value": bh_total,
+            "buyhold_return": bh_total / capital_total - 1.0 if capital_total > 0 else 0.0,
+            "mean_edge_vs_own_buyhold": (
+                sum(float(row["edge_vs_own_buyhold"]) for row in per_symbol) / invested_symbols if invested_symbols else 0.0
+            ),
+            "round_trips": sum(int(row["round_trips"]) for row in per_symbol),
+            "orders": sum(int(row["orders"]) for row in per_symbol),
+            "fees_paid": sum(float(row["fees_paid"]) for row in per_symbol),
+            "slippage_paid": sum(float(row["slippage_paid"]) for row in per_symbol),
+            "zero_quantity_signals": sum(int(row["zero_quantity_signals"]) for row in per_symbol),
+            "rapid_whipsaw_loss_count": sum(int(row["rapid_whipsaw_loss_count"]) for row in per_symbol),
+            "large_cycle_loss_count": sum(int(row["large_cycle_loss_count"]) for row in per_symbol),
+            "mean_time_in_market_pct": (
+                sum(float(row["time_in_market_pct"]) for row in per_symbol) / invested_symbols if invested_symbols else 0.0
+            ),
+            "per_symbol": per_symbol,
+        })
+    return {
+        "status": "ok",
+        "budget_usd": float(budget_usd),
+        "sleeve_count": sleeves,
+        "sleeve_budget_usd": sleeve_budget,
+        "symbols": symbols,
+        "sizing_model": "independent equal-dollar whole-share sleeves; approximation of live fixed-target machinery",
+        "cost_model": "shared IBKR fee schedule plus configured slippage; hourly reference prices; no live queue/opening-gap model",
+        "variants": rows,
+    }
+
+
+def flatten_matrix_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for variant in report.get("variants") or []:
+        for symbol_row in variant.get("per_symbol") or []:
+            row = {
+                "variant": variant.get("variant"),
+                "symbol": symbol_row.get("symbol"),
+            }
+            for key in (
+                "strategy_return", "bh_return", "edge_vs_own_buyhold", "round_trips",
+                "orders", "fees_paid", "slippage_paid", "zero_quantity_signals",
+                "rapid_whipsaw_loss_count", "large_cycle_loss_count", "time_in_market_pct",
+                "mean_closed_roundtrip_pnl", "strategy_final_value", "bh_final_value",
+            ):
+                row[key] = symbol_row.get(key)
+            rows.append(row)
+    return rows
+
+
+def write_matrix_report(report: Mapping[str, Any], *, json_path: Path, csv_path: Path | None = None) -> None:
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    if csv_path is None:
+        return
+    rows = flatten_matrix_rows(report)
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    fields = list(rows[0]) if rows else ["variant", "symbol"]
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _load_custom_variants(path: Path | None) -> list[StrategyVariant]:
+    if path is None:
+        return []
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError("variant spec must be a JSON list")
+    return [StrategyVariant(**row) for row in raw]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run offline whole-share strategy-variant matrix")
+    parser.add_argument("--symbols", required=True, help="Comma-separated symbols")
+    parser.add_argument("--start", required=True, type=date.fromisoformat)
+    parser.add_argument("--end", required=True, type=date.fromisoformat)
+    parser.add_argument("--config", type=Path, help="Live config used for current_symbol_settings")
+    parser.add_argument("--variant-spec", type=Path, help="Optional JSON list of StrategyVariant objects")
+    parser.add_argument("--variants", help="Comma-separated default variant names; default all plus custom spec")
+    parser.add_argument("--budget-usd", type=float, default=10_000.0)
+    parser.add_argument("--sleeve-count", type=int)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--csv", type=Path)
+    parser.add_argument("--include-orders", action="store_true")
+    args = parser.parse_args(argv)
+
+    symbols = [part.strip().upper() for part in args.symbols.split(",") if part.strip()]
+    if not symbols:
+        raise SystemExit("--symbols must contain at least one symbol")
+    custom = _load_custom_variants(args.variant_spec)
+    if args.variants:
+        wanted = {part.strip() for part in args.variants.split(",") if part.strip()}
+        variants = [variant for variant in DEFAULT_VARIANTS if variant.name in wanted]
+    else:
+        variants = list(DEFAULT_VARIANTS)
+    variants.extend(custom)
+    if not variants:
+        raise SystemExit("no variants selected")
+
+    bars = {symbol: load_yahoo_symbol_bars(symbol, start=args.start, end=args.end) for symbol in symbols}
+    needs_settings = any(variant.use_symbol_settings for variant in variants)
+    settings = load_symbol_settings(args.config, symbols) if needs_settings else {}
+    report = run_strategy_matrix(
+        bars_by_symbol=bars,
+        variants=variants,
+        symbol_settings=settings,
+        budget_usd=args.budget_usd,
+        sleeve_count=args.sleeve_count,
+        include_orders=args.include_orders,
+    )
+    report["window"] = {"start": args.start.isoformat(), "end": args.end.isoformat()}
+    report["generated_at_utc"] = datetime.now(ZoneInfo("UTC")).isoformat()
+    write_matrix_report(report, json_path=args.out, csv_path=args.csv)
+    for row in report["variants"]:
+        print(
+            f"{row['variant']}: return={row['portfolio_return']:.2%} "
+            f"edge={row['mean_edge_vs_own_buyhold']:.2%} trips={row['round_trips']} "
+            f"rapid_whipsaws={row['rapid_whipsaw_loss_count']} zero_qty={row['zero_quantity_signals']}"
+        )
+    print(f"wrote {args.out}")
+    if args.csv:
+        print(f"wrote {args.csv}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

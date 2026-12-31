@@ -37,34 +37,44 @@ def _last_snapshot_per_day(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, 
     return sorted(by_day.values(), key=lambda row: row["_ts"])
 
 
-def adjusted_close_rows(frame: pd.DataFrame) -> list[dict[str, Any]]:
-    """Normalize a yfinance single-ticker frame to date/adj_close rows."""
-    if frame is None or frame.empty:
-        return []
-    close = None
+def _frame_series(frame: pd.DataFrame, field: str, ticker: str) -> pd.Series | None:
     if isinstance(frame.columns, pd.MultiIndex):
-        for key in (("Adj Close", ZSP_TICKER), ("Adj Close",), ("Close", ZSP_TICKER), ("Close",)):
+        for key in ((field, ticker), (field,)):
             try:
-                close = frame.loc[:, key]
+                series = frame.loc[:, key]
                 break
             except (KeyError, TypeError):
                 continue
-        if close is None:
-            # yfinance often uses first level price field / second level ticker.
+        else:
             try:
-                close = frame.xs("Adj Close", axis=1, level=0).iloc[:, 0]
+                series = frame.xs(field, axis=1, level=0).iloc[:, 0]
             except (KeyError, IndexError, TypeError):
-                try:
-                    close = frame.xs("Close", axis=1, level=0).iloc[:, 0]
-                except (KeyError, IndexError, TypeError):
-                    return []
+                return None
     else:
-        column = "Adj Close" if "Adj Close" in frame.columns else "Close" if "Close" in frame.columns else None
-        if column is None:
-            return []
-        close = frame[column]
-    if isinstance(close, pd.DataFrame):
-        close = close.iloc[:, 0]
+        if field not in frame.columns:
+            return None
+        series = frame[field]
+    if isinstance(series, pd.DataFrame):
+        series = series.iloc[:, 0]
+    return series
+
+
+def adjusted_close_rows(frame: pd.DataFrame, ticker: str = ZSP_TICKER) -> list[dict[str, Any]]:
+    """Normalize a yfinance single-ticker frame to adjusted open/close rows.
+
+    Yahoo supplies an adjusted close but not an adjusted open. Scaling the raw
+    open by that day's ``Adj Close / Close`` factor is the standard OHLC
+    adjustment approximation and keeps distribution handling consistent.
+    """
+    if frame is None or frame.empty:
+        return []
+    close = _frame_series(frame, "Adj Close", ticker)
+    if close is None:
+        close = _frame_series(frame, "Close", ticker)
+    if close is None:
+        return []
+    raw_close = _frame_series(frame, "Close", ticker)
+    raw_open = _frame_series(frame, "Open", ticker)
     rows: list[dict[str, Any]] = []
     for index, value in close.items():
         try:
@@ -73,8 +83,16 @@ def adjusted_close_rows(frame: pd.DataFrame) -> list[dict[str, Any]]:
             continue
         if price <= 0:
             continue
-        day = pd.Timestamp(index).date()
-        rows.append({"date": day, "adj_close": price})
+        row: dict[str, Any] = {"date": pd.Timestamp(index).date(), "adj_close": price}
+        try:
+            unadjusted_close = float(raw_close.loc[index]) if raw_close is not None else price
+            unadjusted_open = float(raw_open.loc[index]) if raw_open is not None else 0.0
+        except (KeyError, TypeError, ValueError):
+            unadjusted_close = price
+            unadjusted_open = 0.0
+        if unadjusted_close > 0 and unadjusted_open > 0:
+            row["adj_open"] = unadjusted_open * (price / unadjusted_close)
+        rows.append(row)
     rows.sort(key=lambda row: row["date"])
     return rows
 
@@ -84,8 +102,13 @@ def bracketed_prices(
     *,
     start_day: date,
     end_day: date,
+    start_price_field: str = "adj_close",
 ) -> dict[str, Any] | None:
-    """First price on/after start and last price on/before end."""
+    """First price on/after start and last adjusted close on/before end.
+
+    ``start_price_field`` allows the benchmark to use the first adjusted open,
+    while FX and legacy callers keep the prior adjusted-close behavior.
+    """
     ordered = sorted(
         (row for row in rows if row.get("date") is not None and row.get("adj_close") is not None),
         key=lambda row: row["date"],
@@ -98,12 +121,22 @@ def bracketed_prices(
     end_row = end_rows[-1]
     if end_row["date"] < start_row["date"]:
         return None
+    start_price = start_row.get(start_price_field)
+    used_start_field = start_price_field
+    if start_price is None:
+        start_price = start_row.get("adj_close")
+        used_start_field = "adj_close"
+    start_price = float(start_price)
+    if start_price <= 0:
+        return None
     return {
         "start_date": start_row["date"].isoformat(),
+        "start_price": start_price,
+        "start_price_field": used_start_field,
         "start_adj_close": float(start_row["adj_close"]),
         "end_date": end_row["date"].isoformat(),
         "end_adj_close": float(end_row["adj_close"]),
-        "total_return": float(end_row["adj_close"]) / float(start_row["adj_close"]) - 1.0,
+        "total_return": float(end_row["adj_close"]) / start_price - 1.0,
     }
 
 
@@ -117,7 +150,7 @@ def fetch_yfinance_adjusted_close(symbol: str, *, start_day: date, end_day: date
         auto_adjust=False,
         progress=False,
     )
-    return adjusted_close_rows(frame)
+    return adjusted_close_rows(frame, ticker=symbol)
 
 
 def compare_baseline_to_zsp(
@@ -164,7 +197,12 @@ def compare_baseline_to_zsp(
         cad_return_after_estimated_conversion = cad_ratio * (1.0 - cost_rate) * (1.0 - cost_rate) - 1.0
 
     latest_day = parse_ts(latest.get("at_utc")).date()
-    zsp = bracketed_prices(zsp_rows, start_day=start.date(), end_day=latest_day)
+    zsp = bracketed_prices(
+        zsp_rows,
+        start_day=start.date(),
+        end_day=latest_day,
+        start_price_field="adj_open",
+    )
     result: dict[str, Any] = {
         "status": "ok" if zsp is not None else "insufficient_benchmark_data",
         "baseline_start_at_utc": start.isoformat(),
@@ -178,7 +216,8 @@ def compare_baseline_to_zsp(
         "bot_cad_return": cad_return,
         "bot_cad_return_after_estimated_conversion": cad_return_after_estimated_conversion,
         "zsp_ticker": ZSP_TICKER,
-        "zsp_total_return_method": "Yahoo adjusted close; distributions reinvested in adjusted-close total-return accounting",
+        "zsp_total_return_method": "Yahoo adjusted prices; first available adjusted open to last adjusted close, with distributions reinvested in adjusted-price total-return accounting",
+        "zsp_timing_note": "The benchmark starts at the first trading day's adjusted open. If the bot baseline starts materially after that open, intraday timing is approximated rather than exact.",
         "zsp": zsp,
     }
     if zsp is not None and cad_return_after_estimated_conversion is not None:

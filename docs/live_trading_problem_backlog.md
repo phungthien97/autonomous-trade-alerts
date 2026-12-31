@@ -692,8 +692,15 @@ Keep this table synchronized whenever a numbered item changes state.
     Expected completion is around 2027-01-14 if the baseline starts
     2026-12-31; the exact date is recorded in the baseline metadata.
   - Stage 2 economic validation: the following 30 regular trading sessions.
-    Expected completion is around late February 2027; exact completion depends
-    on market holidays and any halted/invalid sessions.
+    If the baseline starts 2026-12-31, the current NYSE calendar places session
+    40 on 2027-03-01; exact completion depends on market holidays and any
+    halted/invalid sessions.
+  - Benchmark timing: ZSP total return is measured from the first available
+    trading day's distribution-adjusted open through the final adjusted close.
+    Yahoo does not provide an adjusted open directly, so the raw open is scaled
+    by that day's `Adj Close / Close` factor. If the bot reset executes
+    materially after the open, this is an approximation rather than exact
+    intraday timing and must be disclosed in the report.
   - Stage 1 hard-fail rules:
     - rapid whipsaw loss: any round trip closed within two trading hours with
       loss greater than 1% of that position's intended sleeve value (about
@@ -725,6 +732,12 @@ Keep this table synchronized whenever a numbered item changes state.
     signal could not buy even one share.
   - A ZSP CAD total-return comparison exists and includes benchmark
     distributions rather than using price return alone.
+  - An offline strategy-matrix runner can compare current and wider bands,
+    opening-entry exclusions, multi-close entry confirmation, minimum holding
+    periods, and cooldowns using whole-share fee-aware sleeves. Its results are
+    research evidence only: it uses hourly reference prices and the shared
+    fee/slippage model, but does not reproduce live queueing, opening gaps, or
+    episodic decision-to-fill market movement.
   - No real-money enablement occurs without a passing forward-test review.
 
 ---

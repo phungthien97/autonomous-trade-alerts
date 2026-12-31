@@ -147,6 +147,28 @@ def _zero_buy_qty_reason(*, price: float, cash: float) -> str:
     )
 
 
+def _audit_allocation_target_error_once(
+    audit,
+    raw_state: dict,
+    error: Exception,
+    *,
+    symbols: list[str],
+    budget_usd: float,
+    source: str,
+) -> bool:
+    """Preserve target-generation failures without appending duplicates every cycle."""
+    message = str(error)
+    if raw_state.get("allocation_target_error") == message:
+        return False
+    audit.append("allocation_target_error", {
+        "error": message,
+        "symbols": list(symbols),
+        "budget_usd": float(budget_usd),
+        "source": str(source),
+    })
+    return True
+
+
 def _waiting_buy_reason(*, price: float, trough: float, buy_rise: float) -> str:
     trigger = float(trough) * (1.0 + float(buy_rise))
     pct = float(buy_rise) * 100.0
@@ -570,10 +592,26 @@ def run_live_once(
         if not capital_owns_target_generation and not rth_ok:
             message = "waiting for US regular market hours to generate fixed allocation targets"
             print(f"allocation target generation waiting: {message}")
+            _audit_allocation_target_error_once(
+                audit,
+                raw,
+                TargetGenerationError(message),
+                symbols=list(allocation_price_symbols),
+                budget_usd=float(config.trading_budget_usd if config.trading_budget_usd is not None else config.total_cash),
+                source="worker_allocation",
+            )
             raw["allocation_target_error"] = message
         elif not capital_owns_target_generation and not allocation_oracle_available:
             message = allocation_oracle_error or "confirmed minute-bar allocation snapshot unavailable"
             print(f"allocation target generation waiting: {message}")
+            _audit_allocation_target_error_once(
+                audit,
+                raw,
+                TargetGenerationError(message),
+                symbols=list(allocation_price_symbols),
+                budget_usd=float(config.trading_budget_usd if config.trading_budget_usd is not None else config.total_cash),
+                source="worker_allocation",
+            )
             raw["allocation_target_error"] = message
         elif not capital_owns_target_generation:
             mark_prices = dict(allocation_oracle_prices)
@@ -628,6 +666,14 @@ def run_live_once(
                 )
             except TargetGenerationError as exc:
                 print(f"allocation target generation waiting: {exc}")
+                _audit_allocation_target_error_once(
+                    audit,
+                    raw,
+                    exc,
+                    symbols=list(active_symbols),
+                    budget_usd=wallet_usd,
+                    source="worker_allocation",
+                )
                 raw["allocation_target_error"] = str(exc)
             else:
                 raw.pop("allocation_target_error", None)
