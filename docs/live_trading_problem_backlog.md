@@ -46,8 +46,191 @@ Priority meanings:
 | 14 | P2 | Open | IBC auto-accepts incoming API dialogs | Hardening automation/runbook pushed; after-close VPS deployment, Gateway restart, and verification are pending. |
 | 15 | P3 | Done | CRLF deployment scripts | LF is enforced and Linux deployment/status/health tooling is validated. |
 | 16 | P3 | Done | Large picker artifacts/no retention control | Compact/detail artifact split, verified VPS migration, and weekly automated retention are implemented. |
+| 17 | P2 | Open | Baseline benchmark FX/intraday reporting can mislead | Broker ledger USD/CAD appears frozen in valuation snapshots, and same-session benchmark comparisons need explicit preliminary labeling. |
 
 Keep this table synchronized whenever a numbered item changes state.
+
+---
+
+## Current after-close maintenance checklist — 2026-12-31
+
+This is the operational sequence for the already-pushed item-13 audit changes
+and item-14 IBC hardening preparation. It does not authorize the Gateway
+restart by itself; `restart-verify` still requires explicit operator approval
+at the time of execution.
+
+### Timing constraints
+
+- Start only after the regular market close at 16:00 America/New_York.
+- The configured Gateway auto-restart window is around 23:45 UTC (18:45 EST).
+  Prefer completing any controlled `restart-verify` before 18:15 EST. If that
+  window is missed, wait until the normal auto-restart has completed and then
+  decide whether controlled verification is still appropriate.
+- Do not run the application deployment or Gateway restart while a worker
+  service cycle is actively placing orders. After close, ordinary RTH orders
+  should not be sent, but still inspect state before proceeding.
+
+### 1. Preflight evidence
+
+On the VPS, record the pre-deployment state:
+
+```bash
+bash /opt/autonomous-trade-alerts/deploy/ibgateway/status.sh
+systemctl is-active live-worker.timer live-worker.service dashboard.service ibgateway.service
+test -e /var/lib/autonomous-trade-alerts/paper/live-worker.pause && echo PAUSED || echo NOT_PAUSED
+cd /opt/autonomous-trade-alerts && git rev-parse HEAD && git status --porcelain
+```
+
+Inspect the baseline files before deployment:
+
+```bash
+python3 - <<'PY'
+import json
+from pathlib import Path
+root = Path('/var/lib/autonomous-trade-alerts/paper/accounts/DUR235447/live')
+print(json.loads((root / 'baseline_validation.json').read_text()))
+cycle = json.loads((root / 'last_cycle.json').read_text())
+print({key: cycle.get(key) for key in ('at_utc', 'ok', 'rth_ok', 'price_source', 'orders_today', 'actions')})
+PY
+```
+
+Expected preflight: baseline metadata still active, no pause file, worker timer
+active, worker service normally inactive between one-shot runs, no unexpected
+open-order/action evidence, and the checkout clean.
+
+### 2. Deploy the application commit
+
+Resolve and record the exact intended SHA before deploying; do not rely on a
+moving branch name in the maintenance record:
+
+```bash
+git ls-remote https://github.com/phungthien97/autonomous-trade-alerts.git refs/heads/main
+```
+
+Then deploy that exact SHA on the VPS:
+
+```bash
+bash /opt/autonomous-trade-alerts/deploy/ibgateway/deploy_paper.sh <exact-sha>
+```
+
+The deployment script itself stops app timers briefly, installs systemd units,
+runs the VPS tests, starts services, and validates the checkout. It does not
+restart Gateway or mutate IBC configuration.
+
+### 3. Post-deployment application verification
+
+Verify the normal deployment contract before any Gateway work:
+
+```bash
+cd /opt/autonomous-trade-alerts && git rev-parse HEAD && git status --porcelain
+systemctl is-active live-worker.timer dashboard.service ibgateway.service
+test -e /var/lib/autonomous-trade-alerts/paper/live-worker.pause && echo PAUSED || echo NOT_PAUSED
+bash /opt/autonomous-trade-alerts/deploy/ibgateway/status.sh
+```
+
+Then wait for the next five-minute worker timer run and confirm the baseline
+was not disturbed. Use the `at_utc` timestamp in `last_cycle.json`; an older
+successful cycle is not proof of post-deployment health. After market close,
+`rth_ok=false` can be normal, but the cycle should not show unexpected orders
+or actions:
+
+```bash
+python3 - <<'PY'
+import json
+from pathlib import Path
+root = Path('/var/lib/autonomous-trade-alerts/paper/accounts/DUR235447/live')
+base = json.loads((root / 'baseline_validation.json').read_text())
+cycle = json.loads((root / 'last_cycle.json').read_text())
+print('baseline', base.get('status'), base.get('start_at_utc'), base.get('initial_capital_usd'))
+print('cycle', {key: cycle.get(key) for key in ('at_utc', 'ok', 'rth_ok', 'price_source', 'orders_today', 'actions')})
+print('orders_today', json.loads((root / 'state.json').read_text()).get('orders_today'))
+PY
+```
+
+Regenerate the item-7 operator report once to prove the evidence chain still
+works after deployment:
+
+```bash
+cd /opt/autonomous-trade-alerts
+/opt/autonomous-trade-alerts-venv/bin/python scripts/report_item7_baseline.py \
+  --state-root /var/lib/autonomous-trade-alerts/paper \
+  --account-id DUR235447
+```
+
+For item 13 smoke verification, open the dashboard Decision History and confirm
+that it loads, shows the grouping/causality explanatory copy, labels legacy
+rows as inferred where appropriate, and does not group order/fill/outage rows.
+New explicit causal rows may not appear immediately if no capital plan, signal,
+or outage occurs; absence of those rows is not a failure.
+
+### 4. Item-14 inspection and separate activation decision
+
+Run the read-only hardening report:
+
+```bash
+bash /opt/autonomous-trade-alerts/deploy/ibgateway/apply_ibc_incoming_api_hardening.sh report
+```
+
+Review the report under
+`/var/lib/autonomous-trade-alerts/paper/ibc_hardening_reports/`. Confirm that
+localhost is trusted and note any additional trusted IPs before activation.
+Do not treat application deployment as activation: the running Gateway remains
+unaffected until restart.
+
+Only if the operator explicitly approves the Gateway restart at that moment,
+run:
+
+```bash
+CONFIRM_GATEWAY_RESTART=YES bash /opt/autonomous-trade-alerts/deploy/ibgateway/apply_ibc_incoming_api_hardening.sh restart-verify
+```
+
+Expected success output ends with `IBC_INCOMING_API_HARDENING_OK`. The wrapper
+must verify both localhost API connectivity and rejection of the untrusted
+Tailscale-source probe. Do not use `SKIP_UNTRUSTED_PROBE=YES` unless an
+equivalent external negative test is deliberately performed and recorded.
+
+### 5. Post-hardening verification
+
+After successful activation:
+
+```bash
+systemctl is-active live-worker.timer live-worker.service dashboard.service ibgateway.service
+test -e /var/lib/autonomous-trade-alerts/paper/live-worker.pause && echo PAUSED || echo NOT_PAUSED
+bash /opt/autonomous-trade-alerts/deploy/ibgateway/status.sh
+journalctl -u ibgateway.service -n 80 --no-pager
+journalctl -u live-worker.service -n 80 --no-pager
+```
+
+Confirm that the worker pause file is absent, the timer is active, localhost
+API connectivity works, the baseline metadata is unchanged, and the next worker
+cycle either completes normally or enters the expected fail-closed recovery
+path without stale-order reuse.
+
+### 6. Failure and rollback boundaries
+
+- If the application deployment fails before completion, follow the deployment
+  script error output first. Normal application rollback is to deploy the prior
+  known-good application commit explicitly, currently `d63dd02` before this
+  maintenance window.
+- If item-13 smoke verification fails but the trading worker is healthy, keep
+  the baseline running and triage the reporting defect; do not roll back
+  automatically merely because presentation output is unexpected.
+- If `restart-verify` fails, the wrapper intentionally leaves the worker paused
+  and `live-worker.timer` stopped for inspection. Do not remove the pause file
+  or restart the timer manually before understanding whether localhost API
+  access, trusted-IP configuration, or the negative probe failed.
+- Reverting `AcceptIncomingConnectionAction` to `accept` is a security rollback,
+  not a routine application rollback. It requires explicit operator approval
+  even though the public firewall remains the primary network control.
+
+### 7. Close-out documentation
+
+After the maintenance window, update items 13 and 14 with the exact deployed
+SHA, report paths, probe results, worker/baseline health, and any deferred
+verification. Mark item 14 Done only if the persisted config is hardened,
+localhost connectivity works, and the untrusted probe is rejected. Item 13 can
+be marked Done only after live Decision History verification confirms the
+grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
@@ -1416,6 +1599,71 @@ Keep this table synchronized whenever a numbered item changes state.
   - Ranking artifact size is bounded or compressed.
   - Retention policy is documented and automated.
   - Selection audit remains reproducible.
+
+---
+
+- [ ] **17. P2 — Baseline benchmark FX/intraday reporting can mislead**
+
+  **Problem statement.** The item-#7 report chain successfully generates, but
+  two measurement-reporting issues can mislead the operator before the forward
+  test is complete: the USD/CAD conversion rate used in baseline valuation
+  snapshots appears stale/frozen, and same-session benchmark comparisons are
+  presented without an explicit incomplete-session warning.
+
+  **Evidence — 2026-12-31 baseline inspection.**
+
+  - The first 40 post-reset `baseline_value.csv` snapshots, from
+    2026-12-31T15:16:18Z through 2026-12-31T18:34:58Z, all recorded exactly
+    `usd_cad_rate=1.4428301`. The state field `fx_rate_at_utc` advanced every
+    worker cycle even though the rate value never changed, so that timestamp is
+    a retrieval/sample timestamp rather than proof of a fresh market FX rate.
+  - Live state repeatedly reported `fx_rates={'BASE': 1.0, 'CAD': 1.0, 'USD':
+    1.4428301}`. An independent Yahoo `USDCAD=X` daily snapshot around the same
+    time showed approximately `1.445` (itself an incomplete same-day value),
+    roughly a 0.15% difference from the broker-ledger value. That difference is
+    material relative to the modelled conversion-cost overlay.
+  - `compare_baseline_to_zsp()` uses independent Yahoo FX data only when the
+    baseline snapshot FX fields are missing. Because the stale broker-ledger
+    values are present, the fallback does not correct them.
+  - The report generated at 2026-12-31T18:35Z correctly showed Stage 2 as
+    `not_due`, but the raw benchmark section already displayed
+    `beats_zsp_cad=True` and a positive excess return while the portfolio was
+    entirely cash and the first trading session was still in progress. The
+    benchmark end row was the same calendar day, so Yahoo's current-session
+    data may be incomplete or revised before the close.
+
+  **Why this matters.** Item #7 explicitly requires measuring investor outcome
+  in CAD with cash-time accountability and USD/CAD separation. A frozen broker
+  ledger conversion rate can materially distort the CAD investor result even
+  when USD trading P&L is correct. Separately, an incomplete-session benchmark
+  comparison can look like a pass/fail result even though the formal Stage 2
+  verdict is not due.
+
+  **Fix direction.**
+
+  - Keep raw `baseline_value.csv` append-only; do not rewrite historical rows.
+  - In the report interpretation layer, prefer an independently fetched
+    USD/CAD series for investor-outcome comparison when available. Report the
+    broker-ledger rate separately as a diagnostic instead of treating it as a
+    fresh market rate merely because it exists.
+  - Record FX source, as-of date, and fallback behavior explicitly.
+  - Mark same-day/incomplete benchmark and FX comparisons as preliminary.
+    Avoid unqualified `beats_zsp_cad` presentation until the relevant session
+    is complete; Stage 2's formal `economic_verdict` should remain the
+    authoritative decision field.
+  - Do not change strategy, picker, sizing, ordering, or trading gates for this
+    measurement-reporting fix.
+
+  **Acceptance criteria.**
+
+  - The baseline report distinguishes USD strategy performance, broker-ledger
+    conversion data, and independent market USD/CAD investor-outcome data.
+  - Stale or missing broker FX cannot silently determine the final CAD result
+    when independent FX data is available.
+  - Incomplete same-session benchmark comparisons are visibly labelled as
+    preliminary and cannot be confused with a completed forward-test verdict.
+  - Regression tests cover stale broker FX with independent FX fallback and
+    incomplete-session labelling.
 
 ---
 
