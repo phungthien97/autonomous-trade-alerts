@@ -52,7 +52,7 @@ Priority meanings:
 | 20 | P1 | Open | New-account budget can seed to full account cash | Registry budget is not written to live config; a missing live budget auto-seeds from full spendable cash. |
 | 21 | P1 | Open | Paper/live account-type validation is incomplete | Mode/port/env separation exists, but the connected account type is not validated before order submission. |
 | 22 | P1 | Open | Safety-critical file writes are not uniformly atomic | Worker state, config, risk, cooldown, and audit-prune writes still have direct-write/truncation risk. |
-| 23 | P1 | Open | Manual/maintenance actions can race in-flight orders | Item-14 wrapper preflight hardening is implemented locally; broader manual-control drain/locking remains open. |
+| 23 | P1 | Open | Manual/maintenance actions can race in-flight orders | Item-14 wrapper preflight hardening is deployed and verified read-only; broader manual-control drain/locking remains open. |
 | 24 | P2 | Open | Worker/picker services lack finite execution timeouts | A hung oneshot can suppress future timer activations indefinitely. |
 | 25 | P2 | Open | Alert cooldowns are mis-scoped and written before send success | Failed emails can be suppressed for six hours; the legacy cross-account cooldown path is still active. |
 | 26 | P1 | Open | Host/dashboard hardening is not live-money ready | SSH password auth, inactive fail2ban, passwordless sudo, and no app-level dashboard authentication remain. |
@@ -112,17 +112,16 @@ at the time of execution.
 
 ### Timing constraints
 
-**Important amendment from the deep audit.** Do not execute the currently
-deployed item-14 `restart-verify` wrapper until the local item-23 preflight
-correction is deployed. The originally prepared wrapper stops `live-worker.timer`
-but not an already-running `live-worker.service`, and it does not create
-timestamped backups of the IBC or Gateway configuration files before mutation.
-A corrected wrapper is implemented locally with natural worker-idle waiting,
-open-order preflight, and backups, but it is not yet on the VPS. Separately,
-the conservative item-18 expiry fix has now been deployed in commit `7b599fa`,
-and the first post-deploy worker cycle succeeded. The next regular-session
-open still needs explicit inspection because no natural parked row had expired
-in production yet.
+**Important amendment from the deep audit.** The originally prepared item-14
+`restart-verify` wrapper was unsafe because it did not wait for an active
+`live-worker.service` or back up IBC/Gateway configuration files. The corrected
+wrapper is now deployed in commit `f8325a4` with natural worker-idle waiting,
+all-clients open-order preflight, timestamped backups, and exact port checking.
+Use only that deployed wrapper, and still only after explicit operator approval
+for the Gateway restart. Separately, the conservative item-18 expiry fix is
+deployed in commit `7b599fa` and the first post-deploy worker cycle succeeded.
+The next regular-session open still needs explicit inspection because no
+natural parked row had expired in production yet.
 
 - Start only after the regular market close at 16:00 America/New_York.
 - The configured Gateway auto-restart window is around 23:45 UTC (18:45 EST).
@@ -1564,14 +1563,12 @@ grouping/causality/outage presentation without disrupting the baseline.
 
   **Deep-audit caveat — 2026-12-31.**
 
-  The originally prepared wrapper should not be activated in its initial form.
-  It stops `live-worker.timer` yet does not stop or wait for an already-running
-  `live-worker.service`, so a cycle already inside broker/order logic can
-  continue into the Gateway restart window. It also mutates `config.ini`/`jts.ini`
-  without first writing timestamped backup copies. A narrow local correction now
-  waits for the service to finish naturally, checks all-clients open orders,
-  creates backups, and fails closed; deploy it before using `restart-verify`.
-  Broader manual-action ordering safety remains tracked in item 23.
+  The originally prepared wrapper was unsafe in its initial form because it
+  did not wait for an already-running `live-worker.service` or create backups.
+  The narrow correction is now deployed: wait for the service to finish
+  naturally, check all-clients open orders, create timestamped backups, and fail
+  closed. Use only the deployed corrected wrapper for `restart-verify`. Broader
+  manual-action ordering safety remains tracked in item 23.
 
   - Runtime application is still pending deliberately: preparation code is now
     deployed, but the VPS remains on the pre-existing setting because activation
@@ -1868,7 +1865,7 @@ grouping/causality/outage presentation without disrupting the baseline.
 
   **Fix direction.** After stopping the worker, list/cancel/retire scoped bot open orders, verify terminal state and stable positions, then proceed. Consider a shared maintenance lock for dashboard, deployment, and Gateway automation. The item-14 wrapper correction implemented locally is narrower: wait for the service rather than kill it, verify no open orders before restart, and back up configs before mutation.
 
-  **Implementation update — narrow item-14 preflight, local/not yet deployed.**
+  **Implementation update — narrow item-14 preflight, deployed.**
 
   The hardening wrapper now stops the worker timer, waits for any active
   `live-worker.service` cycle to finish naturally for up to `WORKER_WAIT_SECONDS`
@@ -1882,10 +1879,22 @@ grouping/causality/outage presentation without disrupting the baseline.
   instead of a broad substring match. A real read-only VPS probe using
   `reqAllOpenOrders` connected successfully and returned zero open orders during
   implementation. Local verification: focused tests `21 passed`; full suite
-  `591 passed in 13.91s`; `bash -n` passed. This does **not** close item 23:
-  manual dashboard rebalance/reduce/full-exit flows still need their own
-  termination-during-order tests, stable-position verification, and ideally a
-  shared maintenance lock.
+  `591 passed in 13.91s`; `bash -n` passed.
+
+  Deployment evidence: commit `f8325a4ad40aea74200577e51861b4d21a981573` was
+  deployed at `2026-12-31T22:24:19Z`, replacing `7b599fa`. The VPS deployment
+  suite passed `591 passed in 13.01s`; the checkout was clean; dashboard,
+  Gateway, firewall, and worker timer were active. Remote `bash -n` passed.
+  The deployed open-order probe connected with read-only client `94` and
+  returned `open_order_count=0`. The non-mutating hardening report still
+  correctly showed `needs_hardening`, `AcceptIncomingConnectionAction=accept`,
+  and `TrustedIPs=['127.0.0.1']` because runtime activation has not yet been
+  approved/performed. The first post-deploy worker cycle at
+  `2026-12-31T22:24:15Z` completed successfully outside RTH with no actions,
+  no skip, no position drift, queue empty, and positions unchanged
+  (`CRWD=7`, `FTNT=9`). This does **not** close item 23: manual dashboard
+  rebalance/reduce/full-exit flows still need their own termination-during-order
+  tests, stable-position verification, and ideally a shared maintenance lock.
 
   **Acceptance criteria.** Termination-during-order tests prove manual flow refuses to continue until broker order state is known/stable; item-14 cannot restart Gateway while the worker service is active; config backups exist before every mutation.
 
@@ -1985,9 +1994,9 @@ The original repair order below has largely been completed. As of the
 1. Verify the deployed conservative queued-order expiry behavior (item 18) at
    the next regular-session open; treat any queue-originated fill as an
    incident and close the item only after production expiry evidence exists.
-2. Correct the item-14 maintenance wrapper's worker-service/backup preflight
-   gaps (items 14 and 23), then perform the approved after-close Gateway
-   hardening verification.
+2. Perform the approved after-close Gateway hardening verification with the
+   corrected item-14 wrapper; keep broader manual-action ordering safety in
+   item 23 open.
 3. Bind new-account setup budget to live hard budget and remove unsafe
    full-account auto-seeding (item 20).
 4. Add hard paper/live account-type and endpoint validation before any real
