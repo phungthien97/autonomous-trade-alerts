@@ -105,7 +105,7 @@ cd /opt/autonomous-trade-alerts
 sudo systemd-run --unit=item7-baseline-reset --collect   --uid=ubuntu --gid=ubuntu   --working-directory=/opt/autonomous-trade-alerts   --setenv=HOME=/home/ubuntu   --setenv=BOT_DEPLOYMENT=paper   --setenv=BOT_STATE_ROOT=/var/lib/autonomous-trade-alerts/paper   /opt/autonomous-trade-alerts-venv/bin/python   scripts/reset_item7_baseline.py   --state-root /var/lib/autonomous-trade-alerts/paper   --account-id DUR235447   --capital-usd 10000   --wait-for-rth   --execute
 ```
 
-The script stops `live-worker.timer` before waiting for regular hours, cancels only scoped bot-book orders, flattens only scoped bot-book positions, archives the pre-reset state and post-flatten audit under `/var/lib/autonomous-trade-alerts/paper/backups/`, writes clean baseline metadata/state, and restarts the worker timer only after a successful reset. If it fails, it intentionally leaves the worker timer stopped for manual inspection.
+The script writes `/var/lib/autonomous-trade-alerts/paper/live-worker.pause` and stops `live-worker.timer` before waiting for regular hours. Gateway health checks honor that pause file instead of automatically resuming the worker. The reset cancels only scoped bot-book orders, flattens only scoped bot-book positions, archives the pre-reset state and post-flatten audit under `/var/lib/autonomous-trade-alerts/paper/backups/`, writes clean baseline metadata/state, removes the pause file, and restarts the worker timer only after a successful reset. If it fails, it intentionally leaves the pause file and worker timer stopped for manual inspection.
 
 Monitor with:
 

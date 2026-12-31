@@ -106,7 +106,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     worker_stopped = False
+    worker_pause_path = args.state_root / "live-worker.pause"
     if not args.no_worker_control:
+        args.state_root.mkdir(parents=True, exist_ok=True)
+        worker_pause_path.write_text(json.dumps({
+            "reason": "item7 baseline reset in progress",
+            "account_id": args.account_id,
+            "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        }) + "\n", encoding="utf-8")
         systemctl(["stop", "live-worker.timer"], dry_run=False)
         systemctl(["stop", "live-worker.service"], dry_run=False)
         worker_stopped = True
@@ -164,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if worker_stopped:
+        worker_pause_path.unlink(missing_ok=True)
         systemctl(["start", "live-worker.timer"], dry_run=False)
     return 0
 

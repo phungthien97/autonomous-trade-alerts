@@ -17,6 +17,7 @@ ENV_FILE=/etc/autonomous-trade-alerts/paper.env
 RESTART_COOLDOWN_SECS=21600  # 6 hours after successful restart
 RESTART_RETRY_SECS=1800      # 30 minutes after a failed restart attempt
 RESTART_RESULT=/home/ubuntu/ibc/logs/gateway-health.last-restart-ok
+WORKER_PAUSE_FILE=${WORKER_PAUSE_FILE:-/var/lib/autonomous-trade-alerts/paper/live-worker.pause}
 STAMP=$(TZ=America/Toronto date +"%Y-%m-%d %I:%M:%S %p %Z")
 mkdir -p "$(dirname "$LOG")"
 
@@ -106,7 +107,11 @@ if [ "$api_ok" -eq 0 ] && [ "$unit_ok" -eq 1 ]; then
       if probe_api 67 15; then
         api_ok=1
         echo 1 >"$RESTART_RESULT"
-        sudo systemctl start live-worker.timer || true
+        if [ ! -f "$WORKER_PAUSE_FILE" ]; then
+          sudo systemctl start live-worker.timer || true
+        else
+          echo "$STAMP worker pause file present; not starting live-worker.timer after gateway restart" | tee -a "$LOG"
+        fi
       fi
     fi
   else
@@ -138,14 +143,22 @@ fi
 
 # Pause worker when Gateway is unhealthy; resume when healthy again.
 # Covers recovery outside this run (IB Key approve, later AutoRestart, manual fix).
+if [ -f "$WORKER_PAUSE_FILE" ] && systemctl is-active --quiet live-worker.timer 2>/dev/null; then
+  sudo systemctl stop live-worker.timer || true
+  echo "$STAMP stopped live-worker.timer (explicit worker pause file present)" | tee -a "$LOG"
+fi
 if [ "$status" != "OK" ]; then
   if systemctl is-active --quiet live-worker.timer 2>/dev/null; then
     sudo systemctl stop live-worker.timer || true
     echo "$STAMP stopped live-worker.timer (status=$status api_ok=$api_ok bad_login=$bad_login)" | tee -a "$LOG"
   fi
 elif ! systemctl is-active --quiet live-worker.timer 2>/dev/null; then
-  sudo systemctl start live-worker.timer || true
-  echo "$STAMP started live-worker.timer (gateway healthy)" | tee -a "$LOG"
+  if [ -f "$WORKER_PAUSE_FILE" ]; then
+    echo "$STAMP worker pause file present; not starting live-worker.timer" | tee -a "$LOG"
+  else
+    sudo systemctl start live-worker.timer || true
+    echo "$STAMP started live-worker.timer (gateway healthy)" | tee -a "$LOG"
+  fi
 fi
 
 line="$STAMP status=$status port4002=$port_ok api_ok=$api_ok java=$java_ok ibgateway_unit=$unit_ok restarted=$restarted restart_skipped_cooldown=$restart_skipped_cooldown twofa_suspect=$twofa_hit bad_login=$bad_login"
