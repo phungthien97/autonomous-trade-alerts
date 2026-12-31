@@ -719,6 +719,31 @@ Keep this table synchronized whenever a numbered item changes state.
     excluding negative-own-buy-hold-edge names side by side. This diagnoses
     whether active trading adds value without silently rewriting the baseline.
 
+  **Operator review checklist.**
+
+  - The human decision contract is this section: objective, constraints,
+    stage gates, hard-fail thresholds, benchmark timing, and unresolved items.
+  - The machine-readable baseline contract is
+    `accounts/<account>/live/baseline_validation.json` in the Paper state root.
+    It records the actual baseline start, capital, symbols, sleeve count, and
+    configured stage lengths.
+  - After deployment, generate the consolidated review report on the VPS with:
+
+    ```bash
+    /opt/autonomous-trade-alerts-venv/bin/python scripts/report_item7_baseline.py \
+      --state-root /var/lib/autonomous-trade-alerts/paper \
+      --account-id DUR235447
+    ```
+
+  - Read `<state-root>/baseline_reports/item7/latest.json`. Primary fields:
+    `stage1.status` and `stage1.hard_fail_reasons`; `stage2.status` and later
+    `stage2.beats_zsp_cad_after_estimated_conversion`;
+    `roundtrips.all_summary`; `whole_share_efficiency`; `valuation`;
+    `negative_edge_diagnostics`; and `benchmark`.
+  - Raw evidence remains in `accounts/<account>/live/audit/events.jsonl` and
+    `accounts/<account>/live/baseline_value.csv`; the JSON report is a
+    reproducible interpretation layer, not a replacement for the raw audit.
+
   **Acceptance criteria.**
 
   - This written forward-test plan is kept current with exact start/end dates
