@@ -95,6 +95,7 @@ _CAUSE_LABELS = {
     "strategy_skipped": "Strategy skipped",
     "strategy_wait_state": "Strategy wait state",
     "outside_rth_queue": "Outside-hours order queue",
+    "stale_outside_rth_queue": "Stale outside-hours queue entry expired",
     "queue_drop": "Queued order dropped",
 }
 

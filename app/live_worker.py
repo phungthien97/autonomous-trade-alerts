@@ -35,12 +35,12 @@ from app.live.order_counters import (
     record_order_submission,
     reset_order_counters_if_new_day,
 )
-from app.live.executor import execute_intent, flush_pending_queue
+from app.live.executor import execute_intent, expire_pending_queue
 from app.notifier import clear_alert_cooldown, notify_live_event
 from app.live.idempotency import IdempotencyStore
 from app.live.modes import TradingMode, parse_mode
 from app.live.planner import plan_from_signal
-from app.live.queue import PendingIntent, PendingIntentStore
+from app.live.queue import PendingIntentStore
 from app.live.reconcile import (
     LocalSleeveState,
     audited_fill_deltas,
@@ -850,65 +850,13 @@ def run_live_once(
         capital_plan = load_capital_plan(paths.capital_plan_path)
         capital_pending = bool(capital_plan and capital_plan.status in {PENDING, PARTIAL, DEFERRED})
 
-    # A hard picker rotation has priority: its sell orders may still run while
-    # an allocation plan waits for the new stable slate.
-    if rth_ok and (flattening or not capital_action_ran):
-
-        def _queue_gate(row: PendingIntent) -> str | None:
-            if flattening and row.side == "BUY":
-                return "hard_rotate_flattening"
-            if required_sells_pending and row.side == "BUY":
-                return "required_sells_pending"
-            if capital_pending and row.side == "BUY":
-                return "capital_allocation_pending"
-            flags = active_flags.get(row.symbol) or active_flags.get(str(row.symbol).upper())
-            if row.side == "BUY" and flags is not None and flags.exit_only:
-                return "exit_only"
-            if row.side == "BUY" and flags is not None and flags.entry_pending:
-                history = closes_by_symbol.get(row.symbol) or closes_by_symbol.get(
-                    str(row.symbol).upper()
-                ) or []
-                px = float(price_by_symbol.get(row.symbol) or price_by_symbol.get(str(row.symbol).upper()) or 0.0)
-                ready, seed_low, qualifies = seeded_bounce_entry(
-                    history, price=px,
-                    # Active picker settings are fractions (e.g. 0.01 = 1%).
-                    buy_rise=float(flags.buy_rise if flags else 0.02),
-                )
-                if px <= 0 or not ready or not qualifies:
-                    return "entry_history_pending"
-            saved_row = assets.get(row.symbol) or assets.get(str(row.symbol).upper()) or {}
-            if row.side == "BUY" and saved_row.get("topup_pending"):
-                px = float(allocation_oracle_prices.get(row.symbol) or allocation_oracle_prices.get(str(row.symbol).upper()) or 0.0)
-                trough = float(saved_row.get("topup_trough") or px)
-                bounce = float(flags.buy_rise if flags else 0.02)
-                if px <= 0 or px < trough * (1.0 + bounce):
-                    return "base_topup_bounce_waiting"
-            return None
-
-        flushed = flush_pending_queue(
-            queue,
-            broker=broker,
-            idempotency=idem,
-            audit=audit,
-            mode=config.mode,
-            allow_side=_queue_gate,
-        )
-        for row in flushed:
+    # Parked outside-RTH intents are stale decision artifacts, not executable
+    # orders. Expire them before the normal loop recalculates fresh decisions
+    # with current prices, targets, budget state, and account positions.
+    if rth_ok:
+        expired = expire_pending_queue(queue, audit=audit)
+        for row in expired:
             actions.append(f"queue:{row.get('symbol')}:{row.get('status')}")
-        if flushed:
-            # Refresh after possible fills before the per-symbol loop.
-            report = reconcile(
-                LocalSleeveState(
-                    cash=float(broker.get_account_snapshot().cash_usd),
-                    shares={
-                        symbol: float(broker.get_positions().get(symbol, 0.0))
-                        for symbol in config.symbols
-                    },
-                ),
-                broker,
-            )
-            raw["cash_usd"] = report.corrected.cash
-            snapshot = broker.get_account_snapshot()
 
     # Persist the Base sleeves and one shared Extra pool for this account.
     allocation_store = AllocationStore(paths.allocation_path)

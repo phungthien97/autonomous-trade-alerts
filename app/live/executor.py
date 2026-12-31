@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Callable
 
 from app.audit.log import AuditLog
 from app.broker.base import BrokerClient
@@ -220,84 +219,61 @@ def execute_intent(
                          filled_at=getattr(result, "filled_at", None))
 
 
-def flush_pending_queue(
-    queue: PendingIntentStore,
-    *,
-    broker: BrokerClient,
-    idempotency: IdempotencyStore,
-    audit: AuditLog,
-    mode: TradingMode,
-    allow_side: Callable[[PendingIntent], str | None] | None = None,
-) -> list[dict]:
-    """Execute parked intents now that US RTH is open.
+def expire_pending_queue(queue: PendingIntentStore, *, audit: AuditLog) -> list[dict]:
+    """Expire parked outside-RTH intents without executing them.
 
-    ``allow_side(intent)`` returns None to proceed, or a skip reason string
-    (e.g. ``exit_only``, ``entry_history_pending``, ``zero_qty``). Soft-rotate / bounce gates
-    belong to the caller. Queue is cleared up front so a failed place cannot
-    re-enqueue the same rows in a weird loop.
+    Parked intents capture stale quantities, prices, target membership, and
+    account state. The worker must recalculate decisions fresh inside RTH
+    instead of submitting these rows through a shortened execution path.
     """
     pending = queue.list_pending()
     if not pending:
         return []
-    queue.clear()
     results: list[dict] = []
     for row in pending:
-        reason = allow_side(row) if allow_side is not None else None
-        if reason:
-            audit.append(
-                "queue_dropped",
-                {"symbol": row.symbol, "side": row.side, "bar_ts": row.bar_ts, "reason": reason},
-                actor="worker",
-                cause="queue_drop",
-            )
-            results.append({"symbol": row.symbol, "side": row.side, "status": "dropped", "reason": reason})
-            continue
-        qty = float(row.quantity or 0.0)
-        if qty <= 0:
-            audit.append(
-                "queue_dropped",
-                {"symbol": row.symbol, "side": row.side, "bar_ts": row.bar_ts, "reason": "zero_qty"},
-                actor="worker",
-                cause="queue_drop",
-            )
-            results.append({"symbol": row.symbol, "side": row.side, "status": "dropped", "reason": "zero_qty"})
-            continue
-        intent = OrderIntent(
-            symbol=row.symbol,
-            side=row.side,
-            quantity=qty,
-            estimated_fees=float(row.estimated_fees or 0.0),
-            bar_ts=row.bar_ts,
-            reason=row.reason or "queued",
-            limit_price=row.limit_price,
-            expected_price=row.expected_price, source=row.source, sleeve=row.sleeve,
-            buy_setting=row.buy_setting, sell_setting=row.sell_setting,
-            sizing_budget_usd=row.sizing_budget_usd,
-            sizing_context=row.sizing_context,
-            price_source=row.price_source,
-            price_bar_start=row.price_bar_start,
-            price_bar_end=row.price_bar_end,
-            price_captured_at=row.price_captured_at,
-            price_age_after_end_seconds=row.price_age_after_end_seconds,
-            price_confirmation=row.price_confirmation,
-            price_data_delay_class=row.price_data_delay_class,
-            decision_price=row.decision_price,
-            decision_price_source=row.decision_price_source,
-            decision_price_bar_ts=row.decision_price_bar_ts,
-            decision_price_bar_end=row.decision_price_bar_end,
-            decision_price_captured_at=row.decision_price_captured_at,
-            decision_price_age_after_end_seconds=row.decision_price_age_after_end_seconds,
-            decision_price_confirmation=row.decision_price_confirmation,
-            decision_price_data_delay_class=row.decision_price_data_delay_class,
-            signal_reason=row.signal_reason,
+        audit.append(
+            "queue_dropped",
+            {
+                "symbol": row.symbol,
+                "side": row.side,
+                "bar_ts": row.bar_ts,
+                "created_at": row.created_at,
+                "quantity": float(row.quantity or 0.0),
+                "reason": "stale_outside_rth_intent",
+                "original_reason": row.reason,
+                "expected_price": row.expected_price,
+                "estimated_fees": row.estimated_fees,
+                "source": row.source,
+                "sleeve": row.sleeve,
+                "sizing_budget_usd": row.sizing_budget_usd,
+                "sizing_context": row.sizing_context,
+                "price_source": row.price_source,
+                "price_bar_start": row.price_bar_start,
+                "price_bar_end": row.price_bar_end,
+                "price_captured_at": row.price_captured_at,
+                "price_age_after_end_seconds": row.price_age_after_end_seconds,
+                "price_confirmation": row.price_confirmation,
+                "price_data_delay_class": row.price_data_delay_class,
+                "decision_price": row.decision_price,
+                "decision_price_source": row.decision_price_source,
+                "decision_price_bar_ts": row.decision_price_bar_ts,
+                "decision_price_bar_end": row.decision_price_bar_end,
+                "decision_price_captured_at": row.decision_price_captured_at,
+                "decision_price_age_after_end_seconds": row.decision_price_age_after_end_seconds,
+                "decision_price_confirmation": row.decision_price_confirmation,
+                "decision_price_data_delay_class": row.decision_price_data_delay_class,
+                "signal_reason": row.signal_reason,
+            },
+            actor="worker",
+            cause="stale_outside_rth_queue",
         )
-        result = execute_intent(intent, broker, idempotency, audit, mode, True, queue)
         results.append(
             {
                 "symbol": row.symbol,
                 "side": row.side,
-                "status": result.status,
-                "order_id": result.order_id,
+                "status": "expired",
+                "reason": "stale_outside_rth_intent",
             }
         )
+    queue.clear()
     return results

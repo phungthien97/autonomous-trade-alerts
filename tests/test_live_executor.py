@@ -98,8 +98,8 @@ def test_outside_rth_queues(tmp_path) -> None:
     assert len(queued_events) == 1
 
 
-def test_flush_pending_queue_executes(tmp_path) -> None:
-    from app.live.executor import flush_pending_queue
+def test_expire_pending_queue_does_not_execute(tmp_path) -> None:
+    from app.live.executor import expire_pending_queue
 
     broker = InMemoryBroker(1000.0, last_prices={"AAPL": 100.0})
     queue = PendingIntentStore(tmp_path / "q.json")
@@ -107,20 +107,19 @@ def test_flush_pending_queue_executes(tmp_path) -> None:
     audit = AuditLog(tmp_path / "a.jsonl")
     execute_intent(_intent(), broker, idem, audit, TradingMode.live, False, queue)
     assert len(queue.list_pending()) == 1
-    results = flush_pending_queue(
-        queue,
-        broker=broker,
-        idempotency=idem,
-        audit=audit,
-        mode=TradingMode.live,
-    )
-    assert results[0]["status"] == "filled"
-    assert broker.get_positions().get("AAPL") == 1.0
+    results = expire_pending_queue(queue, audit=audit)
+    assert results[0]["status"] == "expired"
+    assert results[0]["reason"] == "stale_outside_rth_intent"
+    assert broker.get_positions() == {}
     assert queue.list_pending() == []
+    assert not [row for row in audit.read_all() if row["event_type"] in {"order_submitted", "fill"}]
+    dropped = next(row for row in audit.read_all() if row["event_type"] == "queue_dropped")
+    assert dropped["cause"] == "stale_outside_rth_queue"
+    assert dropped["payload"]["reason"] == "stale_outside_rth_intent"
 
 
-def test_queued_fill_preserves_price_provenance(tmp_path) -> None:
-    from app.live.executor import flush_pending_queue
+def test_expired_queue_row_preserves_price_provenance_in_audit(tmp_path) -> None:
+    from app.live.executor import expire_pending_queue
 
     intent = OrderIntent(
         "AAPL", "BUY", 1.0, 0.4, "hourly-bar-1", "bounce",
@@ -152,12 +151,13 @@ def test_queued_fill_preserves_price_provenance(tmp_path) -> None:
     assert queued.price_bar_start == "minute-start"
     assert queued.sizing_budget_usd == 2000.0
 
-    results = flush_pending_queue(queue, broker=broker, idempotency=idem, audit=audit, mode=TradingMode.live)
-    assert results[0]["status"] == "filled"
-    fill = next(row for row in audit.read_all() if row["event_type"] == "fill")
-    payload = fill["payload"]
+    results = expire_pending_queue(queue, audit=audit)
+    assert results[0]["status"] == "expired"
+    assert broker.get_positions() == {}
+    dropped = next(row for row in audit.read_all() if row["event_type"] == "queue_dropped")
+    payload = dropped["payload"]
     assert payload["price_source"] == "ibkr_confirmed_minute_trade_close"
-    assert payload["price_bar_ts"] == "minute-start"
+    assert payload["price_bar_start"] == "minute-start"
     assert payload["price_bar_end"] == "minute-end"
     assert payload["price_captured_at"] == "captured"
     assert payload["price_age_after_end_seconds"] == 61.0
@@ -174,25 +174,28 @@ def test_queued_fill_preserves_price_provenance(tmp_path) -> None:
     assert payload["signal_reason"] == "Bounce reached after confirmed close"
 
 
-def test_flush_respects_gate(tmp_path) -> None:
-    from app.live.executor import flush_pending_queue
+def test_expire_pending_queue_expires_every_row_without_orders(tmp_path) -> None:
+    from app.live.executor import expire_pending_queue
 
-    broker = InMemoryBroker(1000.0, last_prices={"AAPL": 100.0})
+    broker = InMemoryBroker(1000.0, last_prices={"AAPL": 100.0, "MSFT": 100.0})
     queue = PendingIntentStore(tmp_path / "q.json")
     idem = IdempotencyStore(tmp_path / "id.json")
     audit = AuditLog(tmp_path / "a.jsonl")
     execute_intent(_intent(), broker, idem, audit, TradingMode.live, False, queue)
-    results = flush_pending_queue(
+    execute_intent(
+        OrderIntent("MSFT", "SELL", 5.0, 0.4, "bar-2", "test"),
+        broker,
+        idem,
+        audit,
+        TradingMode.live,
+        False,
         queue,
-        broker=broker,
-        idempotency=idem,
-        audit=audit,
-        mode=TradingMode.live,
-        allow_side=lambda _row: "exit_only",
     )
-    assert results[0]["status"] == "dropped"
+    results = expire_pending_queue(queue, audit=audit)
+    assert [row["status"] for row in results] == ["expired", "expired"]
     assert broker.get_positions() == {}
     assert queue.list_pending() == []
+    assert len([row for row in audit.read_all() if row["event_type"] == "queue_dropped"]) == 2
 
 
 def test_duplicate_skipped(tmp_path) -> None:

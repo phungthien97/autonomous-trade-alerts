@@ -6,6 +6,7 @@ from app.audit.log import AuditLog
 from app.broker import InMemoryBroker
 from app.live.config import LiveConfig, SymbolParams, save_live_config
 from app.live.modes import TradingMode
+from app.live.queue import PendingIntent, PendingIntentStore
 from app.live_worker import _early_rth_hourly_warmup, main, run_live_once
 from app.paths import LivePaths
 from app.risk import RiskController
@@ -23,6 +24,28 @@ def _ready(tmp_path, mode: TradingMode) -> LivePaths:
     )
     save_live_config(paths.config_path, config)
     return paths
+
+
+def _park_intent(
+    paths: LivePaths,
+    *,
+    symbol: str = "AAA",
+    side: str = "BUY",
+    quantity: float = 999.0,
+    bar_ts: str = "stale-bar",
+) -> None:
+    PendingIntentStore(paths.queue_path).enqueue(
+        PendingIntent(
+            symbol=symbol,
+            side=side,
+            bar_ts=bar_ts,
+            created_at=bar_ts,
+            reason=f"{side.lower()} signal",
+            quantity=quantity,
+            estimated_fees=1.0,
+            expected_price=1.0,
+        )
+    )
 
 
 def test_early_rth_hourly_warmup_window() -> None:
@@ -63,6 +86,154 @@ def test_buy_then_sell_memory(tmp_path, monkeypatch) -> None:
     assert result.get("position_drift") is None
     assert risk.trading_enabled is True
     assert broker.get_positions().get("AAA", 0) == 0
+
+
+def test_stale_queued_buy_expires_without_execution_or_bookkeeping(tmp_path) -> None:
+    paths = _ready(tmp_path, TradingMode.broker_paper)
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+    risk = RiskController(paths.risk_path)
+    audit = AuditLog(paths.audit_log_path)
+    _park_intent(paths, quantity=999.0)
+
+    result = run_live_once(
+        paths,
+        broker,
+        risk,
+        audit,
+        datetime(2026, 9, 23, 15, 0, tzinfo=timezone.utc),
+        {"AAA": 100.0},
+        {"AAA": "2026-09-23T14:00:00+00:00"},
+    )
+
+    assert "queue:AAA:expired" in result["actions"]
+    assert broker.get_positions() == {}
+    assert PendingIntentStore(paths.queue_path).list_pending() == []
+    assert result.get("position_drift") is None
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    row = state["assets"]["AAA"]
+    assert row["shares"] == 0.0
+    assert row["first_entry_filled_at"] is None
+    assert row["first_entry_order_id"] is None
+    assert int(state.get("orders_today") or 0) == 0
+    dropped = next(row for row in audit.read_all() if row["event_type"] == "queue_dropped")
+    assert dropped["payload"]["reason"] == "stale_outside_rth_intent"
+
+
+def test_stale_queued_removed_symbol_cannot_create_unmanaged_position(tmp_path) -> None:
+    paths = _ready(tmp_path, TradingMode.broker_paper)
+    config = LiveConfig(
+        mode=TradingMode.broker_paper,
+        symbols=["BBB"],
+        total_cash=1000.0,
+        assets=[SymbolParams("BBB", buy_rise_pct=1.0, sell_drop_pct=2.0)],
+        allow_fractional_default=True,
+    )
+    save_live_config(paths.config_path, config)
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0, "BBB": 100.0})
+    risk = RiskController(paths.risk_path)
+    audit = AuditLog(paths.audit_log_path)
+    _park_intent(paths, symbol="AAA", quantity=2.0)
+
+    result = run_live_once(
+        paths,
+        broker,
+        risk,
+        audit,
+        datetime(2026, 9, 23, 15, 0, tzinfo=timezone.utc),
+        {"BBB": 100.0},
+        {"BBB": "2026-09-23T14:00:00+00:00"},
+    )
+
+    assert "queue:AAA:expired" in result["actions"]
+    assert broker.get_positions().get("AAA", 0.0) == 0.0
+    assert result.get("position_drift") is None
+    assert result.get("skipped") != "unexplained_position_drift"
+    assert risk.trading_enabled is True
+
+
+def test_expired_queue_does_not_block_fresh_recalculated_order(tmp_path) -> None:
+    paths = _ready(tmp_path, TradingMode.broker_paper)
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+    risk = RiskController(paths.risk_path)
+    audit = AuditLog(paths.audit_log_path)
+    run_live_once(
+        paths,
+        broker,
+        risk,
+        audit,
+        datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        {"AAA": 100.0},
+        {"AAA": "2026-09-23T13:00:00+00:00"},
+    )
+    _park_intent(paths, quantity=999.0, bar_ts="2026-09-23T14:00:00+00:00")
+
+    result = run_live_once(
+        paths,
+        broker,
+        risk,
+        audit,
+        datetime(2026, 9, 23, 15, 0, tzinfo=timezone.utc),
+        {"AAA": 102.0},
+        {"AAA": "2026-09-23T14:00:00+00:00"},
+    )
+
+    position = float(broker.get_positions().get("AAA", 0.0))
+    assert "queue:AAA:expired" in result["actions"]
+    assert "AAA:filled" in result["actions"]
+    assert 0.0 < position < 999.0
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    row = state["assets"]["AAA"]
+    assert row["first_entry_filled_at"]
+    assert row["first_entry_order_id"]
+    assert int(state.get("orders_today") or 0) == 1
+
+
+def test_stale_queued_sell_expires_without_reducing_position(tmp_path) -> None:
+    paths = _ready(tmp_path, TradingMode.broker_paper)
+    save_live_config(
+        paths.config_path,
+        LiveConfig(
+            mode=TradingMode.broker_paper,
+            symbols=["AAA"],
+            total_cash=1100.0,
+            assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
+            allow_fractional_default=True,
+        ),
+    )
+    paths.state_path.write_text(
+        json.dumps({
+            "assets": {
+                "AAA": {
+                    "cash": 0.0,
+                    "shares": 10.0,
+                    "peak": 100.0,
+                    "trough": None,
+                    "last_price": 100.0,
+                    "first_entry_filled_at": "2026-09-23T14:30:00+00:00",
+                    "first_entry_order_id": "entry-1",
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    broker = InMemoryBroker(0.0, positions={"AAA": 10.0}, last_prices={"AAA": 100.0})
+    risk = RiskController(paths.risk_path)
+    audit = AuditLog(paths.audit_log_path)
+    _park_intent(paths, side="SELL", quantity=10.0)
+
+    result = run_live_once(
+        paths,
+        broker,
+        risk,
+        audit,
+        datetime(2026, 9, 23, 16, 0, tzinfo=timezone.utc),
+        {"AAA": 100.0},
+        {"AAA": "2026-09-23T15:00:00+00:00"},
+    )
+
+    assert "queue:AAA:expired" in result["actions"]
+    assert broker.get_positions()["AAA"] == 10.0
+    assert int(json.loads(paths.state_path.read_text(encoding="utf-8")).get("orders_today") or 0) == 0
 
 
 def test_worker_persists_timestamp_for_valid_usd_cad_quote(tmp_path):
