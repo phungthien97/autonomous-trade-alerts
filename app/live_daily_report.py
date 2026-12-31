@@ -36,6 +36,9 @@ def build_summary(paths: LivePaths | None = None) -> str:
     lines = [
         "Live daily summary",
         "",
+        "Note: sleeve values below come from legacy equity.csv accounting rows, not account NAV. "
+        "Use account_nav.csv / the dashboard account total for broker-account equity in the account's native currency.",
+        "",
         "Book",
         f"  Sleeves:  {', '.join(symbols) if symbols else '(none)'}",
         f"  Start $:  {start:,.0f}",

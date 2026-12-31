@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from typing import Any, Callable
 
+from app.account_snapshot import currency_field_semantics
+
 # Must not collide with live-worker (1) or picker-rank (7).
 DASHBOARD_IB_CLIENT_ID_DEFAULT = 9
 
@@ -40,24 +42,33 @@ def overlay_ibkr_marks(
         snapshot = broker.get_account_snapshot()
         positions = broker.get_positions()
         out["cash_usd"] = getattr(snapshot, "cash_usd", out.get("cash_usd"))
+        out["cash_native"] = getattr(snapshot, "cash_native", out.get("cash_native"))
         equity = getattr(snapshot, "equity_usd", None)
         if equity is not None:
             out["broker_equity_usd"] = float(equity)
+            out["broker_equity_native"] = float(getattr(snapshot, "equity_native", equity))
         gross = getattr(snapshot, "gross_position_value_usd", None)
         if gross is not None:
             out["gross_position_value_usd"] = float(gross)
+            out["gross_position_value_native"] = float(getattr(snapshot, "gross_position_value_native", gross))
         accrued = getattr(snapshot, "accrued_cash_usd", None)
         if accrued is not None:
             out["accrued_cash_usd"] = float(accrued)
+            out["accrued_cash_native"] = float(getattr(snapshot, "accrued_cash_native", accrued))
         avail = getattr(snapshot, "available_funds_usd", None)
         if avail is not None:
             out["available_funds_usd"] = float(avail)
+            out["available_funds_native"] = float(getattr(snapshot, "available_funds_native", avail))
         spendable = getattr(snapshot, "spendable_usd", None)
         if spendable is not None:
             out["spendable_usd"] = float(spendable)
+        spendable_native = getattr(snapshot, "spendable_native", None)
+        if spendable_native is not None:
+            out["spendable_native"] = float(spendable_native)
         account_ccy = getattr(snapshot, "account_currency", None)
         if account_ccy:
             out["account_currency"] = str(account_ccy)
+            out["currency_field_semantics"] = currency_field_semantics(str(account_ccy))
         rate = getattr(snapshot, "usd_cad_rate", None)
         if rate is not None:
             out["usd_cad_rate"] = float(rate)

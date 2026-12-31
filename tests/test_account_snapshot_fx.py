@@ -7,6 +7,7 @@ import pytest
 from app.account_snapshot import (
     AccountSnapshot,
     convert_amount,
+    currency_field_semantics,
     derive_usd_cad_rate,
     to_usd,
 )
@@ -127,3 +128,36 @@ def test_spendable_usd_uses_fx_rates_map() -> None:
 def test_derive_usd_cad_rate() -> None:
     assert derive_usd_cad_rate({"USD": 1.41, "BASE": 1.0}) == pytest.approx(1.41)
     assert derive_usd_cad_rate({"BASE": 1.0}) is None
+
+
+def test_native_aliases_expose_true_cad_meaning_of_legacy_usd_fields() -> None:
+    snap = AccountSnapshot(
+        cash_usd=140.0,
+        buying_power_usd=280.0,
+        equity_usd=210.0,
+        available_funds_usd=145.0,
+        gross_position_value_usd=70.0,
+        accrued_cash_usd=1.4,
+        account_currency="CAD",
+        fx_rates={"USD": 1.4, "BASE": 1.0, "CAD": 1.0},
+    )
+
+    assert snap.cash_native == pytest.approx(140.0)
+    assert snap.buying_power_native == pytest.approx(280.0)
+    assert snap.equity_native == pytest.approx(210.0)
+    assert snap.available_funds_native == pytest.approx(145.0)
+    assert snap.gross_position_value_native == pytest.approx(70.0)
+    assert snap.accrued_cash_native == pytest.approx(1.4)
+    assert snap.spendable_usd == pytest.approx(100.0)
+
+
+def test_currency_field_semantics_disambiguate_legacy_and_true_usd_fields() -> None:
+    semantics = currency_field_semantics("CAD")
+
+    assert semantics["account_currency"] == "CAD"
+    assert "cash_native" in semantics["native_amount_fields"]
+    assert "cash_usd" in semantics["legacy_usd_suffixed_native_fields"]
+    assert "trading_budget_usd" in semantics["usd_amount_fields"]
+    assert "spendable_usd" in semantics["usd_amount_fields"]
+    assert "not account NAV" in semantics["artifact_semantics"]["equity.csv"]
+    assert "CAD" in semantics["artifact_semantics"]["account_nav.csv"]

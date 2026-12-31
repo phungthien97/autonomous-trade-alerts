@@ -32,6 +32,13 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return raw if isinstance(raw, dict) else None
 
 
+def _first_present(*values: Any) -> Any:
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
 def _positions_from_assets(assets: dict[str, Any]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for symbol, row in (assets or {}).items():
@@ -100,12 +107,28 @@ def load_live_status(state_live_dir: Path, *, project_root: Path | None = None) 
         if isinstance(state.get("position_drift"), list)
         else (last_cycle or {}).get("position_drift"),
         "cash_usd": state.get("cash_usd"),
+        "cash_native": _first_present(
+            state.get("cash_native"),
+            state.get("cash_usd"),
+            (last_cycle or {}).get("cash_native"),
+            (last_cycle or {}).get("cash_usd"),
+        ),
         "available_funds_usd": state.get("available_funds_usd")
         if state.get("available_funds_usd") is not None
         else (last_cycle or {}).get("available_funds_usd"),
+        "available_funds_native": _first_present(
+            state.get("available_funds_native"),
+            state.get("available_funds_usd"),
+            (last_cycle or {}).get("available_funds_native"),
+            (last_cycle or {}).get("available_funds_usd"),
+        ),
         "spendable_usd": state.get("spendable_usd")
         if state.get("spendable_usd") is not None
         else (last_cycle or {}).get("spendable_usd"),
+        "spendable_native": _first_present(
+            state.get("spendable_native"),
+            (last_cycle or {}).get("spendable_native"),
+        ),
         "account_currency": state.get("account_currency")
         if state.get("account_currency") is not None
         else (last_cycle or {}).get("account_currency"),
@@ -122,6 +145,13 @@ def load_live_status(state_live_dir: Path, *, project_root: Path | None = None) 
         "fx_rate_at_utc": state.get("fx_rate_at_utc")
         if state.get("fx_rate_at_utc") is not None
         else (last_cycle or {}).get("fx_rate_at_utc"),
+        "currency_field_semantics": state.get("currency_field_semantics")
+        if isinstance(state.get("currency_field_semantics"), dict)
+        else (
+            (last_cycle or {}).get("currency_field_semantics")
+            if isinstance((last_cycle or {}).get("currency_field_semantics"), dict)
+            else None
+        ),
         "trading_budget_usd": state.get("trading_budget_usd")
         if state.get("trading_budget_usd") is not None
         else (
@@ -153,12 +183,30 @@ def load_live_status(state_live_dir: Path, *, project_root: Path | None = None) 
         "broker_equity_usd": state.get("broker_equity_usd")
         if state.get("broker_equity_usd") is not None
         else (last_cycle or {}).get("book_equity"),
+        "broker_equity_native": _first_present(
+            state.get("broker_equity_native"),
+            state.get("broker_equity_usd"),
+            (last_cycle or {}).get("broker_equity_native"),
+            (last_cycle or {}).get("book_equity"),
+        ),
         "gross_position_value_usd": state.get("gross_position_value_usd")
         if state.get("gross_position_value_usd") is not None
         else (last_cycle or {}).get("gross_position_value_usd"),
+        "gross_position_value_native": _first_present(
+            state.get("gross_position_value_native"),
+            state.get("gross_position_value_usd"),
+            (last_cycle or {}).get("gross_position_value_native"),
+            (last_cycle or {}).get("gross_position_value_usd"),
+        ),
         "accrued_cash_usd": state.get("accrued_cash_usd")
         if state.get("accrued_cash_usd") is not None
         else (last_cycle or {}).get("accrued_cash_usd"),
+        "accrued_cash_native": _first_present(
+            state.get("accrued_cash_native"),
+            state.get("accrued_cash_usd"),
+            (last_cycle or {}).get("accrued_cash_native"),
+            (last_cycle or {}).get("accrued_cash_usd"),
+        ),
         "orders_today": int(
             state.get("orders_today")
             if state.get("orders_today") is not None

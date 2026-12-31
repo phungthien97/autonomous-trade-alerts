@@ -22,3 +22,5 @@ def test_daily_summary_from_equity(tmp_path) -> None:
     body = build_summary(paths)
     assert "MSFT" in body
     assert "Bot return" in body
+    assert "not account NAV" in body
+    assert "native currency" in body

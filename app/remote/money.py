@@ -105,8 +105,11 @@ def _parse_dt(raw: str) -> datetime | None:
 
 
 def from_equity_csv(path: Path) -> dict[str, Any]:
-    """Summarize ``equity.csv`` (Datetime, symbol, Price, Portfolio_Value).
+    """Summarize legacy per-sleeve ``equity.csv`` rows.
 
+    ``Portfolio_Value`` is a sleeve accounting artifact, not account NAV. In
+    account-cash mode it can combine native-account sleeve cash with USD stock
+    marks, so ``account_nav.csv`` is the authoritative account-equity series.
     Returns latest per-symbol portfolio values and prices, plus optional day delta
     when a prior same-calendar-day or previous timestamp snapshot exists.
     """

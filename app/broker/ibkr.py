@@ -150,10 +150,10 @@ class IbkrBroker:
     def get_account_snapshot(self, account_id: str | None = None) -> AccountSnapshot:
         """Map IB account values into snapshot fields (IBKR currency preserved).
 
-        Preference: USD tags, then blank currency, then BASE/CAD (Canada paper).
-        Non-USD amounts are converted with ExchangeRate(USD) when IB provides it
-        (base-currency units per 1 USD) and labeled USD; otherwise the native
-        IBKR currency is kept (often CAD) so we never pretend CAD is USD.
+        Preference: USD tags, then CAD/BASE/blank currency tags. Amounts remain
+        in the selected IBKR currency even though the legacy snapshot fields use
+        ``_usd`` names. Use the explicit ``*_native`` aliases for account-currency
+        semantics and ``spendable_usd`` only for converted US-equity sizing.
         """
         account_id = self._account(account_id)
         by_tag: dict[str, dict[str, float]] = {}

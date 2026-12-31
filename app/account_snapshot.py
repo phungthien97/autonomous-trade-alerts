@@ -138,6 +138,54 @@ def derive_usd_cad_rate(
     return rate if rate > 0 else None
 
 
+NATIVE_ACCOUNT_AMOUNT_FIELDS = (
+    "cash_native",
+    "buying_power_native",
+    "available_funds_native",
+    "spendable_native",
+    "broker_equity_native",
+    "gross_position_value_native",
+    "accrued_cash_native",
+)
+
+LEGACY_USD_SUFFIXED_NATIVE_FIELDS = (
+    "cash_usd",
+    "buying_power_usd",
+    "available_funds_usd",
+    "equity_usd",
+    "broker_equity_usd",
+    "gross_position_value_usd",
+    "accrued_cash_usd",
+)
+
+TRUE_USD_AMOUNT_FIELDS = (
+    "spendable_usd",
+    "trading_budget_usd",
+    "invested_usd",
+    "available_bot_usd",
+    "effective_budget_usd",
+    "unallocated_profit_usd",
+)
+
+
+def currency_field_semantics(account_currency: str | None) -> dict[str, object]:
+    """Machine-readable meaning of legacy and explicit currency-labelled fields."""
+    currency = _norm_ccy(account_currency)
+    return {
+        "account_currency": currency,
+        "native_amount_fields": list(NATIVE_ACCOUNT_AMOUNT_FIELDS),
+        "usd_amount_fields": list(TRUE_USD_AMOUNT_FIELDS),
+        "legacy_usd_suffixed_native_fields": list(LEGACY_USD_SUFFIXED_NATIVE_FIELDS),
+        "artifact_semantics": {
+            "account_nav.csv": f"account-level NetLiquidation in native account currency ({currency})",
+            "equity.csv": (
+                "legacy per-sleeve diagnostic artifact; Portfolio_Value is not account NAV "
+                "and may combine native sleeve cash with USD stock marks"
+            ),
+        },
+    }
+
+
 @dataclass(frozen=True)
 class AccountSnapshot:
     """Broker balances used for sizing and never-borrow.
@@ -159,6 +207,36 @@ class AccountSnapshot:
     account_currency: str = "USD"
     usd_cad_rate: float | None = None
     fx_rates: dict[str, float] | None = None
+
+    @property
+    def cash_native(self) -> float:
+        """Broker TotalCashValue in account currency despite the legacy field name."""
+        return self.cash_usd
+
+    @property
+    def buying_power_native(self) -> float:
+        """Broker BuyingPower in account currency despite the legacy field name."""
+        return self.buying_power_usd
+
+    @property
+    def equity_native(self) -> float:
+        """Broker NetLiquidation in account currency despite the legacy field name."""
+        return self.equity_usd
+
+    @property
+    def available_funds_native(self) -> float | None:
+        """Broker AvailableFunds in account currency despite the legacy field name."""
+        return self.available_funds_usd
+
+    @property
+    def gross_position_value_native(self) -> float | None:
+        """Broker GrossPositionValue in account currency despite the legacy field name."""
+        return self.gross_position_value_usd
+
+    @property
+    def accrued_cash_native(self) -> float | None:
+        """Broker AccruedCash in account currency despite the legacy field name."""
+        return self.accrued_cash_usd
 
     @property
     def spendable_native(self) -> float:

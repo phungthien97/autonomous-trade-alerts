@@ -1518,6 +1518,10 @@ def _render_money_hero(
                 "Does not include accrued interest or stock positions."
             ),
         )
+        st.caption(
+            f"Broker reconciliation: Account total ≈ Cash + In stocks + Accrued interest; "
+            f"broker amounts are native {native}, displayed as {display}."
+        )
         accrued = money.get("accrued_cash")
         if isinstance(accrued, (int, float)) and abs(float(accrued)) >= 0.01:
             st.caption(
@@ -1591,8 +1595,8 @@ def _render_money_hero(
             )
 
     bits: list[str] = []
-    broker_cash = status.get("cash_usd")
-    broker_eq = status.get("broker_equity_usd")
+    broker_cash = status.get("cash_native")
+    broker_eq = status.get("broker_equity_native")
     if use_account:
         if display != native and fx_rate is not None:
             bits.append(f"showing {display} (IBKR native {native}, FX {fx_rate:.4f})")
@@ -2932,18 +2936,18 @@ def render_live_tab(
         symbols=list(status.get("symbols") or []),
         picker_active=picker.get("active") or [],
         use_account_cash=use_account,
-        broker_cash=status.get("cash_usd") if isinstance(status.get("cash_usd"), (int, float)) else None,
-        broker_equity=status.get("broker_equity_usd")
-        if isinstance(status.get("broker_equity_usd"), (int, float))
+        broker_cash=status.get("cash_native") if isinstance(status.get("cash_native"), (int, float)) else None,
+        broker_equity=status.get("broker_equity_native")
+        if isinstance(status.get("broker_equity_native"), (int, float))
         else status.get("total_cash"),
-        available_funds=status.get("available_funds_usd")
-        if isinstance(status.get("available_funds_usd"), (int, float))
+        available_funds=status.get("available_funds_native")
+        if isinstance(status.get("available_funds_native"), (int, float))
         else None,
-        broker_stock_value=status.get("gross_position_value_usd")
-        if isinstance(status.get("gross_position_value_usd"), (int, float))
+        broker_stock_value=status.get("gross_position_value_native")
+        if isinstance(status.get("gross_position_value_native"), (int, float))
         else None,
-        broker_accrued_cash=status.get("accrued_cash_usd")
-        if isinstance(status.get("accrued_cash_usd"), (int, float))
+        broker_accrued_cash=status.get("accrued_cash_native")
+        if isinstance(status.get("accrued_cash_native"), (int, float))
         else None,
         account_currency=str(status.get("account_currency") or "")
         if status.get("account_currency")

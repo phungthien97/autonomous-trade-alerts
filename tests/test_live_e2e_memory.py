@@ -40,6 +40,13 @@ def test_memory_buy_sell_idempotent(tmp_path) -> None:
     cash = broker.get_account_snapshot().cash_usd
     assert 900 < cash < 1000
     assert risk.trading_enabled is True
+    final_state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert final_state["cash_native"] == final_state["cash_usd"]
+    assert final_state["available_funds_native"] == final_state["available_funds_usd"]
+    assert final_state["spendable_native"] == final_state["cash_native"]
+    assert final_state["broker_equity_native"] == final_state["broker_equity_usd"]
+    assert "cash_usd" in final_state["currency_field_semantics"]["legacy_usd_suffixed_native_fields"]
+    assert "trading_budget_usd" in final_state["currency_field_semantics"]["usd_amount_fields"]
     events = [row["event_type"] for row in audit.read_all()]
     assert "fill" in events or "order_submitted" in events
     cash_after = broker.get_account_snapshot().cash_usd

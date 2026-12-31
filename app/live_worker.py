@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from app.account_snapshot import currency_field_semantics
 from app.audit.log import AuditLog
 from app.broker.base import order_fill_timestamp
 from app.broker.memory import InMemoryBroker
@@ -2157,6 +2158,16 @@ def run_live_once(
     raw["gross_position_value_usd"] = float(gross) if gross is not None else None
     accrued = getattr(end_snapshot, "accrued_cash_usd", None)
     raw["accrued_cash_usd"] = float(accrued) if accrued is not None else None
+    raw_cash = raw.get("cash_usd")
+    raw["cash_native"] = (
+        float(raw_cash) if isinstance(raw_cash, (int, float)) else float(end_snapshot.cash_native)
+    )
+    raw["available_funds_native"] = float(raw["available_funds_usd"])
+    raw["spendable_native"] = spendable_native
+    raw["broker_equity_native"] = raw["broker_equity_usd"]
+    raw["gross_position_value_native"] = raw["gross_position_value_usd"]
+    raw["accrued_cash_native"] = raw["accrued_cash_usd"]
+    raw["currency_field_semantics"] = currency_field_semantics(currency)
     if synced_positions_at_utc is not None:
         raw["positions_synced_at_utc"] = synced_positions_at_utc
 
@@ -2285,8 +2296,11 @@ def run_live_once(
         ),
         "position_drift": end_position_drift or None,
         "cash_usd": raw.get("cash_usd"),
+        "cash_native": raw.get("cash_native"),
         "available_funds_usd": raw.get("available_funds_usd"),
+        "available_funds_native": raw.get("available_funds_native"),
         "spendable_usd": raw.get("spendable_usd"),
+        "spendable_native": raw.get("spendable_native"),
         "trading_budget_usd": raw.get("trading_budget_usd"),
         "invested_usd": raw.get("invested_usd"),
         "available_bot_usd": raw.get("available_bot_usd"),
@@ -2296,11 +2310,15 @@ def run_live_once(
         "usd_cad_rate": raw.get("usd_cad_rate"),
         "fx_rates": raw.get("fx_rates"),
         "fx_rate_at_utc": raw.get("fx_rate_at_utc"),
+        "currency_field_semantics": raw.get("currency_field_semantics"),
         "trading_enabled": risk.trading_enabled,
         "use_account_cash": config.use_account_cash,
         "book_equity": config.total_cash if config.use_account_cash else None,
         "gross_position_value_usd": raw.get("gross_position_value_usd"),
+        "gross_position_value_native": raw.get("gross_position_value_native"),
         "accrued_cash_usd": raw.get("accrued_cash_usd"),
+        "accrued_cash_native": raw.get("accrued_cash_native"),
+        "broker_equity_native": raw.get("broker_equity_native"),
         "orders_today": int(raw.get("orders_today") or 0),
         "orders_today_by_symbol": {
             str(k): int(v)
@@ -2652,14 +2670,18 @@ def main(argv: list[str] | None = None) -> int:
                 "price_source": price_source,
                 "rth_ok": summary.get("rth_ok"),
                 "cash_usd": summary.get("cash_usd"),
+                "cash_native": summary.get("cash_native"),
                 "available_funds_usd": summary.get("available_funds_usd"),
+                "available_funds_native": summary.get("available_funds_native"),
                 "spendable_usd": summary.get("spendable_usd"),
+                "spendable_native": summary.get("spendable_native"),
                 "trading_budget_usd": summary.get("trading_budget_usd"),
                 "invested_usd": summary.get("invested_usd"),
                 "account_currency": summary.get("account_currency"),
                 "usd_cad_rate": summary.get("usd_cad_rate"),
                 "fx_rates": summary.get("fx_rates"),
                 "fx_rate_at_utc": summary.get("fx_rate_at_utc"),
+                "currency_field_semantics": summary.get("currency_field_semantics"),
                 "actions": summary.get("actions", []),
                 "decisions": summary.get("decisions", []),
                 "skipped": summary.get("skipped"),
@@ -2668,7 +2690,10 @@ def main(argv: list[str] | None = None) -> int:
                 "use_account_cash": summary.get("use_account_cash"),
                 "book_equity": summary.get("book_equity"),
                 "gross_position_value_usd": summary.get("gross_position_value_usd"),
+                "gross_position_value_native": summary.get("gross_position_value_native"),
                 "accrued_cash_usd": summary.get("accrued_cash_usd"),
+                "accrued_cash_native": summary.get("accrued_cash_native"),
+                "broker_equity_native": summary.get("broker_equity_native"),
                 "orders_today": summary.get("orders_today"),
                 "orders_today_by_symbol": summary.get("orders_today_by_symbol"),
                 "daily_order_cap": summary.get("daily_order_cap"),

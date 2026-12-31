@@ -70,6 +70,7 @@ def test_load_live_status(tmp_path: Path) -> None:
     assert status["mode"] == "broker_paper"
     assert status["trading_enabled"] is True
     assert status["cash_usd"] == 2000.0
+    assert status["cash_native"] == 2000.0
     assert {p["symbol"] for p in status["positions"]} == {"AAPL", "MSFT"}
     aapl = next(p for p in status["positions"] if p["symbol"] == "AAPL")
     assert aapl["exit_pending"] is True
@@ -227,3 +228,46 @@ def test_load_live_status_exposes_capital_gate_preview(tmp_path: Path) -> None:
 
     assert status["capital_allocation_gate_preview"]["plan_id"] == "plan-1"
     assert status["capital_allocation_gate_preview"]["details"]["AAA"]["gate"] == "first_entry_20h"
+
+
+def test_load_live_status_preserves_explicit_currency_labels(tmp_path: Path) -> None:
+    live = tmp_path / "state_live"
+    live.mkdir()
+    semantics = {
+        "account_currency": "CAD",
+        "native_amount_fields": ["cash_native"],
+        "usd_amount_fields": ["spendable_usd", "trading_budget_usd"],
+        "legacy_usd_suffixed_native_fields": ["cash_usd"],
+        "artifact_semantics": {"equity.csv": "legacy per-sleeve diagnostic artifact"},
+    }
+    (live / "config.json").write_text(json.dumps({"mode": "broker_paper", "symbols": []}), encoding="utf-8")
+    (live / "state.json").write_text(json.dumps({
+        "cash_usd": 1400.0,
+        "cash_native": 1400.0,
+        "available_funds_usd": 1400.0,
+        "available_funds_native": 1400.0,
+        "spendable_usd": 1000.0,
+        "spendable_native": 1400.0,
+        "broker_equity_usd": 2100.0,
+        "broker_equity_native": 2100.0,
+        "gross_position_value_usd": 700.0,
+        "gross_position_value_native": 700.0,
+        "accrued_cash_usd": 1.4,
+        "accrued_cash_native": 1.4,
+        "account_currency": "CAD",
+        "usd_cad_rate": 1.4,
+        "currency_field_semantics": semantics,
+        "assets": {},
+    }), encoding="utf-8")
+
+    status = load_live_status(live)
+
+    assert status["account_currency"] == "CAD"
+    assert status["cash_native"] == 1400.0
+    assert status["available_funds_native"] == 1400.0
+    assert status["spendable_native"] == 1400.0
+    assert status["spendable_usd"] == 1000.0
+    assert status["broker_equity_native"] == 2100.0
+    assert status["gross_position_value_native"] == 700.0
+    assert status["accrued_cash_native"] == 1.4
+    assert status["currency_field_semantics"]["legacy_usd_suffixed_native_fields"] == ["cash_usd"]

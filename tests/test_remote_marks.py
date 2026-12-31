@@ -47,12 +47,19 @@ def test_overlay_ibkr_marks_success(monkeypatch) -> None:
     out = overlay_ibkr_marks(base, broker_factory=_FakeBroker)
     assert out["marks_source"] == "ibkr"
     assert out["cash_usd"] == 900.0
+    assert out["cash_native"] == 900.0
     assert out["broker_equity_usd"] == 1000.0
+    assert out["broker_equity_native"] == 1000.0
     assert out["gross_position_value_usd"] == 100.0
+    assert out["gross_position_value_native"] == 100.0
     assert out["accrued_cash_usd"] == 0.0
+    assert out["accrued_cash_native"] == 0.0
     assert out["available_funds_usd"] == 900.0
+    assert out["available_funds_native"] == 900.0
     assert out["spendable_usd"] == 900.0  # long but AF == cash
+    assert out["spendable_native"] == 900.0
     assert out["account_currency"] == "CAD"
+    assert out["currency_field_semantics"]["account_currency"] == "CAD"
     assert out["positions"][0]["shares"] == 2.0
     assert out["positions"][0]["last_price"] == 101.0
     assert os.environ.get("IB_CLIENT_ID") == "9"
