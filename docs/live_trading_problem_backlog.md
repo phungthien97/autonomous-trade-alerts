@@ -31,14 +31,14 @@ Priority meanings:
 | # | Priority | Status | Problem | Current note |
 |---:|---|---|---|---|
 | 1 | P0 | Done | Public IBKR API exposure | Firewall fixed, persistent, and verified. |
-| 2 | P0 | Done | Worker state overwrite | Allocation-time state now survives worker saves. |
-| 3 | P0 | Done | First-entry protection initialization | Fixed for future fills; FTNT/PANW repaired. |
+| 2 | P0 | Done | Worker state overwrite | Allocation-time state now survives worker saves; the separate external-control overwrite race is tracked in item 19. |
+| 3 | P0 | Done | First-entry protection initialization | Fixed for capital-plan/direct future fills and FTNT/PANW repaired; the queued-entry bypass is tracked in item 18. |
 | 4 | P1 | In progress | Allocation first-entry vs top-up bounce logic | Live first-entry path verified; a real top-up deficit has not yet occurred for final validation. |
-| 5 | P1 | Done | Capital-plan order counting/cap semantics | Live allocation orders now share the daily counter/cap. |
+| 5 | P1 | Done | Capital-plan order counting/cap semantics | Live allocation orders now share the daily counter/cap; queued-order cap bypass is tracked in item 18. |
 | 6 | P1 | Done | Remote deployment not reproducible from git | Split source/state/secrets layout deployed from clean git; exact-commit rollback tested. |
 | 7 | P1 | In progress | Strategy economics/whipsaw losses | Controlled $10k whole-share Paper baseline is active; forward validation and operator review are pending. |
-| 8 | P1 | Done | Dollar targets conflict with share targets | Fixed-share 800k CAD Paper allocation completed with aligned targets. |
-| 9 | P1 | Done | Mixed allocation price-source freshness | Confirmed hourly/minute oracles are separated; Paper delayed minute data is explicit and slippage is excluded. |
+| 8 | P1 | Done | Dollar targets conflict with share targets | Fixed-share 800k CAD Paper allocation completed with aligned targets; queue bypass and market-order slippage limits are tracked in items 18 and 27. |
+| 9 | P1 | Done | Mixed allocation price-source freshness | Confirmed hourly/minute oracles are separated for normal allocation sizing; queued orders bypass that guard as tracked in item 18. |
 | 10 | P2 | Done | Bounce gate before zero-quantity completion | Fixed, deployed, verified, and closed. |
 | 11 | P2 | Done | Picker may select negative-edge names | Edge is confirmed diagnostic-only; reporting now labels the policy and cost evidence. |
 | 12 | P2 | Done | Misleading currency/equity labels | Native/USD state semantics, dashboard reconciliation, and legacy equity artifact annotations are deployed. |
@@ -47,8 +47,59 @@ Priority meanings:
 | 15 | P3 | Done | CRLF deployment scripts | LF is enforced and Linux deployment/status/health tooling is validated. |
 | 16 | P3 | Done | Large picker artifacts/no retention control | Compact/detail artifact split, verified VPS migration, and weekly automated retention are implemented. |
 | 17 | P2 | Open | Baseline benchmark FX/intraday reporting can mislead | Broker ledger USD/CAD appears frozen in valuation snapshots, and same-session benchmark comparisons need explicit preliminary labeling. |
+| 18 | P0 | In progress | Queued outside-RTH orders bypass execution controls | Conservative queue-expiry fix implemented locally with regression coverage; deployment and production verification are still pending. |
+| 19 | P1 | Open | Control-plane writes race worker saves | A mid-cycle config/control write was reproduced being overwritten by the worker's stale end-of-cycle save. |
+| 20 | P1 | Open | New-account budget can seed to full account cash | Registry budget is not written to live config; a missing live budget auto-seeds from full spendable cash. |
+| 21 | P1 | Open | Paper/live account-type validation is incomplete | Mode/port/env separation exists, but the connected account type is not validated before order submission. |
+| 22 | P1 | Open | Safety-critical file writes are not uniformly atomic | Worker state, config, risk, cooldown, and audit-prune writes still have direct-write/truncation risk. |
+| 23 | P1 | Open | Manual/maintenance actions can race in-flight orders | Manual controls do not prove broker orders are drained; the item-14 wrapper currently stops only the worker timer. |
+| 24 | P2 | Open | Worker/picker services lack finite execution timeouts | A hung oneshot can suppress future timer activations indefinitely. |
+| 25 | P2 | Open | Alert cooldowns are mis-scoped and written before send success | Failed emails can be suppressed for six hours; the legacy cross-account cooldown path is still active. |
+| 26 | P1 | Open | Host/dashboard hardening is not live-money ready | SSH password auth, inactive fail2ban, passwordless sudo, and no app-level dashboard authentication remain. |
+| 27 | P2 | Open | Hard budget is an estimate under market orders | Fixed targets plus market orders cannot absolutely guarantee final fill cost during gaps or abnormal slippage. |
+| 28 | P1 | Open | Capital plan can become permanently stuck running | A crash after status `running` leaves the plan neither executable nor cancellable; reproduced in a narrow local probe. |
+| 29 | P3 | Open | Registry budget display is stale/misleading | Registry still shows the original large budget while the controlled live budget is $10k. |
 
 Keep this table synchronized whenever a numbered item changes state.
+
+---
+
+## Independent deep-audit refresh — 2026-12-31 19:22 UTC
+
+This refresh was performed after the first deep-audit report because the
+repository was actively changing during that audit.
+
+- Local `main` was clean at `529f49f` (`Document baseline evidence gaps and
+  maintenance checklist`); the VPS still ran deployed commit `d63dd023daee`.
+  Item-13 and item-14 commits were pushed but deliberately not yet deployed.
+- The deployed production test suite previously passed with `564 passed`; the
+  current local suite, including the pushed item-13/14 preparation tests,
+  passed with `585 passed in 13.60s`.
+- VPS services were active: `xvfb`, `ibgateway`, `live-worker.timer`,
+  `picker-rank.timer`, `picker-artifact-retention.timer`, and the dashboard.
+- The latest worker cycle at `2026-12-31T19:20:50.998Z` completed normally
+  with zero orders, no actions, no position drift, `invested_usd=0`, and the
+  controlled budget still `trading_budget_usd=10000.0`.
+- All five controlled baseline positions were flat (`SN`, `CRWD`, `FTNT`,
+  `ACN`, `PANW`), the target set was `within_budget` (`9104.10` USD estimated
+  completion cost versus the `10000.0` USD budget), queue contents were empty,
+  risk was enabled with no open incident, no capital plan existed, and 49
+  baseline valuation rows had been recorded.
+- The earlier audit probe output `target within_budget False` was rechecked and
+  was a probe artifact from reading a non-existent direct `within_budget` key.
+  The authoritative target fields are `drift_status=within_budget` and
+  `latest_budget_drift.over_budget=false`.
+- IBC runtime hardening had not changed: `AcceptIncomingConnectionAction=accept`,
+  `ReadOnlyApi=no`, blank `BindAddress`, and `TrustedIPs=127.0.0.1`.
+- Fresh host checks still showed `passwordauthentication yes`, fail2ban
+  inactive, passwordless sudo for `ubuntu`, and infinite runtime/startup
+  timeouts for `live-worker.service` and `picker-rank.service`.
+
+Items 18–29 below are therefore current as of 2026-12-31 19:22 UTC unless
+their individual entries say otherwise. This was still before the 16:00 ET
+regular close, so the after-close checklist had not legitimately started. The
+empty queue is only a temporary runtime condition, not proof that the
+queued-execution defect is fixed.
 
 ---
 
@@ -60,6 +111,16 @@ restart by itself; `restart-verify` still requires explicit operator approval
 at the time of execution.
 
 ### Timing constraints
+
+**Important amendment from the deep audit.** Do not execute the item-14
+`restart-verify` wrapper in its current form until item 23 is addressed. The
+wrapper stops `live-worker.timer` but not an already-running
+`live-worker.service`, and it does not create timestamped backups of the IBC or
+Gateway configuration files before mutation. Separately, item 18 means parked
+orders must not be allowed to execute through the production queue-flush path
+at the next open. A conservative item-18 expiry fix is now implemented locally,
+but production remains vulnerable until that fix is deployed and verified;
+deployment of item 13/14 alone does not fix the defect.
 
 - Start only after the regular market close at 16:00 America/New_York.
 - The configured Gateway auto-restart window is around 23:45 UTC (18:45 EST).
@@ -76,7 +137,7 @@ On the VPS, record the pre-deployment state:
 
 ```bash
 bash /opt/autonomous-trade-alerts/deploy/ibgateway/status.sh
-systemctl is-active live-worker.timer live-worker.service dashboard.service ibgateway.service
+systemctl is-active live-worker.timer live-worker.service streamlit-dashboard.service ibgateway.service
 test -e /var/lib/autonomous-trade-alerts/paper/live-worker.pause && echo PAUSED || echo NOT_PAUSED
 cd /opt/autonomous-trade-alerts && git rev-parse HEAD && git status --porcelain
 ```
@@ -123,7 +184,7 @@ Verify the normal deployment contract before any Gateway work:
 
 ```bash
 cd /opt/autonomous-trade-alerts && git rev-parse HEAD && git status --porcelain
-systemctl is-active live-worker.timer dashboard.service ibgateway.service
+systemctl is-active live-worker.timer streamlit-dashboard.service ibgateway.service
 test -e /var/lib/autonomous-trade-alerts/paper/live-worker.pause && echo PAUSED || echo NOT_PAUSED
 bash /opt/autonomous-trade-alerts/deploy/ibgateway/status.sh
 ```
@@ -194,7 +255,7 @@ equivalent external negative test is deliberately performed and recorded.
 After successful activation:
 
 ```bash
-systemctl is-active live-worker.timer live-worker.service dashboard.service ibgateway.service
+systemctl is-active live-worker.timer live-worker.service streamlit-dashboard.service ibgateway.service
 test -e /var/lib/autonomous-trade-alerts/paper/live-worker.pause && echo PAUSED || echo NOT_PAUSED
 bash /opt/autonomous-trade-alerts/deploy/ibgateway/status.sh
 journalctl -u ibgateway.service -n 80 --no-pager
@@ -310,6 +371,8 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 - [x] **2. P0 — Worker state overwrite can discard allocation-time state updates**
 
+  **Scope note — 2026-12-31 deep audit.** This item remains complete for the originally documented allocation-time race. The broader external dashboard/control overwrite race is separate and remains open in item 19.
+
   **Problem statement.** The worker loaded `state.json` into memory near the
   start of a cycle. Capital allocation then wrote its own updates to the same
   file. The worker continued with the old in-memory object and wrote it back at
@@ -379,6 +442,8 @@ grouping/causality/outage presentation without disrupting the baseline.
 ---
 
 - [x] **3. P0 — Capital-plan entries do not reliably initialize first-entry protection**
+
+  **Scope note — 2026-12-31 deep audit.** This item remains complete for capital-plan/direct normal fills and the repaired FTNT/PANW rows. Queued fills can still bypass the same bookkeeping; that separate execution-path defect is open in item 18.
 
   **Problem statement.** The trailing-sell protection added after the December
   incidents depends on `first_entry_filled_at` and `first_entry_order_id`.
@@ -615,6 +680,8 @@ grouping/causality/outage presentation without disrupting the baseline.
 ---
 
 - [x] **5. P1 — Capital-plan orders bypass daily order accounting/cap semantics**
+
+  **Scope note — 2026-12-31 deep audit.** This item remains complete for capital-plan orders. Queued orders still bypass counters/caps through a different path; that separate defect is open in item 18.
 
   **Problem statement.** The daily order cap and `orders_today` accounting are
   updated in the ordinary worker order path. Capital-plan orders are submitted
@@ -955,6 +1022,8 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 - [x] **8. P1 — Conflicting dollar-based and share-based allocation targets**
 
+  **Scope note — 2026-12-31 deep audit.** Fixed-share target alignment is complete for the normal allocation path. Queued orders can bypass budget checks (item 18), and market orders cannot provide an absolute final fill-cost guarantee (item 27).
+
   **Problem statement.** The capital plan allocates fixed dollar amounts per
   sleeve, while the ordinary worker state uses whole-share `base_target_shares`
   calculated at a different time and under different price inputs. These two
@@ -1045,6 +1114,8 @@ grouping/causality/outage presentation without disrupting the baseline.
 ---
 
 - [x] **9. P1 — Allocation uses mixed price sources without a unified freshness contract**
+
+  **Scope note — 2026-12-31 deep audit.** The normal allocation sizing path now has the intended oracle separation/freshness behavior. Queued orders do not re-run those checks before execution; that separate defect is open in item 18.
 
   **Problem statement.** Allocation pricing could use broker portfolio marks for
   held symbols and completed hourly bars for flat symbols. These inputs have
@@ -1196,6 +1267,8 @@ grouping/causality/outage presentation without disrupting the baseline.
 ---
 
 - [x] **11. P2 — Picker can select names where the strategy underperforms buy-and-hold**
+
+  **Scope note — 2026-12-31 deep audit.** Code and reporting now make the negative-edge diagnostic-only policy explicit. The active production selection artifact inspected on the VPS (`run_id=20261226_054501`) predates that metadata and has no explicit edge-policy field, so the next forward picker artifact should still be checked as operational confirmation; this does not reopen the implemented policy fix.
 
   **Problem statement.** Current picker rules require positive strategy return
   but do not require positive edge versus buy-and-hold. As a result, several
@@ -1482,6 +1555,17 @@ grouping/causality/outage presentation without disrupting the baseline.
   - The deployment runbook documents that no Tailscale API client IP is
     intentionally trusted today; direct worker/dashboard access does not need
     one. Any future exception must be exact-IP and explicitly documented.
+
+  **Deep-audit caveat — 2026-12-31.**
+
+  The preparation is promising but should not be activated exactly as written.
+  The shell wrapper stops `live-worker.timer` yet does not stop or wait for an
+  already-running `live-worker.service`, so a cycle already inside broker/order
+  logic can continue into the Gateway restart window. It also mutates
+  `config.ini`/`jts.ini` without first writing timestamped backup copies.
+  Correct those preflight gaps before using `restart-verify`; this is tracked
+  with the broader in-flight-order maintenance problem in item 23.
+
   - Runtime application is still pending deliberately: the VPS remained on the
     pre-existing setting during preparation because activation requires an
     approved after-close Gateway restart.
@@ -1667,6 +1751,178 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
+- [ ] **18. P0 — Queued outside-RTH orders bypass execution controls and bookkeeping**
+
+  **Problem statement.** Parked outside-regular-hours intents are flushed at the next regular-session open through a shortcut that does not pass through ordinary order sizing, hard-budget, order-cap, first-entry, or reconciliation logic.
+
+  **Evidence.**
+
+  - Before the local fix, `run_live_once()` flushed the queue before allocation-drift evaluation and before the per-symbol execution/accounting path.
+  - Before the local fix, `flush_pending_queue()` cleared the whole queue up front and called `execute_intent()` directly. `_queue_gate` did not enforce the per-symbol daily cap, hard-budget drift, minute-oracle availability, current affordability, target membership, or stale-signal age.
+  - Production-logic probe against the exact deployed commit: a parked 9-share buy produced `actions ['queue:AAA:filled']`, broker position `{'AAA': 9.0}`, `orders_today 0 {}`, and `first_entry None None`. A second probe showed `invested 1080.0`, `drift_status over_budget_pending_review`, and `over_budget True`; the over-budget state was detected only after the buy had executed.
+  - A removed-symbol probe parked an `AAA` buy, then removed `AAA` from the active/configured book. The queued buy still executed, producing broker position `{'AAA': 2.0}` while the saved book contained only `BBB`; the worker then reported the position as unexplained drift.
+  - A valid queued fill in `AAA` followed by a direct fill in `BBB` advanced the final position checkpoint without the queued shares entering the saved-share baseline, producing false `unexplained_position_drift` for the legitimate queued fill.
+  - Archived production audit history had 432 `queued` rows but only 9 unique symbol/side/bar keys; 424 were duplicates of one old AAPL intent. No proof was found that a queue-originated production fill has already caused loss. This is latent but directly reproducible.
+  - Fresh 2026-12-31 19:22 UTC state: queue empty, all controlled positions flat, target set within budget. That is temporary; new overnight first-entry signals can repopulate the queue.
+
+  **Why this matters.** This one path can violate hard budget control, daily order caps, first-entry trailing protection, allocation target membership, minute-oracle fail-closed sizing, and accurate position reconciliation. A stale order can reopen a pruned symbol as an unmanaged position, and clearing the queue before execution can lose remaining intents after a crash.
+
+  **Interim operational mitigation.** Until the code fix is deployed, do not treat “queue currently empty” as sufficient protection because it can repopulate after the close. Either pause automated trading before overnight signal generation, or use an explicit operator-reviewed pre-open procedure that inspects and clears parked intents before the first regular-session worker cycle.
+
+  **Implementation update — 2026-12-31 after the 19:22 UTC refresh.**
+
+  A conservative local fix has been implemented but not yet deployed. The old
+  `flush_pending_queue()` execution shortcut has been removed. At the first
+  regular-hours worker cycle, `expire_pending_queue()` now audits every parked
+  row as `queue_dropped` with reason `stale_outside_rth_intent`, clears the
+  queue, and never reconstructs or submits the stale intent. The ordinary
+  per-symbol loop then recalculates decisions fresh in the same cycle, so any
+  real order must pass the normal target, budget, minute-oracle, order-cap,
+  first-entry, and reconciliation paths. Regression coverage now includes
+  oversized queued buys, removed symbols, queued sells, counter/first-entry
+  bookkeeping, preservation of provenance in expiry audit rows, and a fresh
+  recalculated order after expiry. Full local suite: `589 passed in 14.53s`.
+  Production is still undeployed at `d63dd023daee`, so this item remains
+  in progress rather than done.
+
+  **Fix direction.** The implemented conservative direction is to delete direct execution of parked intents and recalculate fresh decisions at the open. Any future attempt to restore executable queued orders must be treated as a new design review: it would need expiry, current-book membership, affordability, target membership, minute-oracle freshness, hard-budget drift, daily-cap enforcement, ordinary post-fill bookkeeping, and crash-safe consumption before submission.
+
+  **Acceptance criteria.** No code path reconstructs or submits persisted queued intents. Regression tests cover oversized queued buys, queued sells, removed-symbol buys, stale intent expiry, counter/first-entry bookkeeping, provenance preservation, and fresh recalculated orders after expiry. Any fresh recalculated order must update counters, first-entry state, audit, and reconciliation exactly like an ordinary order. Closure additionally requires deployment to the VPS and production evidence that parked rows expire without order submission.
+
+---
+
+- [ ] **19. P1 — Control-plane writes can be overwritten by a running worker**
+
+  **Problem statement.** The item-#2 fix covered allocation writes sharing the worker's in-memory state, but external dashboard/control writes can still race stale whole-object worker saves.
+
+  **Evidence.** A controlled probe printed `before True 5`, `midcycle_file False 2`, and `after True 5 clobbered True`: the mid-cycle external change to `trading_enabled=False` and `daily_order_cap=2` was overwritten back to `True` and `5`. The worker loads config/state near cycle start; control helpers independently rewrite them; the worker later writes accumulated state and, when `use_account_cash` is enabled, rewrites config to mirror NAV. Emergency pause is partially mitigated by the separate risk file, but config/risk can diverge and budget/cap/symbol/strategy edits can genuinely be lost.
+
+  **Fix direction.** Serialize mutations behind a lock/versioned transaction or make the worker consume explicit control commands. Move volatile NAV mirrors out of user-controlled config. Before final save, reload/merge control fields or fail loudly on version conflict.
+
+  **Acceptance criteria.** Regression tests prove mid-cycle budget/cap/trading/symbol edits survive or are visibly rejected as conflicts; config and risk cannot diverge silently; routine worker NAV/state writes do not rewrite unrelated controls.
+
+---
+
+- [ ] **20. P1 — New-account budget can seed to full account cash instead of the approved budget**
+
+  **Problem statement.** Account setup validates and stores `budget_usd` in the registry but does not write that approved budget into live config. If live `trading_budget_usd` is missing/null, the worker seeds it from full account `spendable_usd`.
+
+  **Evidence.** `add_bot_account()` creates registry/account directories but no budgeted live config. Worker first-run logic sets `config.trading_budget_usd = snapshot.spendable_usd` when the field is `None`. Narrow production-code probe: `before_budget None`, then `seeded trading_budget_usd=5000.00 from spendable_usd`, then `after_budget 5000.0`. The current controlled account is mitigated by explicit `trading_budget_usd=10000.0`; this is a future-account/config-loss hazard. Related accounting expressions still sometimes use `trading_budget_usd or total_cash`, conflating explicit zero with missing and potentially treating native-currency NAV as USD.
+
+  **Fix direction.** Write the approved registry budget before activation; treat a missing live budget as a setup error in broker modes; remove or strictly migration-gate auto-seeding; define one contract for `None`, explicit zero, native cash, and USD budget.
+
+  **Acceptance criteria.** New-account integration tests prove registry/live budgets match before activation; missing/null budget fails closed; explicit zero means zero/full-exit everywhere.
+
+---
+
+- [ ] **21. P1 — Paper/live account-type validation is incomplete**
+
+  **Problem statement.** Paper/live separation depends heavily on environment variables, port conventions, and the Gateway login. The connected account type is not independently validated before order submission.
+
+  **Evidence.** Current separation evidence is good (`BOT_DEPLOYMENT=paper`, localhost port 4002, no live confirmation, `DU...` Paper account), and no current misconfiguration was found. However, a nominal `broker_paper` worker is not hard-proven to be connected to a paper account; a bad `IB_PORT` or Gateway login could bypass the intended boundary.
+
+  **Fix direction.** At startup validate expected account ID, account type/paper flag when exposed by the API, deployment mode, host, and port as one consistency check. Fail closed before market-data/order paths on mismatch and write a non-secret attestation to audit/state.
+
+  **Acceptance criteria.** Paper mode cannot submit through a live account even with a manually wrong port; live mode requires explicit confirmation plus matching live account identity/type; regression tests cover mismatched combinations.
+
+---
+
+- [ ] **22. P1 — Safety-critical file writes are not uniformly atomic or recoverable**
+
+  **Problem statement.** Some allocation-control writes are atomic, but important runtime files still use direct writes or whole-file rewrites.
+
+  **Evidence.** Worker final `_save_state()`, `save_live_config()`, `RiskController._write()`, alert cooldown writes, and `AuditLog.prune()` use direct `write_text`/rewrite patterns rather than one uniform write-temp/fsync/atomic-replace protocol. A crash or power loss can truncate/corrupt active files. Invalid JSON generally makes the worker fail closed, but recovery becomes manual and avoidable.
+
+  **Fix direction.** Use one durable atomic-write helper everywhere, retain last-known-good backups, and define fail-closed corrupted-file behavior with operator alerts.
+
+  **Acceptance criteria.** Fault-injection tests prove interrupted writes never activate partial JSON; corrupt state/config/risk causes a visible fail-closed incident rather than silent defaults; audit pruning is atomic and tested.
+
+---
+
+- [ ] **23. P1 — Manual and maintenance actions can race or interrupt in-flight broker orders**
+
+  **Problem statement.** Manual rebalance/reduce/full-exit flows stop the worker but do not prove broker orders are drained and stable before placing new orders. The prepared item-14 wrapper currently stops only the worker timer, not an already-running worker service.
+
+  **Evidence.** `_pause_live_worker()` stops both timer and service, but termination can interrupt order placement/waiting and leave broker-side outcome uncertain; manual planning proceeds from positions without an explicit open-order drain/verification step. `apply_ibc_incoming_api_hardening.sh` executes `sudo systemctl stop live-worker.timer` but does not stop/wait for `live-worker.service` before restarting Gateway, and it does not create timestamped backups of `config.ini`/`jts.ini` before mutation. No current production incident from this race was found.
+
+  **Fix direction.** After stopping the worker, list/cancel/retire scoped bot open orders, verify terminal state and stable positions, then proceed. Update the item-14 wrapper to stop/wait for the service and back up configs. Consider a shared maintenance lock for dashboard, deployment, and Gateway automation.
+
+  **Acceptance criteria.** Termination-during-order tests prove manual flow refuses to continue until broker order state is known/stable; item-14 cannot restart Gateway while the worker service is active; config backups exist before every mutation.
+
+---
+
+- [ ] **24. P2 — Worker and picker services lack finite execution timeouts**
+
+  **Problem statement.** Key oneshot services can hang indefinitely, suppressing future timer activations without a clear failure.
+
+  **Evidence — fresh 2026-12-31 check.** `live-worker.service` and `picker-rank.service` both report `TimeoutStartUSec=infinity` and `RuntimeMaxUSec=infinity`. Normal inactivity between timer runs is expected; the concern is a process that never exits.
+
+  **Fix direction.** Add finite workload-appropriate timeouts (short for worker, generous but finite for picker ranking), alert distinctly on timeout kills, and keep health checks as observability rather than the only backstop.
+
+  **Acceptance criteria.** Hung test workers/pickers are killed and alerted; later timer activations resume; normal long picker runs are not prematurely killed.
+
+---
+
+- [ ] **25. P2 — Alert cooldowns are mis-scoped and written before send success**
+
+  **Problem statement.** Alert throttling can suppress critical events even when the first email never reached the operator, and cooldown state is not reliably account-scoped.
+
+  **Evidence.** `_cooldown_blocks()` writes the timestamp before `send_live_event_email()` is attempted. Missing credentials or SMTP/network failure can therefore suppress the event for six hours. The default path is legacy `ROOT/state_live/alert_cooldown.json`, not the account-scoped path. Fresh VPS evidence: the account-scoped file was dated 2026-12-01 while the legacy root-level file was updated 2026-12-31 15:51. Cooldown keys are per kind rather than account/symbol/incident.
+
+  **Fix direction.** Record cooldown only after successful send, or use a short retry backoff after failure. Scope state by deployment/account and incident identity; migrate/remove legacy state deliberately.
+
+  **Acceptance criteria.** Simulated SMTP failure does not suppress retries for six hours; distinct accounts/incidents cannot hide each other's first critical alert; legacy cooldown state is unused.
+
+---
+
+- [ ] **26. P1 — Host and dashboard hardening are not live-money ready**
+
+  **Problem statement.** The API firewall fix is real, but surrounding host/control-plane security still has unnecessary exposure for a machine that can control trading.
+
+  **Evidence — fresh 2026-12-31 check.** SSH listens publicly with `passwordauthentication yes`; fail2ban is inactive; `ubuntu` can run all sudo commands without a password. The dashboard is correctly localhost-only behind Tailscale Serve, but the Streamlit application itself does not appear to enforce application-level operator identity before exposing trading controls. No evidence of compromise was found.
+
+  **Fix direction.** Disable SSH password authentication after confirming key access or restrict SSH to Tailscale/admin sources; enable fail2ban or equivalent network controls; reduce passwordless sudo scope; add dashboard authentication/identity validation and stronger confirmation for order-affecting actions.
+
+  **Acceptance criteria.** Public password SSH login fails while key access works; dashboard trading controls require authenticated operator identity recorded in audit; sudo/service permissions are documented and minimized.
+
+---
+
+- [ ] **27. P2 — Hard budget is an estimate under market orders, not an absolute fill-cost guarantee**
+
+  **Problem statement.** Fixed-share targets and hard-budget drift checks are ex-ante controls. Market orders cannot guarantee final fill cost under gaps, halts, or abnormal slippage.
+
+  **Evidence.** Drift evaluation conservatively estimates completion cost including modeled fees/slippage, but target quantity remains fixed in shares. Adverse movement after the minute-oracle snapshot or while orders work can make actual cost exceed the estimate. This is a design limitation, not proof of a current wrong fill; item 18 is worse because it bypasses even the ex-ante check.
+
+  **Fix direction.** Document the distinction clearly or strengthen execution with budget headroom, maximum acceptable cost, or limit-price protection. Record estimated versus actual slippage and feed it into future budget decisions.
+
+  **Acceptance criteria.** Operator-facing language matches the real guarantee; if an absolute cap is intended, adverse-fill simulations prove orders cannot exceed approved cost or are rejected/cancelled instead.
+
+---
+
+- [ ] **28. P1 — Capital plan can become permanently stuck in `running`**
+
+  **Problem statement.** A capital plan is marked `running` before execution. Python exceptions become `deferred`, but SIGKILL, power loss, or process termination can bypass that handler. No janitor/reset path was found.
+
+  **Evidence.** `execute_scheduled_allocation()` executes only `scheduled`/`partial`; `cancel_capital_plan()` cancels only `pending`/`partial`/`deferred`. A narrow local probe with status `running` printed `execute_result None` and `status_after_cancel_attempt running`. No current production plan is stuck; this is a crash-recovery defect.
+
+  **Fix direction.** Add a lease/heartbeat or startup janitor that quarantines stale running plans into a reviewed deferred state. Record enough metadata to distinguish never-started, partially submitted, and unknown broker outcome; require operator review before retry because orders may already have reached the broker.
+
+  **Acceptance criteria.** Crash-injection tests leave no invisible permanent running plan; recovery never blindly duplicates potentially submitted orders; dashboard exposes a safe reviewed retry/cancel path.
+
+---
+
+- [ ] **29. P3 — Registry budget display is stale and can mislead operators**
+
+  **Problem statement.** The account registry still displays the original large account budget while the controlled live hard budget is $10k. This is not currently a sizing bug, but it is misleading operational metadata.
+
+  **Evidence.** Fresh VPS registry value for `DUR235447` is approximately `561209.7437` USD; live config `trading_budget_usd` is `10000.0`. Main inspected trading paths prefer live `trading_budget_usd`, so wrong current sizing is not claimed. `status.sh` and multi-account summaries can nevertheless suggest the larger budget is active.
+
+  **Fix direction.** Synchronize registry budget deliberately when live budget changes, or relabel it as setup/historical metadata. Operator displays should identify the authoritative live hard budget and currency explicitly.
+
+  **Acceptance criteria.** No operator-facing summary presents stale setup budget as the active hard cap; tests cover registry/live disagreement presentation.
+
+---
+
 ## Verified non-problems / do not chase these first
 
 - `live-worker.service` showing `inactive` between timer runs is normal; it is
@@ -1683,12 +1939,24 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ## Suggested first implementation order
 
-Although the list is ranked by importance, a practical repair order is:
+The original repair order below has largely been completed. As of the
+2026-12-31 deep-audit refresh, the practical order is now:
 
-1. Secure port 4002 immediately.
-2. Snapshot/reconcile the deployment enough to create a safe baseline.
-3. Fix the state overwrite problem.
-4. Fix first-entry allocation metadata.
-5. Fix rebalance trough lifecycle.
-6. Clarify/enforce order-cap semantics.
-7. Only then run forward Paper validation of strategy economics.
+1. Deploy and verify the conservative queued-order expiry fix (item 18) before
+   another overnight queue can flush at a regular-session open.
+2. Correct the item-14 maintenance wrapper's worker-service/backup preflight
+   gaps (items 14 and 23), then perform the approved after-close Gateway
+   hardening verification.
+3. Bind new-account setup budget to live hard budget and remove unsafe
+   full-account auto-seeding (item 20).
+4. Add hard paper/live account-type and endpoint validation before any real
+   money is enabled (item 21).
+5. Serialize control-plane mutations and make safety-critical writes atomic
+   (items 19 and 22).
+6. Add crash recovery for running capital plans and drain/verify in-flight
+   orders around manual/maintenance operations (items 23 and 28).
+7. Add finite service timeouts, fix alert cooldown semantics, and complete
+   host/dashboard hardening (items 24–26).
+8. Continue the controlled item-7 forward baseline only after the execution
+   integrity issues above are closed; treat benchmark output as preliminary
+   until then (items 7, 17, and 27).
