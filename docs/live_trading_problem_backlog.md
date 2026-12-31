@@ -43,7 +43,7 @@ Priority meanings:
 | 11 | P2 | Done | Picker may select negative-edge names | Edge is confirmed diagnostic-only; reporting now labels the policy and cost evidence. |
 | 12 | P2 | Done | Misleading currency/equity labels | Native/USD state semantics, dashboard reconciliation, and legacy equity artifact annotations are deployed. |
 | 13 | P2 | Open | Audit/event noise and misleading semantics | Capital-plan rows are clearer now, but noise/coalescing/causality remain open. |
-| 14 | P2 | Open | IBC auto-accepts incoming API dialogs | Hardening automation/runbook prepared; approved after-close Gateway restart and verification are pending. |
+| 14 | P2 | Open | IBC auto-accepts incoming API dialogs | Hardening automation/runbook pushed; after-close VPS deployment, Gateway restart, and verification are pending. |
 | 15 | P3 | Done | CRLF deployment scripts | LF is enforced and Linux deployment/status/health tooling is validated. |
 | 16 | P3 | Done | Large picker artifacts/no retention control | Compact/detail artifact split, verified VPS migration, and weekly automated retention are implemented. |
 
