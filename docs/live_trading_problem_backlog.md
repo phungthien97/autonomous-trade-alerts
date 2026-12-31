@@ -43,7 +43,7 @@ Priority meanings:
 | 11 | P2 | Done | Picker may select negative-edge names | Edge is confirmed diagnostic-only; reporting now labels the policy and cost evidence. |
 | 12 | P2 | Done | Misleading currency/equity labels | Native/USD state semantics, dashboard reconciliation, and legacy equity artifact annotations are deployed. |
 | 13 | P2 | In progress | Audit/event noise and misleading semantics | Read-side grouping, explicit causality, capital-plan transition logging, and outage classification are deployed; forward production evidence is still being collected. |
-| 14 | P2 | Open | IBC auto-accepts incoming API dialogs | Hardening automation/runbook is deployed, but preflight corrections, controlled Gateway restart, and verification remain pending. |
+| 14 | P2 | Done | IBC auto-accepts incoming API dialogs | Corrected wrapper deployed; controlled restart verified `reject`, localhost API access, untrusted rejection, and worker recovery. |
 | 15 | P3 | Done | CRLF deployment scripts | LF is enforced and Linux deployment/status/health tooling is validated. |
 | 16 | P3 | Done | Large picker artifacts/no retention control | Compact/detail artifact split, verified VPS migration, and weekly automated retention are implemented. |
 | 17 | P2 | Open | Baseline benchmark FX/intraday reporting can mislead | Broker ledger USD/CAD appears frozen in valuation snapshots, and same-session benchmark comparisons need explicit preliminary labeling. |
@@ -106,9 +106,15 @@ queued-execution defect is fixed.
 ## Current after-close maintenance checklist — 2026-12-31
 
 This is the operational sequence for the already-pushed item-13 audit changes
-and item-14 IBC hardening preparation. It does not authorize the Gateway
-restart by itself; `restart-verify` still requires explicit operator approval
-at the time of execution.
+and item-14 IBC hardening preparation. It did not authorize the Gateway restart
+by itself; explicit operator approval was required and was obtained separately
+before activation.
+
+**Closeout amendment.** Item-14 activation completed successfully at
+2026-12-31 23:44 UTC with the corrected wrapper. Remaining verification from
+this checklist is item-13 live Decision History review and item-18 regular-session
+queue-expiry observation; do not repeat the Gateway restart merely because this
+checklist remains as a record of the maintenance procedure.
 
 ### Timing constraints
 
@@ -1509,7 +1515,7 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
-- [ ] **14. P2 — IBC automatically accepts incoming API connection dialogs**
+- [x] **14. P2 — IBC automatically accepts incoming API connection dialogs**
 
   **Problem statement.** The public firewall exposure in item 1 is fixed, but
   IBC is still configured to accept incoming API connection dialogs
@@ -1570,9 +1576,40 @@ grouping/causality/outage presentation without disrupting the baseline.
   closed. Use only the deployed corrected wrapper for `restart-verify`. Broader
   manual-action ordering safety remains tracked in item 23.
 
-  - Runtime application is still pending deliberately: preparation code is now
-    deployed, but the VPS remains on the pre-existing setting because activation
-    requires the corrected preflight plus an approved controlled Gateway restart.
+  **Resolution — controlled activation, 2026-12-31 23:47 UTC.**
+
+  The corrected wrapper was executed only after explicit operator approval.
+  The controlled activation began later than the preferred 18:15 EST cutoff,
+  at 23:43 UTC, but completed successfully before the documented 23:45 UTC
+  auto-restart window and remained stable in post-checks through 23:47 UTC.
+
+  - Open-order preflight connected read-only as client `1` and returned
+    `open_order_count=0` before any mutation.
+  - Timestamped backup:
+    `/var/lib/autonomous-trade-alerts/paper/ibc_hardening_reports/backups/20261231T234337Z.nMmNXP`.
+    The backup directory was mode `700`; copied files and `SHA256SUMS` were
+    mode `600`; both checksums verified `OK` afterward.
+  - The mutation changed only `/home/ubuntu/ibc/config.ini`:
+    `AcceptIncomingConnectionAction=accept` became `reject`. `jts.ini` already
+    had `TrustedIPs=127.0.0.1` and no additional trusted IPs.
+  - Gateway restarted successfully. The exact port-4002 listener came up.
+    Localhost probe client `68` connected and saw one managed account. The
+    non-local Tailscale-address probe client `69` timed out and was recorded
+    as rejected. Report:
+    `/var/lib/autonomous-trade-alerts/paper/ibc_hardening_reports/20261231T234406Z.json`.
+  - After activation: Gateway and Xvfb active, worker timer active, worker
+    service inactive/result `success` between one-shot runs, pause file absent,
+    and one exact API listener present.
+  - The first post-activation worker cycle at `2026-12-31T23:44:40Z`
+    completed successfully outside RTH with no actions, no skip, no position
+    drift, queue empty, positions unchanged (`CRWD=7`, `FTNT=9`), and
+    `orders_today=2`.
+  - The item-7 operator report regenerated successfully at
+    `2026-12-31T23:47:42Z`; Stage 1 was `in_progress(1/10)` and Stage 2
+    `not_started(0/30)`.
+  - Item 14 is therefore closed. Item 23 remains open only for the broader
+    manual dashboard/maintenance ordering-safety class, not for the specific
+    item-14 wrapper gaps.
 
   **Acceptance criteria.**
 
@@ -1979,12 +2016,13 @@ grouping/causality/outage presentation without disrupting the baseline.
 - Regular overnight IBKR/Gateway interruptions followed by `outage_recovered`
   are expected maintenance behavior unless they fail to recover or occur during
   regular trading hours.
-- The current IBKR positions and bot state do reconcile for FTNT and PANW; the
-  main concern is correctness of protection/state metadata, not current share
-  counts.
-- The current capital plan being `partial` is not inherently a bug. It is
-  intentionally waiting on bounce gates, though the trough/zero-quantity issues
-  above can make that behavior incorrect or unnecessarily prolonged.
+- During the original pre-reset audit, the then-current IBKR positions and bot
+  state reconciled for FTNT and PANW; the main concern was correctness of
+  protection/state metadata, not those historical share counts.
+- A capital plan being `partial` is not inherently a bug. It can intentionally
+  wait on bounce gates, though the trough/zero-quantity issues above can make
+  that behavior incorrect or unnecessarily prolonged. There is no active
+  capital plan in the current controlled baseline state.
 
 ## Suggested first implementation order
 
@@ -1994,19 +2032,16 @@ The original repair order below has largely been completed. As of the
 1. Verify the deployed conservative queued-order expiry behavior (item 18) at
    the next regular-session open; treat any queue-originated fill as an
    incident and close the item only after production expiry evidence exists.
-2. Perform the approved after-close Gateway hardening verification with the
-   corrected item-14 wrapper; keep broader manual-action ordering safety in
-   item 23 open.
-3. Bind new-account setup budget to live hard budget and remove unsafe
+2. Bind new-account setup budget to live hard budget and remove unsafe
    full-account auto-seeding (item 20).
-4. Add hard paper/live account-type and endpoint validation before any real
+3. Add hard paper/live account-type and endpoint validation before any real
    money is enabled (item 21).
-5. Serialize control-plane mutations and make safety-critical writes atomic
+4. Serialize control-plane mutations and make safety-critical writes atomic
    (items 19 and 22).
-6. Add crash recovery for running capital plans and drain/verify in-flight
+5. Add crash recovery for running capital plans and drain/verify in-flight
    orders around manual/maintenance operations (items 23 and 28).
-7. Add finite service timeouts, fix alert cooldown semantics, and complete
+6. Add finite service timeouts, fix alert cooldown semantics, and complete
    host/dashboard hardening (items 24–26).
-8. Continue the controlled item-7 forward baseline only after the execution
+7. Continue the controlled item-7 forward baseline only after the execution
    integrity issues above are closed; treat benchmark output as preliminary
    until then (items 7, 17, and 27).
