@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.picker.artifact_retention import ranking_report_paths, read_json_or_gzip
+
 
 def next_picker_rank_at(now: datetime | None = None) -> datetime:
     """Next weekly research start: Saturday 00:00 America/New_York, in UTC."""
@@ -301,7 +303,7 @@ def _latest_ranking_meta(runs_dir: Path) -> dict[str, Any] | None:
         return None
     newest: Path | None = None
     newest_mtime = 0.0
-    for path in runs_dir.glob("*.json"):
+    for path in ranking_report_paths(runs_dir):
         try:
             mtime = path.stat().st_mtime
         except OSError:
@@ -311,7 +313,10 @@ def _latest_ranking_meta(runs_dir: Path) -> dict[str, Any] | None:
             newest = path
     if newest is None:
         return None
-    raw = _read_json(newest) or {}
+    try:
+        raw = read_json_or_gzip(newest) if newest.name.endswith(".gz") else (_read_json(newest) or {})
+    except (OSError, EOFError):
+        raw = {}
     selected = raw.get("selected") or raw.get("symbols") or []
     names: list[str] = []
     selected_rows: list[dict[str, Any]] = []

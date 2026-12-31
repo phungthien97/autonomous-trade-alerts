@@ -30,6 +30,7 @@ from app.live.session import is_us_equity_rth, next_rth_open
 from app.account_setup import add_bot_account, discover_accounts
 from app.accounts import AccountRegistry, display_account_name
 from app.picker.active import load_active
+from app.picker.artifact_retention import ranking_report_paths, read_json_or_gzip
 from app.paths import LivePaths, PickerPaths, ROOT
 from app.remote.health import build_health_strip
 from app.remote.marks import dashboard_ib_client_id, overlay_ibkr_marks
@@ -169,12 +170,16 @@ def _render_manual_source_controls(st: Any, project_root: Path, account: Any) ->
                     st.error(f"Temporary settings were not saved: {exc}")
 
     if account.stock_source == "manual":
-        reports = sorted(paths.ranking_runs_dir.glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+        reports = sorted(
+            ranking_report_paths(paths.ranking_runs_dir),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
         recommendation = None
         for report_file in reports:
             try:
-                candidate = json.loads(report_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                candidate = read_json_or_gzip(report_file)
+            except (OSError, EOFError):
                 continue
             if not candidate.get("aborted"):
                 recommendation = candidate

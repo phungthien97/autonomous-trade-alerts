@@ -1,9 +1,11 @@
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+import gzip
 import json
 from zoneinfo import ZoneInfo
 
 from app.paths import PickerPaths
+from app.picker.artifact_retention import detail_path_for
 from app.picker.bars import FixtureBarProvider
 from app.picker.pending import load_pending
 from app.picker.run import run_ranking
@@ -70,8 +72,11 @@ def test_run_ranking_writes_pending(tmp_path: Path, monkeypatch) -> None:
     assert "fees_paid" in report["ranked"][0]["monthly_results"][-1]
     assert "slippage_paid" in report["ranked"][0]["monthly_results"][-1]
     assert "parked_profit" in report["ranked"][0]["monthly_results"][-1]
-    assert "orders" in report["ranked"][0]["monthly_results"][-1]
-    assert "reasons" in report["ranked"][0]["monthly_results"][-1]
+    assert "orders" not in report["ranked"][0]["monthly_results"][-1]
+    assert "reasons" not in report["ranked"][0]["monthly_results"][-1]
+    detail = json.loads(gzip.decompress(detail_path_for(Path(result.report_path)).read_bytes()).decode("utf-8"))
+    assert "orders" in detail["ranked"][0]["monthly_results"][-1]
+    assert "reasons" in detail["ranked"][0]["monthly_results"][-1]
     if pending.symbols:
         selected_row = next(row for row in report["ranked"] if row["symbol"] == pending.symbols[0].symbol)
         assert pending.symbols[0].buy_rise == selected_row["buy_rise"]

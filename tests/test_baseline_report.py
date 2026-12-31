@@ -1,3 +1,4 @@
+import gzip
 import json
 from datetime import datetime, timezone
 
@@ -19,12 +20,12 @@ def test_negative_edge_diagnostics_splits_closed_signal_cycles(tmp_path):
     ranking_dir.mkdir(parents=True)
     live_dir.mkdir()
     (picker_dir / "active_selection.json").write_text(json.dumps({"run_id": "run1"}), encoding="utf-8")
-    (ranking_dir / "run1.json").write_text(json.dumps({
+    (ranking_dir / "run1.json.gz").write_bytes(gzip.compress(json.dumps({
         "selected": [
             {"symbol": "AAA", "edge": 0.05},
             {"symbol": "BBB", "edge": -0.02},
         ]
-    }), encoding="utf-8")
+    }).encode("utf-8")))
     cycles = [
         {"symbol": "AAA", "classification": "ordinary_signal", "net_pnl": 30.0},
         {"symbol": "BBB", "classification": "ordinary_signal", "net_pnl": -10.0},

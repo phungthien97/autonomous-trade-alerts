@@ -1305,6 +1305,28 @@ Keep this table synchronized whenever a numbered item changes state.
   - Define retention and pruning policy.
   - Keep enough detail for audit while avoiding unbounded growth.
 
+  **Prepared retention design - 2026-12-31.**
+
+  - New ranking runs write two artifacts: a compact operational
+    `<run_id>.json` summary and a byte-exact gzip full-detail archive
+    `<run_id>.detail.json.gz`.
+  - The compact summary preserves selection gates, monthly returns, settings,
+    fees/slippage, round-trip counts, skip reasons, selected rows, and ranking
+    metadata. It omits only verbose list-valued simulated `orders` and
+    `reasons`; those remain in the compressed full-detail archive.
+  - Migration of legacy full JSON reports is dry-run first. Execution writes
+    and verifies the gzip detail archive against the exact original bytes
+    before replacing the operational JSON with the compact summary.
+  - Proposed retention: keep the newest 13 compact reports uncompressed for
+    operator use; compress older compact summaries as `<run_id>.json.gz`;
+    retain full detail archives for 730 days and compact archives for 1825
+    days. Never prune artifacts referenced by the active or pending selection,
+    and never prune the latest report.
+  - `scripts/report_picker_artifact_retention.py` reports the plan by default
+    and requires explicit `--execute` before mutating artifacts. VPS migration,
+    compression, or pruning requires separate operator approval after reviewing
+    the dry-run report.
+
   **Acceptance criteria.**
 
   - Ranking artifact size is bounded or compressed.

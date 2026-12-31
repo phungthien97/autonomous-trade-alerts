@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from app.paths import PickerPaths
+from app.picker.artifact_retention import write_ranking_report_pair
 from app.picker.bars import HourlyBarProvider, fetch_universe_monthly_bars
 from app.picker.notify import (
     build_failure_email_body,
@@ -70,13 +70,7 @@ def next_monday_rth_open_utc(as_of: date | datetime) -> datetime:
 
 
 def _write_report(picker_paths: PickerPaths, run_id: str, payload: dict) -> str:
-    runs = picker_paths.ranking_runs_dir
-    runs.mkdir(parents=True, exist_ok=True)
-    path = runs / f"{run_id}.json"
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
-    tmp.replace(path)
-    return str(path)
+    return write_ranking_report_pair(picker_paths.ranking_runs_dir, run_id, payload)
 
 
 def _load_market_caps(symbols: Sequence[str]) -> Mapping[str, float]:

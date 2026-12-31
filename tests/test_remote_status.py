@@ -1,4 +1,6 @@
+import gzip
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -128,18 +130,18 @@ def test_load_picker_status_ranking_meta(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    (runs / "20261018_002339.json").write_text(
-        json.dumps(
-            {
-                "run_id": "20261018_002339",
-                "ok": True,
-                "aborted": False,
-                "dry_run": True,
-                "selected": [{"symbol": "FICO"}, {"symbol": "COHR"}],
-            }
-        ),
-        encoding="utf-8",
-    )
+    payload = {
+        "run_id": "20261018_002339",
+        "ok": True,
+        "aborted": False,
+        "dry_run": True,
+        "selected": [{"symbol": "FICO"}, {"symbol": "COHR"}],
+    }
+    (runs / "20261018_002339.json").write_text(json.dumps(payload), encoding="utf-8")
+    compressed = runs / "20261018_002339.json.gz"
+    compressed.write_bytes(gzip.compress(json.dumps(payload).encode("utf-8")))
+    newest_mtime = 2_000_000_000
+    os.utime(compressed, (newest_mtime, newest_mtime))
     status = load_picker_status(picker)
     assert status["active"][0]["symbol"] == "AAPL"
     assert status["active"][0]["entry_pending"] is True
@@ -148,6 +150,7 @@ def test_load_picker_status_ranking_meta(tmp_path: Path) -> None:
     assert status["latest_run"]["run_id"] == "20261018_002339"
     assert status["latest_run"]["selected"] == ["FICO", "COHR"]
     assert status["latest_run"]["dry_run"] is True
+    assert status["latest_run"]["path"] == "20261018_002339.json.gz"
     assert status.get("next_rank_at_utc")
 
 

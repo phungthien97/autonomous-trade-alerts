@@ -1,3 +1,4 @@
+import gzip
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -136,7 +137,8 @@ def test_monday_summary_shows_diagnostic_edge_and_ranked_cost_details(tmp_path):
         "A1": BotAccount("A1", "Paper", 1000, "automatic", "ready"),
     })
     picker = PickerPaths(tmp_path, "A1")
-    _write(picker.ranking_runs_dir / "20261226_054501.json", {
+    picker.ranking_runs_dir.mkdir(parents=True, exist_ok=True)
+    (picker.ranking_runs_dir / "20261226_054501.json.gz").write_bytes(gzip.compress(json.dumps({
         "run_id": "20261226_054501",
         "dry_run": False,
         "selected": [{
@@ -148,7 +150,7 @@ def test_monday_summary_shows_diagnostic_edge_and_ranked_cost_details(tmp_path):
             "symbol": "AAA",
             "monthly_results": [{"fees_paid": 12.0, "slippage_paid": 34.0}],
         }],
-    })
+    }).encode("utf-8")))
 
     report = build_monday_summary(
         tmp_path, now=datetime(2026, 12, 28, 9, 0, tzinfo=ET)

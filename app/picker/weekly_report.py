@@ -15,6 +15,7 @@ from app.paths import LivePaths, PickerPaths
 from app.audit import AuditLog
 from app.fees.calibration import current_slippage_bps
 from app.picker.active import load_active
+from app.picker.artifact_retention import ranking_report_paths, read_json_or_gzip
 from app.picker.pending import load_pending
 from app.picker.schedule import weekly_cycle_id
 
@@ -34,14 +35,17 @@ def _read_json(path: Path) -> dict:
 def _latest_rank_report(paths: PickerPaths) -> dict:
     try:
         candidates = sorted(
-            paths.ranking_runs_dir.glob("*.json"),
+            ranking_report_paths(paths.ranking_runs_dir),
             key=lambda item: item.stat().st_mtime,
             reverse=True,
         )
     except OSError:
         return {}
     for path in candidates:
-        report = _read_json(path)
+        try:
+            report = read_json_or_gzip(path)
+        except (OSError, EOFError):
+            report = {}
         if report and not report.get("dry_run"):
             return report
     return {}

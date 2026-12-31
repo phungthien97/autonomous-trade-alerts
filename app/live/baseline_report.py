@@ -13,6 +13,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from app.picker.artifact_retention import compact_gzip_path_for, detail_path_for, read_json_or_gzip
 from app.live.baseline_validation import (
     baseline_stage_schedule,
     load_baseline_metadata,
@@ -169,7 +170,17 @@ def picker_edge_map(state_dir: Path) -> dict[str, Any]:
     run_id = active.get("run_id")
     if not run_id:
         return {"status": "missing_active_selection_run_id"}
-    ranking = _load_json_object(picker_dir / "ranking_runs" / f"{run_id}.json")
+    report_path = picker_dir / "ranking_runs" / f"{run_id}.json"
+    ranking: dict[str, Any] = {}
+    for candidate in (report_path, compact_gzip_path_for(report_path), detail_path_for(report_path)):
+        if not candidate.is_file():
+            continue
+        try:
+            ranking = read_json_or_gzip(candidate)
+        except (OSError, EOFError):
+            ranking = {}
+        if ranking:
+            break
     rows = ranking.get("selected") if isinstance(ranking.get("selected"), list) else []
     edges: dict[str, float] = {}
     details: dict[str, dict[str, Any]] = {}
