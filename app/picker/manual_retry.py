@@ -242,7 +242,9 @@ def run_scheduled_manual_attempt(
                     "source": "Manual", "symbols": symbols, "status": status,
                     "decision": "Manual list simulation " + status,
                     "reason": report.reason if not report.ready else "Latest-month settings and portfolio result are ready.",
-                }
+                },
+                actor="scheduler",
+                cause="manual_simulation",
             )
         return status, report
     except Exception as exc:
@@ -254,7 +256,8 @@ def run_scheduled_manual_attempt(
         AuditLog(LivePaths(Path(project_root), account.account_id).audit_log_path).append(
             "manual_simulation", {"source": "Manual", "symbols": symbols,
                                   "status": "failed", "decision": "Manual list simulation failed",
-                                  "reason": f"{type(exc).__name__}: {exc}"})
+                                  "reason": f"{type(exc).__name__}: {exc}"},
+            actor="scheduler", cause="manual_simulation")
         return "failed", None
 
 

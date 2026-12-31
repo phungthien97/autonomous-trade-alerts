@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+from datetime import datetime, timezone
 from typing import Any
+
+CAPITAL_PLAN_AUDIT_HEARTBEAT_SECONDS = 2 * 60 * 60
 
 
 _WAITING_LABELS = {
@@ -151,6 +156,10 @@ def capital_plan_summary(result: dict[str, Any] | None) -> dict[str, Any]:
     return {
         "status": status,
         "budget_usd": result.get("budget_usd"),
+        "allocation_id": result.get("allocation_id"),
+        "allocation_amount": result.get("allocation_amount"),
+        "allocation_currency": result.get("allocation_currency"),
+        "execution_cause": result.get("execution_cause"),
         "target_set_id": target_set.get("target_set_id"),
         "target_shares": target_set.get("target_shares"),
         "target_set_created_at_utc": target_set.get("created_at_utc"),
@@ -166,3 +175,64 @@ def capital_plan_summary(result: dict[str, Any] | None) -> dict[str, Any]:
         "order_summary": order_summary,
         "reason": base.rstrip(".") + "." + target_text + _budget_text(result.get("budget_usd")),
     }
+
+
+def capital_plan_audit_signature(summary: dict[str, Any]) -> str:
+    """Stable content signature used to suppress unchanged repeated audit rows."""
+    encoded = json.dumps(summary or {}, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def append_capital_plan_result_transition(
+    audit,
+    raw_state: dict[str, Any],
+    summary: dict[str, Any],
+    *,
+    now: datetime | None = None,
+    heartbeat_seconds: float = CAPITAL_PLAN_AUDIT_HEARTBEAT_SECONDS,
+) -> bool:
+    """Append a capital-plan row only for state transitions or periodic heartbeats.
+
+    The previous signature is kept in live state rather than rewriting the
+    append-only audit log. If state is lost, the worst case is one extra row;
+    the audit itself is never mutated.
+    """
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    else:
+        moment = moment.astimezone(timezone.utc)
+    signature = capital_plan_audit_signature(summary)
+    prior = raw_state.get("capital_plan_audit") if isinstance(raw_state, dict) else None
+    if not isinstance(prior, dict):
+        prior = {}
+    same_payload = str(prior.get("signature") or "") == signature
+    elapsed: float | None = None
+    try:
+        prior_ts = datetime.fromisoformat(str(prior.get("ts", "")).replace("Z", "+00:00"))
+        if prior_ts.tzinfo is None:
+            prior_ts = prior_ts.replace(tzinfo=timezone.utc)
+        elapsed = (moment - prior_ts.astimezone(timezone.utc)).total_seconds()
+    except (TypeError, ValueError):
+        elapsed = None
+
+    if same_payload and elapsed is not None and elapsed < float(heartbeat_seconds):
+        return False
+
+    if same_payload:
+        cause = "capital_plan_heartbeat"
+    else:
+        cause = str(summary.get("execution_cause") or "capital_plan_update")
+    audit.append(
+        "capital_plan_result",
+        dict(summary),
+        actor="worker",
+        cause=cause,
+        initiated_by="user",
+    )
+    raw_state["capital_plan_audit"] = {
+        "signature": signature,
+        "ts": moment.isoformat(),
+        "cause": cause,
+    }
+    return True

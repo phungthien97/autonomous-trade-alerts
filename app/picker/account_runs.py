@@ -204,6 +204,8 @@ def run_configured_account_rankings(
                     "reason": "; ".join(filter(None, [result.email_subject if result and not result.ok else "",
                                                             result.email_body if result and result.aborted else ""])),
                 },
+                actor="scheduler",
+                cause="picker_review",
             )
             outcomes.append(AccountRankingOutcome(account_id, account.alias, final_status, result))
         except Exception as exc:  # account failures are isolated
@@ -219,7 +221,8 @@ def run_configured_account_rankings(
             AuditLog(LivePaths(root, account_id).audit_log_path).append(
                 "picker_run", {"source": "Manual" if account.stock_source == "manual" else "Automatic",
                                "status": "failed", "decision": "Weekly picker failed",
-                               "reason": f"{type(exc).__name__}: {exc}"})
+                               "reason": f"{type(exc).__name__}: {exc}"},
+                actor="scheduler", cause="picker_review")
             outcomes.append(
                 AccountRankingOutcome(account_id, account.alias, "failed", error=f"{type(exc).__name__}: {exc}")
             )

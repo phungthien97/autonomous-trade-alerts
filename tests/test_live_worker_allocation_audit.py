@@ -5,8 +5,8 @@ class MemoryAudit:
     def __init__(self):
         self.rows = []
 
-    def append(self, event_type, payload):
-        self.rows.append({"event_type": event_type, "payload": payload})
+    def append(self, event_type, payload, **metadata):
+        self.rows.append({"event_type": event_type, "payload": payload, **metadata})
 
 
 def test_allocation_target_error_is_audited_once_per_message():

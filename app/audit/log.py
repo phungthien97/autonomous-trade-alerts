@@ -11,7 +11,15 @@ class AuditLog:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
 
-    def append(self, event_type: str, payload: dict) -> None:
+    def append(
+        self,
+        event_type: str,
+        payload: dict,
+        *,
+        actor: str | None = None,
+        cause: str | None = None,
+        initiated_by: str | None = None,
+    ) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         row = {
             "ts": datetime.now(timezone.utc).isoformat(),
@@ -19,6 +27,12 @@ class AuditLog:
             "account_id": self._account_id(),
             "payload": payload,
         }
+        if actor is not None:
+            row["actor"] = str(actor)
+        if cause is not None:
+            row["cause"] = str(cause)
+        if initiated_by is not None:
+            row["initiated_by"] = str(initiated_by)
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row) + "\n")
 

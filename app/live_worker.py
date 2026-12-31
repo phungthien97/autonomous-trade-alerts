@@ -25,7 +25,10 @@ from app.fees import default_ibkr_us_stock_schedule, estimate_equity_order_fees
 from app.broker.gateway import BrokerGateway
 from app.live.config import bootstrap_live_state, load_live_config, save_live_config
 from app.live.capital_plan import DEFERRED, PARTIAL, PENDING, load_capital_plan
-from app.live.capital_plan_audit import capital_plan_summary
+from app.live.capital_plan_audit import (
+    append_capital_plan_result_transition,
+    capital_plan_summary,
+)
 from app.live.control import execute_scheduled_allocation, preview_allocation_gate
 from app.live.order_counters import (
     orders_today_for_symbol,
@@ -161,12 +164,17 @@ def _audit_allocation_target_error_once(
     message = str(error)
     if raw_state.get("allocation_target_error") == message:
         return False
-    audit.append("allocation_target_error", {
-        "error": message,
-        "symbols": list(symbols),
-        "budget_usd": float(budget_usd),
-        "source": str(source),
-    })
+    audit.append(
+        "allocation_target_error",
+        {
+            "error": message,
+            "symbols": list(symbols),
+            "budget_usd": float(budget_usd),
+            "source": str(source),
+        },
+        actor="worker",
+        cause="allocation_target_error",
+    )
     return True
 
 
@@ -288,11 +296,16 @@ def _pause_for_position_drift(
     mark_outage(paths, reason=reason, now=now_utc)
     _, created = risk.trigger("broker_position_drift", now_utc)
     risk.disable()
-    audit.append("position_drift", {
-        "positions": mismatches,
-        "decision": "Trading paused until the position change is reviewed",
-        "message": reason,
-    })
+    audit.append(
+        "position_drift",
+        {
+            "positions": mismatches,
+            "decision": "Trading paused until the position change is reviewed",
+            "message": reason,
+        },
+        actor="worker",
+        cause="position_drift_detected",
+    )
     print(f"position_drift trading_paused {summary}", file=sys.stderr)
     if created:
         _safe_notify(
@@ -400,27 +413,40 @@ def run_live_once(
             paths.capital_plan_path, allocation_symbols
         )
         note = pending_before_apply.notes if pending_before_apply is not None else ""
-        audit.append("picker_applied", {
-            "run_id": apply_result.run_id, "reason": apply_result.reason,
-            "previous_symbols": previous_symbols, "symbols": list(applied_config.symbols),
-            "source": decision_source,
-            "previous_settings": previous_settings,
-            "settings": {row.symbol: {"buy": row.buy_rise_pct, "sell": row.sell_drop_pct}
-                         for row in applied_config.assets},
-            "decision": "Stock list and settings applied",
-            "message": note or "The queued picker result is now active.",
-        })
+        picker_initiated_by = "user" if "user confirmed" in str(note).lower() else "scheduler"
+        audit.append(
+            "picker_applied",
+            {
+                "run_id": apply_result.run_id, "reason": apply_result.reason,
+                "previous_symbols": previous_symbols, "symbols": list(applied_config.symbols),
+                "source": decision_source,
+                "previous_settings": previous_settings,
+                "settings": {row.symbol: {"buy": row.buy_rise_pct, "sell": row.sell_drop_pct}
+                             for row in applied_config.assets},
+                "decision": "Stock list and settings applied",
+                "message": note or "The queued picker result is now active.",
+            },
+            actor="scheduler",
+            cause="picker_apply",
+            initiated_by=picker_initiated_by,
+        )
         if replacement_plan is not None and superseded_plan is not None:
-            audit.append("capital_plan_reconciled", {
-                "superseded_plan_id": superseded_plan.id,
-                "superseded_status": superseded_plan.status,
-                "previous_symbols": list(superseded_plan.symbols or []),
-                "replacement_plan_id": replacement_plan.id,
-                "symbols": list(replacement_plan.symbols or []),
-                "amount": replacement_plan.amount,
-                "currency": replacement_plan.currency,
-                "status": replacement_plan.status,
-            })
+            audit.append(
+                "capital_plan_reconciled",
+                {
+                    "superseded_plan_id": superseded_plan.id,
+                    "superseded_status": superseded_plan.status,
+                    "previous_symbols": list(superseded_plan.symbols or []),
+                    "replacement_plan_id": replacement_plan.id,
+                    "symbols": list(replacement_plan.symbols or []),
+                    "amount": replacement_plan.amount,
+                    "currency": replacement_plan.currency,
+                    "status": replacement_plan.status,
+                },
+                actor="worker",
+                cause="picker_capital_plan_rebind",
+                initiated_by=picker_initiated_by,
+            )
         from app.picker.notify import manual_pending_apply_requires_email
 
         if paths.account_id and manual_pending_apply_requires_email(note):
@@ -680,20 +706,25 @@ def run_live_once(
                 raw.pop("allocation_target_error", None)
                 allocation_target_contract_changed = str(target_set.get("target_set_id") or "") != prior_target_id
                 if allocation_target_contract_changed:
-                    audit.append("allocation_target_set_created", {
-                        "target_set_id": target_set.get("target_set_id"),
-                        "source": target_set.get("source"),
-                        "budget_usd": target_set.get("budget_usd"),
-                        "target_shares": target_set.get("target_shares"),
-                        "estimated_cost_usd": target_set.get("estimated_cost_usd"),
-                        "estimated_unallocated_usd": target_set.get("estimated_unallocated_usd"),
-                        "created_at_utc": target_set.get("created_at_utc"),
-                        "price_snapshot": target_set.get("price_snapshot"),
-                        "reason": "Fixed allocation targets created: " + ", ".join(
-                            f"{symbol} {shares} sh"
-                            for symbol, shares in (target_set.get("target_shares") or {}).items()
-                        ),
-                    })
+                    audit.append(
+                        "allocation_target_set_created",
+                        {
+                            "target_set_id": target_set.get("target_set_id"),
+                            "source": target_set.get("source"),
+                            "budget_usd": target_set.get("budget_usd"),
+                            "target_shares": target_set.get("target_shares"),
+                            "estimated_cost_usd": target_set.get("estimated_cost_usd"),
+                            "estimated_unallocated_usd": target_set.get("estimated_unallocated_usd"),
+                            "created_at_utc": target_set.get("created_at_utc"),
+                            "price_snapshot": target_set.get("price_snapshot"),
+                            "reason": "Fixed allocation targets created: " + ", ".join(
+                                f"{symbol} {shares} sh"
+                                for symbol, shares in (target_set.get("target_shares") or {}).items()
+                            ),
+                        },
+                        actor="worker",
+                        cause="worker_allocation_target_refresh",
+                    )
                 raw["allocation_change_pending"] = False
     required_sells_pending = any(
         float((assets.get(str(symbol).upper()) or {}).get("required_sell_qty") or 0.0) > 1e-9
@@ -778,6 +809,8 @@ def run_live_once(
                 audit.append(
                     "queue_dropped",
                     {"symbol": row.symbol, "side": row.side, "bar_ts": row.bar_ts, "reason": "capital_plan"},
+                    actor="worker",
+                    cause="capital_plan_queue_drop",
                 )
         allocation = execute_scheduled_allocation(
             broker,
@@ -792,7 +825,12 @@ def run_live_once(
             and (allocation_status != PARTIAL or (allocation or {}).get("orders"))
         )
         actions.append(f"allocation:{(allocation or {}).get('status', 'unknown')}")
-        audit.append("capital_plan_result", capital_plan_summary(allocation or {}))
+        append_capital_plan_result_transition(
+            audit,
+            raw,
+            capital_plan_summary(allocation or {}),
+            now=now_utc,
+        )
         report = reconcile(
             LocalSleeveState(
                 cash=float(broker.get_account_snapshot().cash_usd),
@@ -1537,7 +1575,7 @@ def run_live_once(
                 "capital_plan_id": capital_plan.id if capital_plan is not None else None,
                 "quantity": float(intent.quantity) if intent is not None else None,
                 "plan": plan_why,
-            })
+            }, actor="worker", cause="strategy_signal")
         has_fill = False
         exec_status = None
         orders_for_sym = _orders_today_for_symbol(raw, symbol)
@@ -1860,17 +1898,27 @@ def run_live_once(
         }
         previous_wait = stored.get("last_history_wait")
         if plan_why in wait_reasons and plan_why != previous_wait:
-            audit.append("waiting", {
-                "symbol": symbol, "source": decision_source, "reason": plan_why,
-                "decision": "Waiting", "message": f"{symbol}: {plan_why}.",
-            })
+            audit.append(
+                "waiting",
+                {
+                    "symbol": symbol, "source": decision_source, "reason": plan_why,
+                    "decision": "Waiting", "message": f"{symbol}: {plan_why}.",
+                },
+                actor="worker",
+                cause="strategy_wait_state",
+            )
             stored["last_history_wait"] = plan_why
         elif previous_wait and plan_why not in wait_reasons:
-            audit.append("wait_cleared", {
-                "symbol": symbol, "source": decision_source,
-                "reason": previous_wait, "decision": "Wait ended",
-                "message": f"{symbol} is no longer waiting for {previous_wait}.",
-            })
+            audit.append(
+                "wait_cleared",
+                {
+                    "symbol": symbol, "source": decision_source,
+                    "reason": previous_wait, "decision": "Wait ended",
+                    "message": f"{symbol} is no longer waiting for {previous_wait}.",
+                },
+                actor="worker",
+                cause="strategy_wait_state",
+            )
             stored["last_history_wait"] = None
         _append_equity(
             paths.equity_path,

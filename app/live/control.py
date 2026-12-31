@@ -230,10 +230,15 @@ def set_daily_order_cap(paths: LivePaths | None = None, cap: int = 5) -> int:
     config.daily_order_cap = value
     save_live_config(chosen.config_path, config)
     if previous != value:
-        AuditLog(chosen.audit_log_path).append("setting_change", {
-            "setting": "daily_order_cap", "previous": previous, "current": value,
-            "decision": "Daily order limit changed", "reason": "User changed the account control.",
-        })
+        AuditLog(chosen.audit_log_path).append(
+            "setting_change",
+            {
+                "setting": "daily_order_cap", "previous": previous, "current": value,
+                "decision": "Daily order limit changed", "reason": "User changed the account control.",
+            },
+            actor="user",
+            cause="manual_control_change",
+        )
     return value
 
 
@@ -242,6 +247,10 @@ def set_trading_budget_usd(
     budget_usd: float = 0.0,
     *,
     state: dict[str, Any] | None = None,
+    audit_actor: str = "user",
+    audit_cause: str = "manual_budget_edit",
+    audit_initiated_by: str | None = None,
+    allocation_id: str | None = None,
 ) -> float:
     """Persist trading budget (USD wallet). Does not place orders."""
     chosen = _paths(paths)
@@ -256,10 +265,31 @@ def set_trading_budget_usd(
     config.trading_budget_usd = value
     save_live_config(chosen.config_path, config)
     if previous is None or float(previous) != value:
-        AuditLog(chosen.audit_log_path).append("budget_change", {
+        if audit_cause == "manual_budget_edit":
+            reason = "User changed the account budget."
+        elif audit_cause == "capital_plan_fx_conversion":
+            reason = "Worker converted the scheduled allocation currency and updated the execution budget."
+        elif audit_cause in {"capital_plan_execution", "capital_plan_retry"}:
+            reason = "Worker updated the execution budget while applying the scheduled capital allocation."
+        elif audit_cause == "manual_rebalance":
+            reason = "User confirmed the budget and rebalance."
+        elif audit_cause == "manual_reduce":
+            reason = "User confirmed the budget reduction."
+        else:
+            reason = f"Trading budget changed because of {audit_cause.replace('_', ' ')}."
+        payload = {
             "previous_usd": previous, "current_usd": value,
-            "decision": "Trading budget changed", "reason": "User changed the account budget.",
-        })
+            "decision": "Trading budget changed", "reason": reason,
+        }
+        if allocation_id:
+            payload["allocation_id"] = allocation_id
+        AuditLog(chosen.audit_log_path).append(
+            "budget_change",
+            payload,
+            actor=audit_actor,
+            cause=audit_cause,
+            initiated_by=audit_initiated_by,
+        )
     # Echo onto state for dashboard without waiting for a worker cycle.
     if state is not None or chosen.state_path.exists():
         raw = _state_for_update(chosen, state)
@@ -281,6 +311,8 @@ def schedule_allocation(paths: LivePaths | None = None, *, amount: float, curren
     AuditLog(chosen.audit_log_path).append(
         "capital_plan_scheduled",
         {"id": plan.id, "amount": plan.amount, "currency": plan.currency},
+        actor="user",
+        cause="capital_plan_schedule",
     )
     return {
         "id": plan.id,
@@ -299,6 +331,8 @@ def cancel_scheduled_allocation(paths: LivePaths | None = None) -> dict[str, Any
     AuditLog(chosen.audit_log_path).append(
         "capital_plan_cancelled",
         {"id": plan.id, "status": plan.status},
+        actor="user",
+        cause="capital_plan_cancel",
     )
     return {"id": plan.id, "status": plan.status, "note": plan.note}
 
@@ -339,6 +373,8 @@ def approve_allocation_target_drift(paths: LivePaths | None = None) -> dict[str,
                 f"${approved_cost:,.2f} vs ${float(target_set.get('budget_usd') or 0.0):,.2f} budget."
             ),
         },
+        actor="user",
+        cause="allocation_drift_approval",
     )
     return {
         "target_set_id": target_set.get("target_set_id"),
@@ -1099,6 +1135,7 @@ def execute_rebalance_to_equal(
     allocation_id: str | None = None,
     allocation_amount: float | None = None,
     allocation_currency: str | None = None,
+    allocation_budget_cause: str | None = None,
 ) -> dict[str, Any]:
     """Rebalance toward the authoritative fixed-share allocation target set.
 
@@ -1113,6 +1150,19 @@ def execute_rebalance_to_equal(
     if not syms:
         raise ValueError("no symbols to rebalance")
 
+    execution_actor = "worker" if allocation_id else "user"
+    execution_cause = (
+        (
+            "capital_plan_retry"
+            if allocation_budget_cause == "capital_plan_retry"
+            else "capital_plan_execution"
+        )
+        if allocation_id
+        else "manual_rebalance"
+    )
+    execution_reason = "Capital plan allocation" if allocation_id else "User rebalance"
+    execution_initiated_by = "user" if allocation_id else None
+
     worker_paused = False
     if pause_worker and not dry_run:
         _pause_live_worker(dry_run=False)
@@ -1124,7 +1174,18 @@ def execute_rebalance_to_equal(
         order_cap = _configured_daily_order_cap(chosen)
         cap_skips: list[RebalanceSkip] = []
         if not dry_run:
-            set_trading_budget_usd(chosen, float(budget_usd), state=counter_state)
+            set_trading_budget_usd(
+                chosen,
+                float(budget_usd),
+                state=counter_state,
+                audit_actor="worker" if allocation_id else "user",
+                audit_cause=(
+                    allocation_budget_cause
+                    or ("capital_plan_execution" if allocation_id else "manual_rebalance")
+                ),
+                audit_initiated_by="user" if allocation_id else None,
+                allocation_id=allocation_id,
+            )
         positions = {
             str(k).upper(): float(v) for k, v in (broker.get_positions() or {}).items()
         }
@@ -1272,6 +1333,13 @@ def execute_rebalance_to_equal(
                         for symbol, shares in (target_set.get("target_shares") or {}).items()
                     ),
                 },
+                actor="worker" if allocation_id else "user",
+                cause=(
+                    "capital_plan_target_set_created"
+                    if allocation_id
+                    else "manual_rebalance_target_set_created"
+                ),
+                initiated_by="user" if allocation_id else None,
             )
 
         bounce_ok, gate_reasons, gate_details = _allocation_gate_map(
@@ -1374,10 +1442,12 @@ def execute_rebalance_to_equal(
             )
             record_broker_order(AuditLog(chosen.audit_log_path), result, symbol=o.symbol,
                                 side="SELL", quantity=o.shares, expected_price=o.price,
-                                reason="User rebalance", sleeve="Base",
+                                reason=execution_reason, sleeve="Base",
                                 estimated_fees=estimate_equity_order_fees("SELL", o.shares, o.price,
                                     default_ibkr_us_stock_schedule())["total"],
-                                price_metadata=allocation_price_metadata.get(str(o.symbol).upper()))
+                                price_metadata=allocation_price_metadata.get(str(o.symbol).upper()),
+                                actor=execution_actor, cause=execution_cause,
+                                initiated_by=execution_initiated_by)
             print(
                 f"rebalance: SELL {o.symbol} x {o.shares} -> {getattr(result, 'status', result)}"
             )
@@ -1455,10 +1525,12 @@ def execute_rebalance_to_equal(
             )
             record_broker_order(AuditLog(chosen.audit_log_path), result, symbol=o.symbol,
                                 side="BUY", quantity=o.shares, expected_price=o.price,
-                                reason="User rebalance", sleeve="Base",
+                                reason=execution_reason, sleeve="Base",
                                 estimated_fees=estimate_equity_order_fees("BUY", o.shares, o.price,
                                     default_ibkr_us_stock_schedule())["total"],
-                                price_metadata=allocation_price_metadata.get(str(o.symbol).upper()))
+                                price_metadata=allocation_price_metadata.get(str(o.symbol).upper()),
+                                actor=execution_actor, cause=execution_cause,
+                                initiated_by=execution_initiated_by)
             print(
                 f"rebalance: BUY {o.symbol} x {o.shares} -> {getattr(result, 'status', result)}"
             )
@@ -1532,18 +1604,28 @@ def execute_scheduled_allocation(
     plan = load_capital_plan(chosen.capital_plan_path)
     if plan is None or plan.status not in {"scheduled", PARTIAL}:
         return None
+    previous_status = str(plan.status)
     plan.status = RUNNING
     plan.note = None
     save_capital_plan(chosen.capital_plan_path, plan)
     try:
         snapshot = broker.get_account_snapshot()
-        if plan.budget_usd is None:
+        converted_now = plan.budget_usd is None
+        if converted_now:
             plan.budget_usd = plan_budget_usd(
                 plan,
                 fx_rates=getattr(snapshot, "fx_rates", None),
                 account_currency=str(getattr(snapshot, "account_currency", "USD")),
             )
         budget_usd = float(plan.budget_usd)
+        execution_cause = (
+            "capital_plan_execution" if previous_status == "scheduled" else "capital_plan_retry"
+        )
+        budget_change_cause = (
+            "capital_plan_fx_conversion"
+            if converted_now and str(plan.currency).upper() != "USD"
+            else execution_cause
+        )
         active = load_active(
             PickerPaths(
                 project_root=chosen.project_root,
@@ -1563,7 +1645,14 @@ def execute_scheduled_allocation(
             # ``exit_only`` sleeve behind. A zero allocation is the explicit
             # full-exit request for the bot book, never for unrelated IBKR
             # holdings.
-            set_trading_budget_usd(chosen, 0.0)
+            set_trading_budget_usd(
+                chosen,
+                0.0,
+                audit_actor="worker",
+                audit_cause=budget_change_cause,
+                audit_initiated_by="user",
+                allocation_id=plan.id,
+            )
             result = execute_reduce_to_budget(
                 broker,
                 budget_usd=0.0,
@@ -1572,6 +1661,9 @@ def execute_scheduled_allocation(
                 pause_worker=False,
                 now=now,
                 state=state,
+                audit_actor="worker",
+                audit_cause=execution_cause,
+                audit_initiated_by="user",
             )
         else:
             result = execute_rebalance_to_equal(
@@ -1587,6 +1679,7 @@ def execute_scheduled_allocation(
                 allocation_id=plan.id,
                 allocation_amount=plan.amount,
                 allocation_currency=plan.currency,
+                allocation_budget_cause=budget_change_cause,
             )
         skipped = list(result.get("skipped") or [])
         retryable_reasons = {
@@ -1601,6 +1694,10 @@ def execute_scheduled_allocation(
         }
         retryable = [row for row in skipped if row.get("reason") in retryable_reasons]
         blocking = [row for row in skipped if row.get("reason") not in retryable_reasons | {"zero_quantity"}]
+        result["allocation_id"] = plan.id
+        result["allocation_amount"] = plan.amount
+        result["allocation_currency"] = plan.currency
+        result["execution_cause"] = execution_cause
         plan.result = {**result, "budget_usd": budget_usd}
         target_set = result.get("allocation_target_set")
         if isinstance(target_set, dict) and target_set.get("target_set_id"):
@@ -1628,7 +1725,16 @@ def execute_scheduled_allocation(
         plan.status = DEFERRED
         plan.note = str(exc)
         save_capital_plan(chosen.capital_plan_path, plan)
-        return {"status": DEFERRED, "error": str(exc)}
+        return {
+            "status": DEFERRED,
+            "error": str(exc),
+            "allocation_id": plan.id,
+            "allocation_amount": plan.amount,
+            "allocation_currency": plan.currency,
+            "execution_cause": (
+                "capital_plan_execution" if previous_status == "scheduled" else "capital_plan_retry"
+            ),
+        }
 
 
 def execute_reduce_to_budget(
@@ -1640,6 +1746,9 @@ def execute_reduce_to_budget(
     pause_worker: bool = True,
     now: datetime | None = None,
     state: dict[str, Any] | None = None,
+    audit_actor: str = "user",
+    audit_cause: str = "manual_reduce",
+    audit_initiated_by: str | None = None,
 ) -> dict[str, Any]:
     """Market-sell bot-book longs down to ``budget_usd`` invested.
 
@@ -1799,10 +1908,16 @@ def execute_reduce_to_budget(
             })
             record_broker_order(AuditLog(chosen.audit_log_path), result, symbol=s.symbol,
                                 side="SELL", quantity=s.shares, expected_price=s.price,
-                                reason="User reduce budget", sleeve="Both",
+                                reason=(
+                                    "Capital plan full exit"
+                                    if audit_actor == "worker"
+                                    else "User reduce budget"
+                                ), sleeve="Both",
                                 estimated_fees=estimate_equity_order_fees("SELL", s.shares, s.price,
                                     default_ibkr_us_stock_schedule())["total"],
-                                price_metadata=reduce_price_metadata.get(str(s.symbol).upper()))
+                                price_metadata=reduce_price_metadata.get(str(s.symbol).upper()),
+                                actor=audit_actor, cause=audit_cause,
+                                initiated_by=audit_initiated_by)
             print(
                 f"reduce: SELL {s.symbol} x {s.shares} -> {getattr(result, 'status', result)}"
             )
@@ -1843,6 +1958,13 @@ def execute_reduce_to_budget(
                     dry_run=False,
                     audit=AuditLog(chosen.audit_log_path),
                     order_submitter=submit_counted_reduce_order,
+                    audit_actor=audit_actor,
+                    audit_cause=audit_cause,
+                    audit_reason=(
+                        "Capital plan full exit"
+                        if audit_actor == "worker"
+                        else "User requested full exit"
+                    ),
                 )
         elif ib is not None and hasattr(ib, "sleep"):
             ib.sleep(3)

@@ -134,6 +134,9 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=False,
             timeout_sec=240,
             audit=AuditLog(paths.audit_log_path),
+            audit_actor="system",
+            audit_cause="baseline_reset",
+            audit_reason="Item 7 baseline reset flatten",
         )
         remaining = scoped_bot_positions(paths, broker.get_positions(args.account_id) or {})
         if remaining:

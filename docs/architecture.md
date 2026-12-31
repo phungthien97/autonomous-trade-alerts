@@ -4,7 +4,7 @@
 
 The picker studies stocks and prepares a recommended list. The account's selected source decides which list is active: Automatic uses the picker list; Manual uses only the list entered by the user. Both can be reviewed in the dashboard.
 
-The worker checks each active stock every five minutes. It reads account positions and cash, gets current regular-session prices, applies the stock's buy/sell settings, checks the budget and safety rules, and submits an order only when the rules allow it. Orders and meaningful decisions are saved to that account's history.
+The worker checks each active stock every five minutes. It reads account positions and cash, gets current regular-session prices, applies the stock's buy/sell settings, checks the budget and safety rules, and submits an order only when the rules allow it. Orders and meaningful decisions are saved to that account's history. New audit rows may include additive `actor`, `cause`, and `initiated_by` metadata; the dashboard also labels legacy rows with clearly marked inference rather than rewriting history. Repeated unchanged status rows are grouped only at display time, while capital-plan status writes are limited to transitions and periodic heartbeats. Outage rows distinguish expected maintenance/data windows from abnormal or reviewable outages without weakening fail-closed recovery.
 
 ## Main flow
 

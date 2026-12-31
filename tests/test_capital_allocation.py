@@ -526,21 +526,27 @@ def test_worker_writes_plain_capital_plan_audit_details(tmp_path, monkeypatch) -
     )
     broker = InMemoryBroker(0.0, positions={}, last_prices={"AAA": 100.0})
 
-    run_live_once(
-        paths,
-        broker,
-        RiskController(paths.risk_path),
-        AuditLog(paths.audit_log_path),
-        datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
-        {"AAA": 100.0},
-        {"AAA": "bar"},
-    )
+    for minutes in (0, 5):
+        run_live_once(
+            paths,
+            broker,
+            RiskController(paths.risk_path),
+            AuditLog(paths.audit_log_path),
+            datetime(2026, 9, 23, 14, minutes, tzinfo=timezone.utc),
+            {"AAA": 100.0},
+            {"AAA": "bar"},
+        )
 
-    event = next(
+    capital_events = [
         row for row in AuditLog(paths.audit_log_path).read_all()
         if row["event_type"] == "capital_plan_result"
-    )
+    ]
+    assert len(capital_events) == 1
+    event = capital_events[0]
     payload = event["payload"]
+    assert event["actor"] == "worker"
+    assert event["cause"] == "capital_plan_update"
+    assert event["initiated_by"] == "user"
     assert payload["symbols"] == ["AAA", "BBB"]
     assert payload["waiting_detail"] == "waiting for a top-up price bounce: AAA, BBB"
     assert payload["reason"] == (

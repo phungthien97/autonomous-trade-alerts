@@ -167,6 +167,9 @@ def flatten_longs(
     sleep_fn=time.sleep,
     audit=None,
     order_submitter=None,
+    audit_actor: str = "user",
+    audit_cause: str = "manual_full_exit",
+    audit_reason: str = "User requested full exit",
 ) -> None:
     """Market-sell each long and poll until those symbols are flat."""
     if not to_sell:
@@ -186,9 +189,10 @@ def flatten_longs(
             price = float(get_price(sym) or 0.0) if callable(get_price) else 0.0
             record_broker_order(audit, result, symbol=sym, side="SELL", quantity=q,
                                 expected_price=price if price > 0 else None,
-                                reason="User requested full exit", sleeve="Both",
+                                reason=audit_reason, sleeve="Both",
                                 estimated_fees=estimate_equity_order_fees(
-                                    "SELL", q, price, default_ibkr_us_stock_schedule())["total"] if price > 0 else None)
+                                    "SELL", q, price, default_ibkr_us_stock_schedule())["total"] if price > 0 else None,
+                                actor=audit_actor, cause=audit_cause)
         print(f"  order {result.order_id} status={result.status}")
         ib = getattr(broker, "ib", None)
         if ib is not None and hasattr(ib, "sleep"):

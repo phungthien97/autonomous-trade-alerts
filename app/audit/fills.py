@@ -18,6 +18,9 @@ def record_broker_order(
     sleeve: str | None = None,
     estimated_fees: float | None = None,
     price_metadata: dict | None = None,
+    actor: str | None = None,
+    cause: str | None = None,
+    initiated_by: str | None = None,
 ) -> None:
     if source is None:
         account_id = audit._account_id()
@@ -53,7 +56,7 @@ def record_broker_order(
             "price_confirmation": meta.get("confirmation_method"),
             "price_data_delay_class": meta.get("data_delay_class"),
         })
-    audit.append("order_submitted", common)
+    audit.append("order_submitted", common, actor=actor, cause=cause, initiated_by=initiated_by)
     status = str(getattr(result, "status", "unknown"))
     if status in {"filled", "partial"}:
         audit.append("partial" if status == "partial" else "fill", {
@@ -64,8 +67,8 @@ def record_broker_order(
             "filled_at": getattr(result, "filled_at", None),
             "commission": getattr(result, "commission", None),
             "commission_currency": getattr(result, "commission_currency", None),
-        })
+        }, actor=actor, cause=cause, initiated_by=initiated_by)
     elif status == "cancelled":
-        audit.append("cancel", common)
+        audit.append("cancel", common, actor=actor, cause=cause, initiated_by=initiated_by)
     elif status == "rejected":
-        audit.append("order_failed", common)
+        audit.append("order_failed", common, actor=actor, cause=cause, initiated_by=initiated_by)

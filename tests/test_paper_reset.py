@@ -1,11 +1,14 @@
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
+from app.audit import AuditLog
 from app.live.config import LiveConfig, SymbolParams, save_live_config
 from app.live.paper_reset import (
     apply_state_reset,
     build_flat_assets,
+    flatten_longs,
     longs_to_sell,
     plan_reset,
     redistribute_sleeve_cash,
@@ -137,3 +140,46 @@ def test_wait_until_rth_returns_when_open() -> None:
     got = wait_until_rth(now_fn=now_fn, sleep_fn=sleep_fn)
     assert got == open_ts
     assert sleeps == []
+
+
+def test_flatten_longs_preserves_explicit_audit_causality(tmp_path: Path) -> None:
+    paths = LivePaths(project_root=tmp_path, account_id="U1")
+    paths.state_dir.mkdir(parents=True)
+    audit = AuditLog(paths.audit_log_path)
+    result = SimpleNamespace(
+        order_id="base-1",
+        status="filled",
+        filled_qty=2.0,
+        avg_price=100.0,
+        commission=1.0,
+        commission_currency="USD",
+        filled_at="2026-12-31T14:30:00+00:00",
+    )
+
+    class Broker:
+        def place_market_order(self, *_args):
+            return result
+
+        def get_positions(self):
+            return {}
+
+        def get_last_price(self, _symbol):
+            return 100.0
+
+    flatten_longs(
+        Broker(),
+        {"AAA": 2.0},
+        dry_run=False,
+        sleep_fn=lambda _seconds: None,
+        audit=audit,
+        audit_actor="system",
+        audit_cause="baseline_reset",
+        audit_reason="Item 7 baseline reset flatten",
+    )
+
+    rows = audit.read_all()
+    submitted = next(row for row in rows if row["event_type"] == "order_submitted")
+    fill = next(row for row in rows if row["event_type"] == "fill")
+    assert submitted["actor"] == fill["actor"] == "system"
+    assert submitted["cause"] == fill["cause"] == "baseline_reset"
+    assert fill["payload"]["reason"] == "Item 7 baseline reset flatten"

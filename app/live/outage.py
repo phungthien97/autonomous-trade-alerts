@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.audit import AuditLog
+from app.audit.outages import classify_worker_outage
 from app.live.queue import PendingIntentStore
 from app.paths import LivePaths
 
@@ -14,19 +15,43 @@ from app.paths import LivePaths
 def mark_outage(paths: LivePaths, *, reason: str, now: datetime | None = None) -> None:
     """Persist one outage marker and log only the start of each outage window."""
     already_marked = paths.outage_path.exists()
+    if now is None:
+        moment = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        moment = now.replace(tzinfo=timezone.utc)
+    else:
+        moment = now.astimezone(timezone.utc)
+    classification = classify_worker_outage(str(reason), moment)
     payload = {
-        "started_at_utc": datetime.now(timezone.utc).isoformat() if now is None else now.astimezone(timezone.utc).isoformat(),
+        "started_at_utc": moment.isoformat(),
         "reason": str(reason),
+        **classification,
     }
     paths.state_dir.mkdir(parents=True, exist_ok=True)
     temp = paths.outage_path.with_suffix(".tmp")
     temp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     temp.replace(paths.outage_path)
     if not already_marked:
-        AuditLog(paths.audit_log_path).append("worker_outage", {
-            "reason": str(reason), "decision": "Trading paused during broker/data outage",
-            "message": "No orders will be sent until fresh account data is available.",
-        })
+        AuditLog(paths.audit_log_path).append(
+            "worker_outage",
+            {
+                "reason": str(reason), "decision": "Trading paused during broker/data outage",
+                "message": "No orders will be sent until fresh account data is available.",
+                **classification,
+            },
+            actor="worker",
+            cause="broker_data_outage",
+        )
+
+
+def _parse_utc(value) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
 
 
 def _open_order_id(row) -> str | None:
@@ -55,7 +80,12 @@ def recover_from_outage(paths: LivePaths, broker, *, audit: AuditLog | None = No
         ids = list(dict.fromkeys(value for row in open_rows if (value := _open_order_id(row))))
         for order_id in ids:
             broker.cancel_order(order_id)
-            log.append("cancel", {"order_id": order_id, "reason": "outage recovery", "decision": "Pre-outage order cancelled"})
+            log.append(
+                "cancel",
+                {"order_id": order_id, "reason": "outage recovery", "decision": "Pre-outage order cancelled"},
+                actor="system_recovery",
+                cause="outage_recovery_cancel",
+            )
         inner = getattr(broker, "inner", broker)
         ib = getattr(inner, "ib", None)
         if ib is not None and hasattr(ib, "sleep"):
@@ -73,18 +103,46 @@ def recover_from_outage(paths: LivePaths, broker, *, audit: AuditLog | None = No
     queue = PendingIntentStore(paths.queue_path)
     old_intents = queue.list_pending()
     for row in old_intents:
-        log.append("queue_dropped", {
-            "symbol": row.symbol, "side": row.side, "bar_ts": row.bar_ts,
-            "reason": "outage recovery; decision will be recalculated from fresh data",
-            "source": row.source, "sleeve": row.sleeve,
-        })
+        log.append(
+            "queue_dropped",
+            {
+                "symbol": row.symbol, "side": row.side, "bar_ts": row.bar_ts,
+                "reason": "outage recovery; decision will be recalculated from fresh data",
+                "source": row.source, "sleeve": row.sleeve,
+            },
+            actor="system_recovery",
+            cause="outage_recovery_queue_drop",
+        )
     queue.clear()
+    outage_record: dict = {}
+    try:
+        raw_outage = json.loads(paths.outage_path.read_text(encoding="utf-8"))
+        if isinstance(raw_outage, dict):
+            outage_record = raw_outage
+    except (OSError, json.JSONDecodeError):
+        outage_record = {}
+    recovery_moment = datetime.now(timezone.utc)
+    outage_reason = str(outage_record.get("reason") or "")
+    outage_started = _parse_utc(outage_record.get("started_at_utc"))
+    final_classification = (
+        classify_worker_outage(outage_reason, outage_started, recovered_at=recovery_moment)
+        if outage_reason
+        else {}
+    )
     paths.outage_path.unlink(missing_ok=True)
-    log.append("outage_recovered", {
-        "cancelled_order_ids": ids, "dropped_queue_count": len(old_intents),
-        "positions": positions, "cash_usd": float(snapshot.cash_usd),
-        "decision": "Fresh prices and account state are ready",
-        "reason": "Old orders and queued decisions were cleared; the worker will decide again.",
-    })
+    log.append(
+        "outage_recovered",
+        {
+            "cancelled_order_ids": ids, "dropped_queue_count": len(old_intents),
+            "positions": positions, "cash_usd": float(snapshot.cash_usd),
+            "decision": "Fresh prices and account state are ready",
+            "reason": "Old orders and queued decisions were cleared; the worker will decide again.",
+            "outage_started_at_utc": outage_record.get("started_at_utc"),
+            "outage_reason": outage_reason or None,
+            **final_classification,
+        },
+        actor="system_recovery",
+        cause="outage_recovery",
+    )
     return {"recovered": True, "needed": True, "cancelled": ids,
             "dropped_queue_count": len(old_intents)}

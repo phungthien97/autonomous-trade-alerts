@@ -186,6 +186,8 @@ def save_confirmed_manual_list(
             "removed": sorted(set(prior_order) - set(current_order)),
             "decision": "Manual stock list saved", "reason": "User confirmed the ordered stock list.",
         },
+        actor="user",
+        cause="manual_stock_list_change",
     )
     return ManualSaveResult(
         True, "saved", reorder_only, not membership_unchanged, tuple(current_order)
@@ -272,5 +274,7 @@ def use_picker_recommendation(
             "previous_symbols": previous_symbols, "symbols": [row.symbol for row in symbols],
             "decision": "Automatic picker list selected", "reason": "User confirmed the latest picker recommendation.",
         },
+        actor="user",
+        cause="picker_selection_confirmation",
     )
     return True

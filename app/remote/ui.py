@@ -2342,7 +2342,13 @@ def _render_trading_budget_section(
         confirm_label = "Confirm and save budget" if action == "wallet" else "Confirm budget and rebalance"
         if confirm_col.button(confirm_label, key="remote_budget_confirm_yes", disabled=not can_confirm):
             try:
-                written = set_trading_budget_usd(live_paths, proposed_budget)
+                written = set_trading_budget_usd(
+                    live_paths,
+                    proposed_budget,
+                    audit_cause=(
+                        "manual_budget_edit" if action == "wallet" else "manual_rebalance"
+                    ),
+                )
                 if action == "wallet":
                     st.session_state["remote_rebalance_flash"] = {
                         "level": "success",
@@ -2474,7 +2480,11 @@ def _render_trading_budget_section(
                 saved = None
             if saved is not None:
                 try:
-                    set_trading_budget_usd(live_paths, saved)
+                    set_trading_budget_usd(
+                        live_paths,
+                        saved,
+                        audit_cause="manual_reduce",
+                    )
                     os.environ.setdefault("IB_CLIENT_ID", str(dashboard_ib_client_id()))
                     from app.broker.ibkr import IbkrBroker
 
@@ -3275,7 +3285,10 @@ def render_decision_history_tab(st: Any, project_root: Path | None = None) -> No
 
     root = project_root or ROOT
     st.subheader("Decision History")
-    st.caption("A record of meaningful bot actions, including orders and fills.")
+    st.caption(
+        "A record of meaningful bot actions, including orders and fills. "
+        "Repeated unchanged status rows are grouped; Time is the latest occurrence."
+    )
     accounts = AccountRegistry(Path(root) / "bot_accounts.json").load()
     account_labels = {
         display_account_name(record.alias, account_id): account_id

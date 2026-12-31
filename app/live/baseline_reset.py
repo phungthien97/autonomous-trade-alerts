@@ -132,5 +132,7 @@ def write_clean_baseline_state(
             "archive_dir": str(archive_dir),
             "reason": "Item 7 clean measured baseline reset",
         },
+        actor="system",
+        cause="baseline_reset",
     )
     return {"config": config, "state": state, "metadata": metadata}

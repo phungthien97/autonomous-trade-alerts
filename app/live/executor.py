@@ -33,7 +33,7 @@ def execute_intent(
 ) -> ExecuteResult:
     key = intent_key(intent.symbol, intent.bar_ts, intent.side)
     if idempotency.already_done(key):
-        audit.append("skipped", {"key": key})
+        audit.append("skipped", {"key": key}, actor="worker", cause="strategy_skipped")
         return ExecuteResult("skipped")
     if not rth_ok:
         enqueued = queue.enqueue(
@@ -87,10 +87,17 @@ def execute_intent(
                     "decision_price_bar_ts": intent.decision_price_bar_ts,
                     "decision_price_data_delay_class": intent.decision_price_data_delay_class,
                 },
+                actor="worker",
+                cause="outside_rth_queue",
             )
         return ExecuteResult("queued")
     if mode in (TradingMode.sim, TradingMode.live_dry_run):
-        audit.append("dry_run", {"symbol": intent.symbol, "side": intent.side, "quantity": intent.quantity})
+        audit.append(
+            "dry_run",
+            {"symbol": intent.symbol, "side": intent.side, "quantity": intent.quantity},
+            actor="worker",
+            cause="strategy_execution",
+        )
         idempotency.mark_done(key, {"status": "dry_run"})
         return ExecuteResult("dry_run")
     if mode not in (TradingMode.broker_paper, TradingMode.live):
@@ -106,6 +113,8 @@ def execute_intent(
             audit.append(
                 "skipped",
                 {"key": key, "reason": "would short", "broker_long": live_long},
+                actor="worker",
+                cause="strategy_skipped",
             )
             return ExecuteResult("skipped")
         if capped + 1e-9 < float(intent.quantity):
@@ -118,6 +127,8 @@ def execute_intent(
                     "capped": capped,
                     "broker_long": live_long,
                 },
+                actor="worker",
+                cause="strategy_execution",
             )
 
     result = broker.place_market_order(live_intent.symbol, live_intent.side, live_intent.quantity)
@@ -150,7 +161,7 @@ def execute_intent(
         "decision_price_data_delay_class": getattr(live_intent, "decision_price_data_delay_class", None),
         "signal_reason": getattr(live_intent, "signal_reason", None),
     }
-    audit.append("order_submitted", common)
+    audit.append("order_submitted", common, actor="worker", cause="strategy_execution")
     if result.status == "partial":
         audit.append(
             "partial",
@@ -159,19 +170,31 @@ def execute_intent(
              "commission_currency": result.commission_currency,
              "filled_at": getattr(result, "filled_at", None),
              "estimated_fees": float(live_intent.estimated_fees)},
+            actor="worker",
+            cause="strategy_execution",
         )
         if result.remaining_qty > 0:
             broker.cancel_order(result.order_id)
-            audit.append("cancel", {**common, "order_id": result.order_id})
+            audit.append(
+                "cancel",
+                {**common, "order_id": result.order_id},
+                actor="worker",
+                cause="strategy_execution",
+            )
     elif result.status == "filled":
-        audit.append("fill", {
-            **common, "filled_qty": result.filled_qty, "avg_price": result.avg_price,
-            "commission": result.commission, "commission_currency": result.commission_currency,
-            "filled_at": getattr(result, "filled_at", None),
-            "estimated_fees": float(live_intent.estimated_fees),
-        })
+        audit.append(
+            "fill",
+            {
+                **common, "filled_qty": result.filled_qty, "avg_price": result.avg_price,
+                "commission": result.commission, "commission_currency": result.commission_currency,
+                "filled_at": getattr(result, "filled_at", None),
+                "estimated_fees": float(live_intent.estimated_fees),
+            },
+            actor="worker",
+            cause="strategy_execution",
+        )
     elif result.status == "cancelled":
-        audit.append("cancel", common)
+        audit.append("cancel", common, actor="worker", cause="strategy_execution")
     elif result.status == "rejected":
         audit.append(
             "order_failed",
@@ -185,6 +208,8 @@ def execute_intent(
                 "sleeve": live_intent.sleeve,
                 "reason": live_intent.reason,
             },
+            actor="worker",
+            cause="strategy_execution_failed",
         )
     # Only pin the bar once shares actually moved (or dry-run). Marking
     # ``submitted``/``cancelled`` blocked same-bar retries while NCLH stayed long.
@@ -222,6 +247,8 @@ def flush_pending_queue(
             audit.append(
                 "queue_dropped",
                 {"symbol": row.symbol, "side": row.side, "bar_ts": row.bar_ts, "reason": reason},
+                actor="worker",
+                cause="queue_drop",
             )
             results.append({"symbol": row.symbol, "side": row.side, "status": "dropped", "reason": reason})
             continue
@@ -230,6 +257,8 @@ def flush_pending_queue(
             audit.append(
                 "queue_dropped",
                 {"symbol": row.symbol, "side": row.side, "bar_ts": row.bar_ts, "reason": "zero_qty"},
+                actor="worker",
+                cause="queue_drop",
             )
             results.append({"symbol": row.symbol, "side": row.side, "status": "dropped", "reason": "zero_qty"})
             continue

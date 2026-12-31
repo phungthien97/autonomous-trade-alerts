@@ -42,7 +42,7 @@ Priority meanings:
 | 10 | P2 | Done | Bounce gate before zero-quantity completion | Fixed, deployed, verified, and closed. |
 | 11 | P2 | Done | Picker may select negative-edge names | Edge is confirmed diagnostic-only; reporting now labels the policy and cost evidence. |
 | 12 | P2 | Done | Misleading currency/equity labels | Native/USD state semantics, dashboard reconciliation, and legacy equity artifact annotations are deployed. |
-| 13 | P2 | Open | Audit/event noise and misleading semantics | Capital-plan rows are clearer now, but noise/coalescing/causality remain open. |
+| 13 | P2 | In progress | Audit/event noise and misleading semantics | Read-side grouping, explicit causality, capital-plan transition logging, and outage classification are prepared locally; after-close deployment and production verification are pending. |
 | 14 | P2 | Open | IBC auto-accepts incoming API dialogs | Hardening automation/runbook pushed; after-close VPS deployment, Gateway restart, and verification are pending. |
 | 15 | P3 | Done | CRLF deployment scripts | LF is enforced and Linux deployment/status/health tooling is validated. |
 | 16 | P3 | Done | Large picker artifacts/no retention control | Compact/detail artifact split, verified VPS migration, and weekly automated retention are implemented. |
@@ -1184,6 +1184,61 @@ Keep this table synchronized whenever a numbered item changes state.
   - Coalesce repeated unchanged `capital_plan_result` events or log only state
     transitions plus periodic heartbeats.
   - Classify expected maintenance outages separately from unexpected outages.
+
+  **Implementation status — 2026-12-31.**
+
+  Implementation is prepared locally but has not yet been deployed or verified
+  in production. The audit remains append-only; historical rows are not
+  rewritten.
+
+  - `AuditLog` now accepts additive top-level `actor`, `cause`, and
+    `initiated_by` metadata. Worker/control/executor/outage/picker/reset audit
+    writers propagate explicit causality for user clicks, scheduled capital-plan
+    execution and retry, picker application, strategy execution, recovery, and
+    allocation-target creation. Payload `source` still means Manual/Automatic
+    stock-list source and is not overloaded for causality.
+  - Worker-generated allocation budget writes no longer say `User changed the
+    account budget`; they now identify capital-plan execution, retry, or FX
+    conversion and carry allocation context where available. Direct user wallet,
+    rebalance, and reduce actions remain user-caused.
+  - Decision History groups only consecutive exact duplicates of the noisy
+    status events `capital_plan_result`, `queued`, and `waiting`. Orders, fills,
+    cancels, budget/settings changes, picker events, and outage events are never
+    grouped. Grouped rows expose occurrence counts and first/last occurrence
+    times. Legacy causality is labelled as inferred rather than certain.
+  - `capital_plan_result` write volume is reduced at the source: the worker now
+    writes transitions and a two-hour heartbeat instead of unchanged five-minute
+    repetitions. The signature is stored in live state; if that state is lost,
+    the worst case is one extra audit row.
+  - Outage starts are classified provisionally at write time, while recovery
+    rows carry final timing-aware classification. Expected overnight/non-RTH
+    data gaps, regular-session warmup, and the configured Gateway restart window
+    are distinct from abnormal position drift, extended/trading-hours price
+    outages, and broker failures needing review. Classification is presentation
+    and reporting metadata only; fail-closed outage detection, cancellation,
+    and recovery behavior are unchanged.
+
+  **Validation so far.**
+
+  - Focused regression coverage was added for audit metadata round-trips,
+    read-side grouping boundaries, legacy inference, outage classification,
+    capital-plan transition/heartbeat suppression, and worker budget causality.
+  - Final local suite result: 585 tests passed. `git diff --check` was clean.
+    Two transient Windows temp-file replace failures appeared in unrelated
+    atomic-write tests during intermediate full-suite runs; the isolated tests
+    and subsequent complete suite passed. Production deployment runs on Linux.
+  - Read-only validation against the archived pre-reset production audit
+    (1,465 rows through the flatten events) reduced Decision History to 495
+    grouped rows. Raw `capital_plan_result` rows numbered 622, but only 94
+    grouped rows remained visible. All 80 legacy budget rows near capital-plan
+    evidence were labelled as inferred worker causality, which is a heuristic
+    presentation rather than proof of historical intent. The 25 outages were
+    classified as 11 expected overnight/non-RTH data gaps, 6 broker-connectivity
+    events needing review, 4 expected configured Gateway-restart windows, 3
+    abnormal position-drift events, and 1 expected regular-session warmup.
+  - No strategy, picker-selection, sizing, ordering, or item-#7 pass/fail
+    measurement semantics were changed. VPS deployment and live-dashboard
+    verification remain pending because the controlled baseline is active.
 
   **Acceptance criteria.**
 

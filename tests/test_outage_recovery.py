@@ -54,6 +54,14 @@ def test_recovery_cancels_old_orders_drops_old_queue_and_reads_fresh_account(tmp
     recovered = next(row for row in rows if row["event_type"] == "outage_recovered")
     assert recovered["payload"]["positions"] == {"AAPL": 2}
     assert recovered["payload"]["cash_usd"] == 800
+    assert recovered["actor"] == "system_recovery"
+    assert recovered["cause"] == "outage_recovery"
+    assert recovered["payload"]["outage_reason"] == "Gateway went away"
+    assert recovered["payload"]["outage_class"] == "unclassified_outage"
+    outage = next(row for row in rows if row["event_type"] == "worker_outage")
+    assert outage["actor"] == "worker"
+    assert outage["cause"] == "broker_data_outage"
+    assert outage["payload"]["outage_class"] == "unclassified_outage"
 
 
 def test_recovery_keeps_trading_blocked_when_ibkr_does_not_cancel_order(tmp_path):
