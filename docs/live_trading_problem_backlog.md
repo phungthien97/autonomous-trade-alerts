@@ -713,8 +713,10 @@ Keep this table synchronized whenever a numbered item changes state.
       or any decision made from an unconfirmed/forming bar.
   - Stage 2 pass rule: measured investor outcome in CAD, including cash time,
     must beat ZSP CAD total return after costs while satisfying the loss and
-    provenance constraints. If too few closed signal cycles occur, the result
-    is inconclusive rather than a pass.
+    provenance constraints. Fewer than five closed ordinary signal cycles
+    across the portfolio makes the result inconclusive rather than a pass.
+    Five or more cycles is only the minimum activity requirement for this
+    stage gate; it is not statistical proof by itself.
   - Negative-edge reporting: report total performance and performance
     excluding negative-own-buy-hold-edge names side by side. This diagnoses
     whether active trading adds value without silently rewriting the baseline.
@@ -736,8 +738,9 @@ Keep this table synchronized whenever a numbered item changes state.
     ```
 
   - Read `<state-root>/baseline_reports/item7/latest.json`. Primary fields:
-    `stage1.status` and `stage1.hard_fail_reasons`; `stage2.status` and later
-    `stage2.beats_zsp_cad_after_estimated_conversion`;
+    `stage1.status` and `stage1.hard_fail_reasons`; `stage2.status`,
+    `stage2.economic_verdict`, `stage2.closed_ordinary_signal_cycles`, and
+    later `stage2.beats_zsp_cad_after_estimated_conversion`;
     `roundtrips.all_summary`; `whole_share_efficiency`; `valuation`;
     `negative_edge_diagnostics`; and `benchmark`.
   - Raw evidence remains in `accounts/<account>/live/audit/events.jsonl` and

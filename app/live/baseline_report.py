@@ -24,6 +24,8 @@ from app.live.roundtrip_report import build_report as build_roundtrip_report
 from app.live.roundtrip_report import load_audit_events, parse_ts
 from app.live.session import NY
 
+MINIMUM_CLOSED_ORDINARY_SIGNAL_CYCLES = 5
+
 
 def _parse_date(value: object) -> date | None:
     try:
@@ -383,19 +385,30 @@ def build_baseline_status_report(
         else {"status": "not_requested"}
     )
     stage2 = dict(stage2_progress)
+    cycle_count_raw = roundtrips_all["summary"].get("ordinary_signal_cycle_count")
+    try:
+        cycle_count = int(cycle_count_raw) if cycle_count_raw is not None else 0
+    except (TypeError, ValueError):
+        cycle_count = 0
+    stage2["closed_ordinary_signal_cycles"] = cycle_count
+    stage2["minimum_closed_ordinary_signal_cycles"] = MINIMUM_CLOSED_ORDINARY_SIGNAL_CYCLES
+    stage2["sufficient_closed_ordinary_signal_cycles"] = cycle_count >= MINIMUM_CLOSED_ORDINARY_SIGNAL_CYCLES
     if stage1["status"] == "failed":
         stage2["status"] = "blocked_by_stage1_failure"
     elif stage2_progress["status"] != "complete":
         stage2["status"] = stage2_progress["status"]
         stage2["economic_verdict"] = "not_due"
+    elif not stage2["sufficient_closed_ordinary_signal_cycles"]:
+        stage2["economic_verdict"] = "inconclusive_too_few_closed_cycles"
+        stage2["inconclusive_reason"] = (
+            f"fewer_than_{MINIMUM_CLOSED_ORDINARY_SIGNAL_CYCLES}_closed_ordinary_signal_cycles"
+        )
+    elif benchmark.get("status") == "ok":
+        stage2["beats_zsp_cad_after_estimated_conversion"] = benchmark.get("beats_zsp_cad")
+        stage2["excess_vs_zsp_cad"] = benchmark.get("excess_vs_zsp_cad")
+        stage2["economic_verdict"] = "pass" if benchmark.get("beats_zsp_cad") else "fail"
     else:
-        stage2["economic_verdict"] = "benchmark_comparison_required"
-        if benchmark.get("status") == "ok":
-            stage2["beats_zsp_cad_after_estimated_conversion"] = benchmark.get("beats_zsp_cad")
-            stage2["excess_vs_zsp_cad"] = benchmark.get("excess_vs_zsp_cad")
-    stage2["closed_ordinary_signal_cycles"] = roundtrips_all["summary"].get("ordinary_signal_cycle_count")
-    stage2["inconclusive_cycle_threshold"] = None
-    stage2["inconclusive_cycle_note"] = "Numeric minimum closed-cycle threshold is intentionally unresolved in the item-7 framework."
+        stage2["economic_verdict"] = "benchmark_unavailable"
 
     return {
         "status": "ok",

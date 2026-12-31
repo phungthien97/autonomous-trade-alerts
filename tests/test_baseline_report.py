@@ -199,3 +199,63 @@ def test_unconfirmed_actionable_signal_fails_stage1(tmp_path):
     )
     assert report["stage1"]["status"] == "failed"
     assert "unconfirmed_or_forming_bar_decision" in report["stage1"]["hard_fail_reasons"]
+
+
+def _fake_roundtrip_report(cycles):
+    def fake(*args, **kwargs):
+        return {
+            "cycles": cycles,
+            "summary": {
+                "ordinary_signal_cycle_count": len(cycles),
+                "rapid_whipsaw_loss_count": 0,
+                "large_cycle_loss_count": 0,
+                "all_provenance_missing_fill_count": 0,
+                "aggregate_loss_threshold_exceeded": False,
+            },
+        }
+    return fake
+
+
+def test_completed_stage2_with_four_cycles_is_inconclusive(tmp_path, monkeypatch):
+    state_dir = _write_state_dir(tmp_path)
+    cycles = [
+        {"symbol": "AAA", "classification": "ordinary_signal", "net_pnl": 1.0}
+        for _ in range(4)
+    ]
+    monkeypatch.setattr("app.live.baseline_report.build_roundtrip_report", _fake_roundtrip_report(cycles))
+    monkeypatch.setattr(
+        "app.live.baseline_report.build_benchmark_report",
+        lambda state_dir, fetch=True: {"status": "ok", "beats_zsp_cad": True, "excess_vs_zsp_cad": 0.01},
+    )
+    report = build_baseline_status_report(
+        state_dir,
+        now=datetime.fromisoformat("2027-03-02T15:00:00+00:00"),
+        fetch_benchmark=True,
+    )
+    assert report["stage2"]["status"] == "complete"
+    assert report["stage2"]["closed_ordinary_signal_cycles"] == 4
+    assert report["stage2"]["minimum_closed_ordinary_signal_cycles"] == 5
+    assert report["stage2"]["sufficient_closed_ordinary_signal_cycles"] is False
+    assert report["stage2"]["economic_verdict"] == "inconclusive_too_few_closed_cycles"
+    assert "beats_zsp_cad_after_estimated_conversion" not in report["stage2"]
+
+
+def test_completed_stage2_with_five_cycles_uses_benchmark_verdict(tmp_path, monkeypatch):
+    state_dir = _write_state_dir(tmp_path)
+    cycles = [
+        {"symbol": "AAA", "classification": "ordinary_signal", "net_pnl": 1.0}
+        for _ in range(5)
+    ]
+    monkeypatch.setattr("app.live.baseline_report.build_roundtrip_report", _fake_roundtrip_report(cycles))
+    monkeypatch.setattr(
+        "app.live.baseline_report.build_benchmark_report",
+        lambda state_dir, fetch=True: {"status": "ok", "beats_zsp_cad": True, "excess_vs_zsp_cad": 0.01},
+    )
+    report = build_baseline_status_report(
+        state_dir,
+        now=datetime.fromisoformat("2027-03-02T15:00:00+00:00"),
+        fetch_benchmark=True,
+    )
+    assert report["stage2"]["sufficient_closed_ordinary_signal_cycles"] is True
+    assert report["stage2"]["economic_verdict"] == "pass"
+    assert report["stage2"]["beats_zsp_cad_after_estimated_conversion"] is True
