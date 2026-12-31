@@ -88,8 +88,8 @@ else
 
   log "stopping app timers/services (Gateway and Xvfb stay running)"
   sudo systemctl stop \
-    live-worker.timer picker-rank.timer picker-summary.timer gateway-health.timer \
-    live-worker.service picker-rank.service picker-summary.service streamlit-dashboard.service \
+    live-worker.timer picker-rank.timer picker-summary.timer picker-artifact-retention.timer gateway-health.timer \
+    live-worker.service picker-rank.service picker-summary.service picker-artifact-retention.service streamlit-dashboard.service \
     2>/dev/null || true
 
   git checkout --detach "$TARGET_SHA"
@@ -144,6 +144,8 @@ units=(
   picker-rank.timer
   picker-summary.service
   picker-summary.timer
+  picker-artifact-retention.service
+  picker-artifact-retention.timer
   streamlit-dashboard.service
 )
 for unit in "${units[@]}"; do
@@ -158,7 +160,7 @@ sudo install -m 0755 \
 sudo systemctl daemon-reload
 sudo systemctl enable \
   xvfb.service ibgateway.service ibgateway-api-firewall.service streamlit-dashboard.service \
-  gateway-health.timer live-worker.timer picker-rank.timer picker-summary.timer >/dev/null
+  gateway-health.timer live-worker.timer picker-rank.timer picker-summary.timer picker-artifact-retention.timer >/dev/null
 
 log "checking LF line endings in deployment shell/unit files"
 if grep -q $'\r' "$APP_ROOT"/deploy/ibgateway/*.sh "$APP_ROOT"/deploy/ibgateway/*.service "$APP_ROOT"/deploy/ibgateway/*.timer; then
@@ -174,7 +176,7 @@ export BOT_STATE_ROOT=$STATE_ROOT
 
 log "starting dashboard and timers"
 sudo systemctl start streamlit-dashboard.service
-sudo systemctl start live-worker.timer picker-rank.timer picker-summary.timer gateway-health.timer
+sudo systemctl start live-worker.timer picker-rank.timer picker-summary.timer picker-artifact-retention.timer gateway-health.timer
 
 log "validating services"
 systemctl is-active --quiet xvfb.service || fail "xvfb.service is not active"
@@ -184,6 +186,7 @@ systemctl is-active --quiet streamlit-dashboard.service || fail "streamlit-dashb
 systemctl is-active --quiet live-worker.timer || fail "live-worker.timer is not active"
 systemctl is-active --quiet picker-rank.timer || fail "picker-rank.timer is not active"
 systemctl is-active --quiet picker-summary.timer || fail "picker-summary.timer is not active"
+systemctl is-active --quiet picker-artifact-retention.timer || fail "picker-artifact-retention.timer is not active"
 systemctl is-active --quiet gateway-health.timer || fail "gateway-health.timer is not active"
 ss -ltn | grep -q ':4002' || fail "Gateway API port 4002 is not listening"
 

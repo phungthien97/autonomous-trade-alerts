@@ -45,6 +45,23 @@ If omitted, `git-ref` defaults to `origin/main`. The script resolves the ref to 
 
 The script intentionally does **not** reinstall IB Gateway/IBC, edit IBC credentials, or restart the Gateway. Those are host-level operations.
 
+## Picker artifact retention
+
+`picker-artifact-retention.timer` runs weekly on Monday at 18:00 America/New_York, after the picker retry window and regular market close. The service executes `scripts/report_picker_artifact_retention.py --all-accounts --execute` against the Paper state root.
+
+The retention tool protects the latest report plus any report referenced by active, pending, or last-rank state. It writes byte-exact compressed detail archives before compacting legacy reports, compresses compact summaries outside the newest 13 operational reports, prunes full detail after 730 days, and prunes compact archives after 1825 days. Each run writes an aggregate report under `/var/lib/autonomous-trade-alerts/paper/picker_artifact_reports/item16/all-accounts/`.
+
+Manual review remains dry-run first:
+
+```bash
+cd /opt/autonomous-trade-alerts
+/opt/autonomous-trade-alerts-venv/bin/python scripts/report_picker_artifact_retention.py \
+  --state-root /var/lib/autonomous-trade-alerts/paper \
+  --account-id DUR235447
+```
+
+Do not run manual `--execute` while the weekly retention service is running.
+
 ## Rollback
 
 For normal application rollback, deploy a previous **post-migration** commit explicitly:
@@ -74,7 +91,7 @@ Useful checks:
 ```bash
 bash /opt/autonomous-trade-alerts/deploy/ibgateway/status.sh
 cd /opt/autonomous-trade-alerts && git status --porcelain
-systemctl list-timers live-worker.timer picker-rank.timer picker-summary.timer gateway-health.timer --no-pager
+systemctl list-timers live-worker.timer picker-rank.timer picker-summary.timer picker-artifact-retention.timer gateway-health.timer --no-pager
 journalctl -u live-worker.service -n 80 --no-pager
 ```
 

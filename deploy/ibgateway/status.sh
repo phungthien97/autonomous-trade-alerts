@@ -17,6 +17,7 @@ printf "xvfb:               %s\n" "$(systemctl is-active xvfb 2>/dev/null || tru
 printf "ibgateway:          %s\n" "$(systemctl is-active ibgateway 2>/dev/null || true)"
 printf "live-worker.timer:  %s\n" "$(systemctl is-active live-worker.timer 2>/dev/null || true)"
 printf "picker-rank.timer:  %s\n" "$(systemctl is-active picker-rank.timer 2>/dev/null || true)"
+printf "picker-retention:   %s\n" "$(systemctl is-active picker-artifact-retention.timer 2>/dev/null || true)"
 printf "gateway-health:     %s\n" "$(systemctl is-active gateway-health.timer 2>/dev/null || true)"
 printf "dashboard:          %s\n" "$(systemctl is-active streamlit-dashboard.service 2>/dev/null || true)"
 if ss -ltn 2>/dev/null | grep -q ':4002'; then

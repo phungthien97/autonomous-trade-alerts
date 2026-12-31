@@ -6,6 +6,6 @@ Only reusable operational scripts belong in this directory. Dated incident probe
 - `repair_first_entry_state.py`: repairs missing first-entry state from audit fills. Dry-run is the default; use `--apply` only after reviewing the proposed changes.
 - `report_item7_baseline.py`: writes the consolidated measured-baseline review report for item 7.
 - `reset_item7_baseline.py`: controlled operational reset used to initialize the item-7 baseline; use only through an approved maintenance procedure.
-- `report_picker_artifact_retention.py`: reports picker ranking-artifact retention actions. Dry-run is the default; use `--execute` only after reviewing the plan and approving artifact migration/compression/pruning.
+- `report_picker_artifact_retention.py`: reports picker ranking-artifact retention actions for one account or all configured accounts. Dry-run is the default; use `--execute` only through the approved weekly automation or after reviewing the plan and approving artifact migration/compression/pruning.
 
 Do not run operational scripts against a live deployment unless the release checklist explicitly calls for it.

@@ -1,8 +1,11 @@
 import gzip
 import json
+import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from app.accounts import AccountRegistry, BotAccount
 from app.picker.artifact_retention import (
     COMPACT_FORMAT,
     compact_gzip_path_for,
@@ -162,3 +165,44 @@ def test_compact_report_without_detail_is_reported_as_error(tmp_path: Path) -> N
     )
     assert result["status"] == "error"
     assert result["errors"][0]["error"] == "compact_report_missing_detail_archive"
+
+
+def test_cli_all_accounts_execute_writes_aggregate_report(tmp_path: Path) -> None:
+    AccountRegistry(tmp_path / "bot_accounts.json").save({
+        "A1": BotAccount("A1", "Paper", 1000, "automatic", "ready"),
+    })
+    picker = tmp_path / "accounts" / "A1" / "picker"
+    runs = picker / "ranking_runs"
+    runs.mkdir(parents=True)
+    run_id = "20261226_054501"
+    (picker / "active_selection.json").write_text(json.dumps({"run_id": run_id}), encoding="utf-8")
+    original = (json.dumps(_payload(run_id), indent=2) + "\n").encode("utf-8")
+    report_path = runs / f"{run_id}.json"
+    report_path.write_bytes(original)
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "report_picker_artifact_retention.py"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--state-root",
+            str(tmp_path),
+            "--all-accounts",
+            "--execute",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.returncode == 0, completed.stderr + completed.stdout
+    assert "account=A1" in completed.stdout
+    aggregate_path = tmp_path / "picker_artifact_reports" / "item16" / "all-accounts" / "latest.json"
+    aggregate = json.loads(aggregate_path.read_text(encoding="utf-8"))
+    assert aggregate["status"] == "ok"
+    assert aggregate["execute"] is True
+    assert aggregate["account_count"] == 1
+    account_report = aggregate["accounts"]["A1"]
+    assert account_report["summary"]["actions_by_type"]["migrate_legacy_report"] == 1
+    assert gzip.decompress((runs / f"{run_id}.detail.json.gz").read_bytes()) == original
+    assert json.loads(report_path.read_text(encoding="utf-8"))["artifact_format"] == COMPACT_FORMAT

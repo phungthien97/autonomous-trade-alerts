@@ -11,6 +11,8 @@ def test_gateway_templates_exist() -> None:
         "live-worker.service",
         "live-worker.timer",
         "live-audit.logrotate",
+        "picker-artifact-retention.service",
+        "picker-artifact-retention.timer",
         "deploy_paper.sh",
         "migrate_paper_layout.sh",
     ):
@@ -18,7 +20,7 @@ def test_gateway_templates_exist() -> None:
 
 
 def test_paper_units_use_split_layout() -> None:
-    for name in ("live-worker.service", "picker-rank.service", "picker-summary.service", "streamlit-dashboard.service"):
+    for name in ("live-worker.service", "picker-rank.service", "picker-summary.service", "picker-artifact-retention.service", "streamlit-dashboard.service"):
         text = (DEPLOY / name).read_text(encoding="utf-8")
         assert "EnvironmentFile=-/etc/autonomous-trade-alerts/paper.env" in text
         assert "Environment=BOT_STATE_ROOT=/var/lib/autonomous-trade-alerts/paper" in text
@@ -44,6 +46,18 @@ def test_monday_summary_has_only_the_nine_am_attempt() -> None:
     timer = (DEPLOY / "picker-summary.timer").read_text(encoding="utf-8")
     schedules = [line for line in timer.splitlines() if line.startswith("OnCalendar=")]
     assert schedules == ["OnCalendar=Mon *-*-* 09:00:00 America/New_York"]
+
+
+def test_picker_artifact_retention_timer_is_weekly_after_picker_cutoff() -> None:
+    timer = (DEPLOY / "picker-artifact-retention.timer").read_text(encoding="utf-8")
+    assert "OnCalendar=Mon *-*-* 18:00:00 America/New_York" in timer
+    assert "Persistent=true" in timer
+    service = (DEPLOY / "picker-artifact-retention.service").read_text(encoding="utf-8")
+    assert "--all-accounts --execute" in service
+    assert "TimeoutStartSec=15min" in service
+    deploy = (DEPLOY / "deploy_paper.sh").read_text(encoding="utf-8")
+    assert "picker-artifact-retention.service" in deploy
+    assert "picker-artifact-retention.timer" in deploy
 
 
 def test_deployment_record_writer(tmp_path) -> None:

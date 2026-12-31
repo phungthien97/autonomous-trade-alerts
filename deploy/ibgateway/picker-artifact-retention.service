@@ -1,0 +1,14 @@
+[Unit]
+Description=Compress and prune picker ranking artifacts
+After=network.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/opt/autonomous-trade-alerts
+EnvironmentFile=-/etc/autonomous-trade-alerts/paper.env
+Environment=BOT_DEPLOYMENT=paper
+Environment=BOT_STATE_ROOT=/var/lib/autonomous-trade-alerts/paper
+# Initial migration of large artifacts can be CPU-bound; normal weekly runs are short.
+TimeoutStartSec=15min
+ExecStart=/opt/autonomous-trade-alerts-venv/bin/python scripts/report_picker_artifact_retention.py --state-root /var/lib/autonomous-trade-alerts/paper --all-accounts --execute

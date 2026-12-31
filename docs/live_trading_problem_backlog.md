@@ -45,7 +45,7 @@ Priority meanings:
 | 13 | P2 | Open | Audit/event noise and misleading semantics | Capital-plan rows are clearer now, but noise/coalescing/causality remain open. |
 | 14 | P2 | Open | IBC auto-accepts incoming API dialogs | Optional hardening; needs approved Gateway restart. |
 | 15 | P3 | Done | CRLF deployment scripts | LF is enforced and Linux deployment/status/health tooling is validated. |
-| 16 | P3 | Open | Large picker artifacts/no retention control | Not yet fixed. |
+| 16 | P3 | Done | Large picker artifacts/no retention control | Compact/detail artifact split, verified VPS migration, and weekly automated retention are implemented. |
 
 Keep this table synchronized whenever a numbered item changes state.
 
@@ -1284,7 +1284,7 @@ Keep this table synchronized whenever a numbered item changes state.
 
 ---
 
-- [ ] **16. P3 — Picker ranking artifacts are very large and retention is uncontrolled**
+- [x] **16. P3 — Picker ranking artifacts are very large and retention is uncontrolled**
 
   **Problem statement.** Weekly picker ranking files are now tens of megabytes
   each. Retention/pruning is not obvious.
@@ -1305,7 +1305,7 @@ Keep this table synchronized whenever a numbered item changes state.
   - Define retention and pruning policy.
   - Keep enough detail for audit while avoiding unbounded growth.
 
-  **Prepared retention design - 2026-12-31.**
+  **Resolution - 2026-12-31.**
 
   - New ranking runs write two artifacts: a compact operational
     `<run_id>.json` summary and a byte-exact gzip full-detail archive
@@ -1314,18 +1314,24 @@ Keep this table synchronized whenever a numbered item changes state.
     fees/slippage, round-trip counts, skip reasons, selected rows, and ranking
     metadata. It omits only verbose list-valued simulated `orders` and
     `reasons`; those remain in the compressed full-detail archive.
-  - Migration of legacy full JSON reports is dry-run first. Execution writes
-    and verifies the gzip detail archive against the exact original bytes
-    before replacing the operational JSON with the compact summary.
-  - Proposed retention: keep the newest 13 compact reports uncompressed for
+  - Migration of legacy full JSON reports was dry-run reviewed and then
+    explicitly executed. Execution writes and verifies the gzip detail archive
+    against the exact original bytes before replacing the operational JSON
+    with the compact summary.
+  - The VPS migration completed 9/9 reports with 9/9 detail hashes verified
+    and reduced `ranking_runs` from 263,812,608 bytes to 24,194,498 bytes.
+    A post-migration dry-run reported zero planned actions and zero errors.
+  - Retention policy: keep the newest 13 compact reports uncompressed for
     operator use; compress older compact summaries as `<run_id>.json.gz`;
     retain full detail archives for 730 days and compact archives for 1825
     days. Never prune artifacts referenced by the active or pending selection,
     and never prune the latest report.
-  - `scripts/report_picker_artifact_retention.py` reports the plan by default
-    and requires explicit `--execute` before mutating artifacts. VPS migration,
-    compression, or pruning requires separate operator approval after reviewing
-    the dry-run report.
+  - `picker-artifact-retention.timer` automates the policy weekly on Monday at
+    18:00 America/New_York using `--all-accounts --execute`; it writes
+    aggregate reports under `picker_artifact_reports/item16/all-accounts/`.
+  - Manual use of `scripts/report_picker_artifact_retention.py` remains
+    dry-run by default and requires explicit `--execute` before mutating
+    artifacts.
 
   **Acceptance criteria.**
 
