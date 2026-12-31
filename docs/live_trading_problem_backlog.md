@@ -36,7 +36,7 @@ Priority meanings:
 | 4 | P1 | In progress | Allocation first-entry vs top-up bounce logic | Live first-entry path verified; a real top-up deficit has not yet occurred for final validation. |
 | 5 | P1 | Done | Capital-plan order counting/cap semantics | Live allocation orders now share the daily counter/cap. |
 | 6 | P1 | Done | Remote deployment not reproducible from git | Split source/state/secrets layout deployed from clean git; exact-commit rollback tested. |
-| 7 | P1 | In progress | Strategy economics/whipsaw losses | Controlled $10k whole-share Paper baseline is armed; forward validation and operator review are pending. |
+| 7 | P1 | In progress | Strategy economics/whipsaw losses | Controlled $10k whole-share Paper baseline is active; forward validation and operator review are pending. |
 | 8 | P1 | Done | Dollar targets conflict with share targets | Fixed-share 800k CAD Paper allocation completed with aligned targets. |
 | 9 | P1 | Done | Mixed allocation price-source freshness | Confirmed hourly/minute oracles are separated; Paper delayed minute data is explicit and slippage is excluded. |
 | 10 | P2 | Done | Bounce gate before zero-quantity completion | Fixed, deployed, verified, and closed. |
