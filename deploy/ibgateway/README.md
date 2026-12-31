@@ -144,6 +144,32 @@ systemctl is-active ibgateway-api-firewall.service
 
 From outside the VPS, a TCP connection to the public IP on port 4002 should time out. On the VPS, `127.0.0.1:4002` must still connect. A future Live Gateway API port must receive the same treatment before real-money use.
 
+## IBC incoming-API hardening
+
+The required application-level posture is `AcceptIncomingConnectionAction=reject` in `/home/ubuntu/ibc/config.ini` with explicit Gateway trusted API IPs in `/home/ubuntu/Jts/jts.ini`. The worker needs only `127.0.0.1`. No Tailscale client IP is currently trusted intentionally; direct API access from Tailscale devices is not part of the dashboard or worker design. If that ever changes, add the exact client IP explicitly and document why it is needed.
+
+Normal application deployment does not mutate these files or restart Gateway. Review the posture without changing anything with:
+
+```bash
+bash /opt/autonomous-trade-alerts/deploy/ibgateway/apply_ibc_incoming_api_hardening.sh report
+```
+
+To stage the configuration change without restarting Gateway:
+
+```bash
+bash /opt/autonomous-trade-alerts/deploy/ibgateway/apply_ibc_incoming_api_hardening.sh execute
+```
+
+The staged change does not affect the already-running Gateway. Apply it only in an approved maintenance window outside regular market hours:
+
+```bash
+CONFIRM_GATEWAY_RESTART=YES bash /opt/autonomous-trade-alerts/deploy/ibgateway/apply_ibc_incoming_api_hardening.sh restart-verify
+```
+
+`restart-verify` writes a temporary worker pause file, stops `live-worker.timer`, applies the config, restarts `ibgateway.service`, waits for port 4002, requires the config to remain hardened, performs a real localhost API probe, and then attempts an API connection to the VPS Tailscale IP. Because the Tailscale IP is not in `TrustedIPs`, that non-local probe must be rejected. The worker timer is resumed only if all checks pass. If verification fails, the pause file and stopped worker are intentionally left in place for manual inspection. Reports are written under `/var/lib/autonomous-trade-alerts/paper/ibc_hardening_reports/`.
+
+If there is intentionally no local non-loopback probe path, `SKIP_UNTRUSTED_PROBE=YES` may be set only when an equivalent external negative test is performed and recorded. Do not use that bypass merely because the negative probe is inconvenient.
+
 ## Gateway and IBC host boundary
 
 The currently documented host baseline is Ubuntu 24.04, Python 3.12, OpenJDK 17, and IBC 3.24.2. IB Gateway/IBC installation and credential recovery remain host-level procedures. `install_gateway_ibc.sh` is bootstrap material, not part of the normal application deployment path, and it downloads upstream artifacts rather than providing a fully pinned host image.

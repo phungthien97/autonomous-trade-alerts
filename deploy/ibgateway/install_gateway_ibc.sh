@@ -40,4 +40,27 @@ if [[ ! -f "$HOME/ibc/config.ini" ]]; then
   fi
 fi
 
+# New host builds must not inherit IBC's unsafe incoming-dialog auto-acceptance.
+if [[ -f "$HOME/ibc/config.ini" ]]; then
+  python3 - "$HOME/ibc/config.ini" <<'PYCFG'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+replacement = "AcceptIncomingConnectionAction=reject"
+lines = path.read_text(encoding="utf-8").splitlines()
+out = []
+found = False
+for line in lines:
+    if line.startswith("AcceptIncomingConnectionAction="):
+        out.append(replacement)
+        found = True
+    else:
+        out.append(line)
+if not found:
+    out.append(replacement)
+path.write_text("\n".join(out) + "\n", encoding="utf-8")
+path.chmod(0o600)
+PYCFG
+fi
+
 echo DONE

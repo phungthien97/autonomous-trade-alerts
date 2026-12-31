@@ -13,6 +13,7 @@ def test_gateway_templates_exist() -> None:
         "live-audit.logrotate",
         "picker-artifact-retention.service",
         "picker-artifact-retention.timer",
+        "apply_ibc_incoming_api_hardening.sh",
         "deploy_paper.sh",
         "migrate_paper_layout.sh",
     ):
@@ -81,3 +82,22 @@ def test_picker_rate_limit_leaves_room_for_timer_starts() -> None:
     unit = (DEPLOY / "picker-rank.service").read_text(encoding="utf-8")
     assert "StartLimitIntervalSec=30min" in unit
     assert "StartLimitBurst=5" in unit
+
+
+def test_ibc_incoming_api_hardening_is_reject_and_requires_confirmation() -> None:
+    legacy = (DEPLOY / "harden_autorestart.sh").read_text(encoding="utf-8")
+    assert 'lines.append("AcceptIncomingConnectionAction=reject")' in legacy
+    assert 'lines.append("AcceptIncomingConnectionAction=accept")' not in legacy
+
+    bootstrap = (DEPLOY / "install_gateway_ibc.sh").read_text(encoding="utf-8")
+    assert 'replacement = "AcceptIncomingConnectionAction=reject"' in bootstrap
+
+    apply_script = (DEPLOY / "apply_ibc_incoming_api_hardening.sh").read_text(encoding="utf-8")
+    assert "CONFIRM_GATEWAY_RESTART=YES" in apply_script
+    assert "restart-verify" in apply_script
+    assert "--probe-untrusted-host" in apply_script
+    assert "live-worker.pause" in apply_script
+
+    status = (DEPLOY / "status.sh").read_text(encoding="utf-8")
+    assert "IBC dialog action:" in status
+    assert "Gateway TrustedIPs:" in status

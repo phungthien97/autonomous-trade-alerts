@@ -43,7 +43,7 @@ Priority meanings:
 | 11 | P2 | Done | Picker may select negative-edge names | Edge is confirmed diagnostic-only; reporting now labels the policy and cost evidence. |
 | 12 | P2 | Done | Misleading currency/equity labels | Native/USD state semantics, dashboard reconciliation, and legacy equity artifact annotations are deployed. |
 | 13 | P2 | Open | Audit/event noise and misleading semantics | Capital-plan rows are clearer now, but noise/coalescing/causality remain open. |
-| 14 | P2 | Open | IBC auto-accepts incoming API dialogs | Optional hardening; needs approved Gateway restart. |
+| 14 | P2 | Open | IBC auto-accepts incoming API dialogs | Hardening automation/runbook prepared; approved after-close Gateway restart and verification are pending. |
 | 15 | P3 | Done | CRLF deployment scripts | LF is enforced and Linux deployment/status/health tooling is validated. |
 | 16 | P3 | Done | Large picker artifacts/no retention control | Compact/detail artifact split, verified VPS migration, and weekly automated retention are implemented. |
 
@@ -1224,6 +1224,29 @@ Keep this table synchronized whenever a numbered item changes state.
     all unknown clients.
   - Add the setting to the hardening script/configuration so it persists across
     host rebuilds.
+
+  **Preparation — 2026-12-31.**
+
+  - Added a testable inspection/mutation tool,
+    `scripts/report_ibc_api_hardening.py`, backed by `app/ibc_hardening.py`.
+    It reports only non-secret security settings, is dry-run by default, and
+    preserves intentional extra trusted IPs rather than silently removing them.
+  - Added `deploy/ibgateway/apply_ibc_incoming_api_hardening.sh` with separate
+    `report`, `execute`, and explicitly confirmed `restart-verify` modes. The
+    restart mode pauses the worker, restarts Gateway only after
+    `CONFIRM_GATEWAY_RESTART=YES`, verifies localhost API connectivity, and
+    negative-probes the VPS Tailscale IP as an untrusted source.
+  - Updated the legacy host-hardening script and Gateway/IBC bootstrap script so
+    future use writes `AcceptIncomingConnectionAction=reject` instead of
+    re-enabling auto-accept.
+  - The operator status board now displays the IBC dialog action and Gateway
+    trusted-IP setting without printing credentials.
+  - The deployment runbook documents that no Tailscale API client IP is
+    intentionally trusted today; direct worker/dashboard access does not need
+    one. Any future exception must be exact-IP and explicitly documented.
+  - Runtime application is still pending deliberately: the VPS remained on the
+    pre-existing setting during preparation because activation requires an
+    approved after-close Gateway restart.
 
   **Acceptance criteria.**
 

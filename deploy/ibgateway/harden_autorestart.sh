@@ -25,7 +25,7 @@ for line in path.read_text().splitlines():
     elif line.startswith("ExistingSessionDetectedAction="):
         lines.append("ExistingSessionDetectedAction=primary")
     elif line.startswith("AcceptIncomingConnectionAction="):
-        lines.append("AcceptIncomingConnectionAction=accept")
+        lines.append("AcceptIncomingConnectionAction=reject")
     elif line.startswith("OverrideTwsApiPort="):
         lines.append("OverrideTwsApiPort=4002")
     elif line.startswith("ReadOnlyApi="):

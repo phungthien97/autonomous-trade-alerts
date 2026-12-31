@@ -25,6 +25,10 @@ if ss -ltn 2>/dev/null | grep -q ':4002'; then
 else
   echo "API port 4002:      DOWN"
 fi
+ibc_action=$(awk -F= '/^AcceptIncomingConnectionAction=/{print $2; exit}' /home/ubuntu/ibc/config.ini 2>/dev/null || true)
+trusted_ips=$(awk -F= '/^TrustedIPs=/{print $2; exit}' /home/ubuntu/Jts/jts.ini 2>/dev/null || true)
+printf "IBC dialog action:  %s\n" "${ibc_action:-missing}"
+printf "Gateway TrustedIPs: %s\n" "${trusted_ips:-missing}"
 echo
 echo "-- Deployment --"
 python3 - "$APP" "$STATE_ROOT" <<'PY'
