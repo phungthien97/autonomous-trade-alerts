@@ -838,18 +838,35 @@ def _fmt_trigger_pct(value: Any) -> str:
         return "—"
 
 
+def _parse_display_instant(iso: str | None) -> datetime | None:
+    if not iso:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=ZoneInfo("UTC"))
+    return moment.astimezone(_ET)
+
+
 def _fmt_eastern(iso: str | None) -> str:
     if not iso:
         return "—"
-    try:
-        raw = str(iso).replace("Z", "+00:00")
-        moment = datetime.fromisoformat(raw)
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=ZoneInfo("UTC"))
-        local = moment.astimezone(_ET)
-        return local.strftime("%a %b %d · %I:%M %p %Z").replace(" 0", " ")
-    except ValueError:
+    local = _parse_display_instant(iso)
+    if local is None:
         return str(iso)
+    return local.strftime("%a %b %d · %I:%M %p %Z").replace(" 0", " ")
+
+
+def _fmt_eastern_exact(iso: str | None) -> str:
+    """Precise dashboard instant in US market-local time; state remains UTC internally."""
+    if not iso:
+        return "—"
+    local = _parse_display_instant(iso)
+    if local is None:
+        return str(iso)
+    return local.strftime("%Y-%m-%d %I:%M:%S %p %Z")
 
 
 def _tab_chrome(st: Any, caption: str, *, refresh_key: str) -> bool:
@@ -1370,7 +1387,7 @@ def _price_source_label(
     elif allocation_delay_class == "realtime_like":
         label += " - allocation minute bars near real-time" + age_text
     if allocation_price_bar:
-        label += f" - allocation snapshot {allocation_price_bar}"
+        label += f" - allocation snapshot {_fmt_eastern(allocation_price_bar)}"
     return label
 
 
@@ -2432,7 +2449,7 @@ def _render_trading_budget_section(
                     snapshot = result.get("price_snapshot") or {}
                     st.caption(
                         f"Total notional ≈ {_show(notion)} (bot book only) - "
-                        f"price snapshot {snapshot.get('common_bar_start_at') or '-'} - "
+                        f"price snapshot {_fmt_eastern_exact(snapshot.get('common_bar_start_at'))} - "
                         f"{str(snapshot.get('data_delay_class') or 'unknown').replace('_', ' ')}"
                     )
         if r2.button(
@@ -2792,7 +2809,7 @@ def render_live_tab(
             m2.metric("Estimated cost at creation", f"${float(target_set.get('estimated_cost_usd') or 0):,.2f}")
             m3.metric("Unallocated estimate", f"${float(target_set.get('estimated_unallocated_usd') or 0):,.2f}")
             st.caption(
-                f"Created {target_set.get('created_at_utc') or '—'} · source {target_set.get('source') or '—'} · "
+                f"Created {_fmt_eastern_exact(target_set.get('created_at_utc'))} · source {target_set.get('source') or '—'} · "
                 f"target set {str(target_set.get('target_set_id') or '—')[:12]}"
             )
             price_snapshot = target_set.get("price_snapshot")
@@ -2801,8 +2818,8 @@ def render_live_tab(
                 st.caption(
                     "Decision price snapshot: "
                     f"{price_snapshot.get('source') or 'unknown'} - "
-                    f"bar {price_snapshot.get('common_bar_start_at') or '-'} - "
-                    f"captured {price_snapshot.get('captured_at_utc') or '-'} - "
+                    f"bar {_fmt_eastern_exact(price_snapshot.get('common_bar_start_at'))} - "
+                    f"captured {_fmt_eastern_exact(price_snapshot.get('captured_at_utc'))} - "
                     f"{delay_class} - confirmation {price_snapshot.get('confirmation_method') or '-'}"
                 )
             target_rows = []
@@ -2818,7 +2835,7 @@ def render_live_tab(
                         "Reference price": meta.get("reference_price"),
                         "Estimated cost": meta.get("estimated_cost_usd"),
                         "Price source": meta.get("price_source") or "—",
-                        "Price bar": meta.get("price_bar_timestamp") or "—",
+                        "Price bar (Eastern)": _fmt_eastern_exact(meta.get("price_bar_timestamp")),
                     }
                 )
             if target_rows:

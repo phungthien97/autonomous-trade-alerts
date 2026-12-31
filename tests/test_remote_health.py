@@ -65,3 +65,28 @@ def test_health_strip_carries_delayed_allocation_price_label_data() -> None:
     assert strip["allocation_price_status"] == "available"
     assert strip["allocation_price_bar"] == "2026-10-17T19:43:00+00:00"
     assert strip["allocation_price_age_seconds"] is None
+
+
+def test_dashboard_instant_display_uses_eastern_time() -> None:
+    from app.remote.ui import _fmt_eastern, _fmt_eastern_exact
+
+    assert _fmt_eastern_exact("2026-12-31T14:59:00+00:00") == "2026-12-31 09:59:00 AM EST"
+    assert _fmt_eastern_exact("2026-07-01T14:59:00+00:00") == "2026-07-01 10:59:00 AM EDT"
+    compact = _fmt_eastern("2026-12-31T14:59:00+00:00")
+    assert "9:59 AM EST" in compact
+    assert "+00:00" not in compact
+
+
+def test_allocation_price_label_displays_snapshot_in_eastern_time() -> None:
+    from app.remote.ui import _price_source_label
+
+    label = _price_source_label(
+        "ibkr_rth_hourly",
+        allocation_delay_class="delayed_accepted",
+        allocation_price_status="available",
+        allocation_price_bar="2026-12-31T14:59:00+00:00",
+    )
+
+    assert label is not None
+    assert "9:59 AM EST" in label
+    assert "+00:00" not in label
