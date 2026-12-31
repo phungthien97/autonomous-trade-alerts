@@ -36,12 +36,12 @@ Priority meanings:
 | 4 | P1 | In progress | Allocation first-entry vs top-up bounce logic | Live first-entry path verified; a real top-up deficit has not yet occurred for final validation. |
 | 5 | P1 | Done | Capital-plan order counting/cap semantics | Live allocation orders now share the daily counter/cap. |
 | 6 | P1 | Done | Remote deployment not reproducible from git | Split source/state/secrets layout deployed from clean git; exact-commit rollback tested. |
-| 7 | P1 | Open | Strategy economics/whipsaw losses | Requires separate economic validation before real money. |
+| 7 | P1 | In progress | Strategy economics/whipsaw losses | Controlled $10k whole-share Paper baseline is armed; forward validation and operator review are pending. |
 | 8 | P1 | Done | Dollar targets conflict with share targets | Fixed-share 800k CAD Paper allocation completed with aligned targets. |
 | 9 | P1 | Done | Mixed allocation price-source freshness | Confirmed hourly/minute oracles are separated; Paper delayed minute data is explicit and slippage is excluded. |
 | 10 | P2 | Done | Bounce gate before zero-quantity completion | Fixed, deployed, verified, and closed. |
 | 11 | P2 | Open | Picker may select negative-edge names | Needs policy decision and backtest review. |
-| 12 | P2 | Open | Misleading currency/equity labels | Not yet fixed. |
+| 12 | P2 | Done | Misleading currency/equity labels | Native/USD state semantics, dashboard reconciliation, and legacy equity artifact annotations are deployed. |
 | 13 | P2 | Open | Audit/event noise and misleading semantics | Capital-plan rows are clearer now, but noise/coalescing/causality remain open. |
 | 14 | P2 | Open | IBC auto-accepts incoming API dialogs | Optional hardening; needs approved Gateway restart. |
 | 15 | P3 | Done | CRLF deployment scripts | LF is enforced and Linux deployment/status/health tooling is validated. |
@@ -1044,7 +1044,7 @@ Keep this table synchronized whenever a numbered item changes state.
 
 ---
 
-- [ ] **12. P2 — Currency labels and legacy equity artifacts are misleading**
+- [x] **12. P2 — Currency labels and legacy equity artifacts are misleading**
 
   **Problem statement.** Several fields use `_usd` names even when they contain
   native account-currency amounts, often CAD. Separately, legacy `equity.csv`
@@ -1075,6 +1075,29 @@ Keep this table synchronized whenever a numbered item changes state.
   - A sample CAD-account reconciliation can be followed without insider
     knowledge.
   - Tests cover CAD base currency conversion and display semantics.
+
+  **Resolution - 2026-12-31.**
+
+  - Explicit native-currency aliases are now written and exposed alongside the
+    backward-compatible legacy fields: `cash_native`,
+    `available_funds_native`, `spendable_native`, `broker_equity_native`,
+    `gross_position_value_native`, and `accrued_cash_native`.
+  - Live state and dashboard status include machine-readable
+    `currency_field_semantics` identifying true USD fields, native account
+    fields, legacy `_usd` fields that actually contain native account-currency
+    amounts, and the differing meanings of `account_nav.csv` and `equity.csv`.
+  - The dashboard uses the explicit native fields for broker account values
+    and shows the reconciliation `Account total ≈ Cash + In stocks + Accrued
+    interest`, labelled with both native and display currencies. Wallet fields
+    remain explicitly stored in USD for US-share sizing.
+  - Legacy `equity.csv` is annotated as a per-sleeve diagnostic artifact, not
+    account NAV, including in the daily summary text. `account_nav.csv`
+    remains the account-level native-currency equity series.
+  - Deployed commit `ec949f1`; local and VPS suites passed 553 tests. A
+    deployed CAD-account status readback separated native CAD broker values
+    from converted USD sizing, for example `cash_native`/legacy cash
+    413,200.10 CAD, `broker_equity_native` 898,488.24 CAD, and
+    `spendable_usd` 286,499.29 USD at that pre-reset inspection time.
 
 ---
 
