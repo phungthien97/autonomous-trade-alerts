@@ -52,7 +52,7 @@ Priority meanings:
 | 20 | P1 | Open | New-account budget can seed to full account cash | Registry budget is not written to live config; a missing live budget auto-seeds from full spendable cash. |
 | 21 | P1 | Open | Paper/live account-type validation is incomplete | Mode/port/env separation exists, but the connected account type is not validated before order submission. |
 | 22 | P1 | Open | Safety-critical file writes are not uniformly atomic | Worker state, config, risk, cooldown, and audit-prune writes still have direct-write/truncation risk. |
-| 23 | P1 | Open | Manual/maintenance actions can race in-flight orders | Manual controls do not prove broker orders are drained; the item-14 wrapper currently stops only the worker timer. |
+| 23 | P1 | Open | Manual/maintenance actions can race in-flight orders | Item-14 wrapper preflight hardening is implemented locally; broader manual-control drain/locking remains open. |
 | 24 | P2 | Open | Worker/picker services lack finite execution timeouts | A hung oneshot can suppress future timer activations indefinitely. |
 | 25 | P2 | Open | Alert cooldowns are mis-scoped and written before send success | Failed emails can be suppressed for six hours; the legacy cross-account cooldown path is still active. |
 | 26 | P1 | Open | Host/dashboard hardening is not live-money ready | SSH password auth, inactive fail2ban, passwordless sudo, and no app-level dashboard authentication remain. |
@@ -112,16 +112,17 @@ at the time of execution.
 
 ### Timing constraints
 
-**Important amendment from the deep audit.** Do not execute the item-14
-`restart-verify` wrapper in its current form until item 23 is addressed. The
-wrapper stops `live-worker.timer` but not an already-running
-`live-worker.service`, and it does not create timestamped backups of the IBC or
-Gateway configuration files before mutation. Separately, item 18 means parked
-orders must not execute through the old production queue-flush path. The
-conservative item-18 expiry fix has now been deployed in commit `7b599fa`,
+**Important amendment from the deep audit.** Do not execute the currently
+deployed item-14 `restart-verify` wrapper until the local item-23 preflight
+correction is deployed. The originally prepared wrapper stops `live-worker.timer`
+but not an already-running `live-worker.service`, and it does not create
+timestamped backups of the IBC or Gateway configuration files before mutation.
+A corrected wrapper is implemented locally with natural worker-idle waiting,
+open-order preflight, and backups, but it is not yet on the VPS. Separately,
+the conservative item-18 expiry fix has now been deployed in commit `7b599fa`,
 and the first post-deploy worker cycle succeeded. The next regular-session
 open still needs explicit inspection because no natural parked row had expired
-in production yet. This deployment does not correct the item-14 wrapper gaps.
+in production yet.
 
 - Start only after the regular market close at 16:00 America/New_York.
 - The configured Gateway auto-restart window is around 23:45 UTC (18:45 EST).
@@ -1563,13 +1564,14 @@ grouping/causality/outage presentation without disrupting the baseline.
 
   **Deep-audit caveat — 2026-12-31.**
 
-  The preparation is promising but should not be activated exactly as written.
-  The shell wrapper stops `live-worker.timer` yet does not stop or wait for an
-  already-running `live-worker.service`, so a cycle already inside broker/order
-  logic can continue into the Gateway restart window. It also mutates
-  `config.ini`/`jts.ini` without first writing timestamped backup copies.
-  Correct those preflight gaps before using `restart-verify`; this is tracked
-  with the broader in-flight-order maintenance problem in item 23.
+  The originally prepared wrapper should not be activated in its initial form.
+  It stops `live-worker.timer` yet does not stop or wait for an already-running
+  `live-worker.service`, so a cycle already inside broker/order logic can
+  continue into the Gateway restart window. It also mutates `config.ini`/`jts.ini`
+  without first writing timestamped backup copies. A narrow local correction now
+  waits for the service to finish naturally, checks all-clients open orders,
+  creates backups, and fails closed; deploy it before using `restart-verify`.
+  Broader manual-action ordering safety remains tracked in item 23.
 
   - Runtime application is still pending deliberately: preparation code is now
     deployed, but the VPS remains on the pre-existing setting because activation
@@ -1860,11 +1862,30 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 - [ ] **23. P1 — Manual and maintenance actions can race or interrupt in-flight broker orders**
 
-  **Problem statement.** Manual rebalance/reduce/full-exit flows stop the worker but do not prove broker orders are drained and stable before placing new orders. The prepared item-14 wrapper currently stops only the worker timer, not an already-running worker service.
+  **Problem statement.** Manual rebalance/reduce/full-exit flows stop the worker but do not prove broker orders are drained and stable before placing new orders. Before the local preflight correction, the prepared item-14 wrapper stopped only the worker timer, not an already-running worker service.
 
-  **Evidence.** `_pause_live_worker()` stops both timer and service, but termination can interrupt order placement/waiting and leave broker-side outcome uncertain; manual planning proceeds from positions without an explicit open-order drain/verification step. `apply_ibc_incoming_api_hardening.sh` executes `sudo systemctl stop live-worker.timer` but does not stop/wait for `live-worker.service` before restarting Gateway, and it does not create timestamped backups of `config.ini`/`jts.ini` before mutation. No current production incident from this race was found.
+  **Evidence.** `_pause_live_worker()` stops both timer and service, but termination can interrupt order placement/waiting and leave broker-side outcome uncertain; manual planning proceeds from positions without an explicit open-order drain/verification step. Before the local preflight correction, `apply_ibc_incoming_api_hardening.sh` executed `sudo systemctl stop live-worker.timer` but did not stop/wait for `live-worker.service` before restarting Gateway, and it did not create timestamped backups of `config.ini`/`jts.ini` before mutation. No current production incident from this race was found.
 
-  **Fix direction.** After stopping the worker, list/cancel/retire scoped bot open orders, verify terminal state and stable positions, then proceed. Update the item-14 wrapper to stop/wait for the service and back up configs. Consider a shared maintenance lock for dashboard, deployment, and Gateway automation.
+  **Fix direction.** After stopping the worker, list/cancel/retire scoped bot open orders, verify terminal state and stable positions, then proceed. Consider a shared maintenance lock for dashboard, deployment, and Gateway automation. The item-14 wrapper correction implemented locally is narrower: wait for the service rather than kill it, verify no open orders before restart, and back up configs before mutation.
+
+  **Implementation update — narrow item-14 preflight, local/not yet deployed.**
+
+  The hardening wrapper now stops the worker timer, waits for any active
+  `live-worker.service` cycle to finish naturally for up to `WORKER_WAIT_SECONDS`
+  (default 600), and refuses maintenance rather than killing a cycle inside
+  broker/order logic. After the service is idle, `scripts/check_ibkr_open_orders.py`
+  performs a read-only all-clients `reqAllOpenOrders` preflight and the wrapper
+  fails closed if the broker cannot be queried or any open order remains. Both
+  `execute` and `restart-verify` now create timestamped permission-restricted
+  backups of `config.ini` and `jts.ini` with SHA-256 manifests before mutation.
+  The port wait uses an exact `ss` listener filter for the configured API port
+  instead of a broad substring match. A real read-only VPS probe using
+  `reqAllOpenOrders` connected successfully and returned zero open orders during
+  implementation. Local verification: focused tests `21 passed`; full suite
+  `591 passed in 13.91s`; `bash -n` passed. This does **not** close item 23:
+  manual dashboard rebalance/reduce/full-exit flows still need their own
+  termination-during-order tests, stable-position verification, and ideally a
+  shared maintenance lock.
 
   **Acceptance criteria.** Termination-during-order tests prove manual flow refuses to continue until broker order state is known/stable; item-14 cannot restart Gateway while the worker service is active; config backups exist before every mutation.
 

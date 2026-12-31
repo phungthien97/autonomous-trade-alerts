@@ -140,3 +140,80 @@ def test_probe_api_connection_distinguishes_accept_and_reject(monkeypatch) -> No
     assert local["managed_account_count"] == 1
     assert remote["connected"] is False
     assert remote["error_type"] == "ConnectionError"
+
+
+def test_open_order_probe_reports_order_details_and_uses_all_clients(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from scripts.check_ibkr_open_orders import probe_open_orders
+
+    row = SimpleNamespace(
+        order=SimpleNamespace(orderId=123, account="DUR235447", action="BUY", totalQuantity=4),
+        contract=SimpleNamespace(symbol="AAPL"),
+        orderStatus=SimpleNamespace(remaining=4, status="Submitted"),
+    )
+    connect_kwargs = {}
+
+    class FakeIB:
+        def connect(self, host, port, clientId, timeout, readonly) -> None:
+            connect_kwargs.update({
+                "host": host,
+                "port": port,
+                "clientId": clientId,
+                "timeout": timeout,
+                "readonly": readonly,
+            })
+
+        def reqAllOpenOrders(self):
+            return [row]
+
+        def disconnect(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "ib_insync", types.SimpleNamespace(IB=FakeIB))
+    result = probe_open_orders("127.0.0.1", 4002, 1, 12)
+    assert connect_kwargs == {
+        "host": "127.0.0.1",
+        "port": 4002,
+        "clientId": 1,
+        "timeout": 12,
+        "readonly": True,
+    }
+    assert result["connected"] is True
+    assert result["open_order_count"] == 1
+    assert result["open_orders"][0]["order_id"] == "123"
+    assert result["open_orders"][0]["symbol"] == "AAPL"
+    assert result["open_orders"][0]["status"] == "Submitted"
+
+
+def test_open_order_probe_distinguishes_clean_orders_and_connection_failure(monkeypatch) -> None:
+    from scripts.check_ibkr_open_orders import probe_open_orders
+
+    class CleanIB:
+        def connect(self, *args, **kwargs) -> None:
+            pass
+
+        def reqAllOpenOrders(self):
+            return []
+
+        def disconnect(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "ib_insync", types.SimpleNamespace(IB=CleanIB))
+    clean = probe_open_orders("127.0.0.1", 4002, 1, 1)
+    assert clean["connected"] is True
+    assert clean["open_order_count"] == 0
+    assert "error_type" not in clean
+
+    class FailingIB:
+        def connect(self, *args, **kwargs) -> None:
+            raise ConnectionError("no gateway")
+
+        def disconnect(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "ib_insync", types.SimpleNamespace(IB=FailingIB))
+    failed = probe_open_orders("127.0.0.1", 4002, 1, 1)
+    assert failed["connected"] is False
+    assert failed["error_type"] == "ConnectionError"
+    assert failed["error_stage"] == "connect"

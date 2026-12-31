@@ -97,6 +97,14 @@ def test_ibc_incoming_api_hardening_is_reject_and_requires_confirmation() -> Non
     assert "restart-verify" in apply_script
     assert "--probe-untrusted-host" in apply_script
     assert "live-worker.pause" in apply_script
+    assert "wait_for_worker_idle" in apply_script
+    assert "systemctl show live-worker.service -p ActiveState" in apply_script
+    assert "scripts/check_ibkr_open_orders.py" in apply_script
+    assert "Timestamped config backup:" in apply_script
+    assert "mktemp -d" in apply_script
+    assert "sha256sum config.ini jts.ini" in apply_script
+    assert 'ss -ltnH "sport = :$API_PORT"' in apply_script
+    assert "grep -q ':4002'" not in apply_script
 
     status = (DEPLOY / "status.sh").read_text(encoding="utf-8")
     assert "IBC dialog action:" in status
