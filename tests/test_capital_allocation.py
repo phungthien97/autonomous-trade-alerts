@@ -1690,3 +1690,21 @@ def test_main_startup_janitor_runs_before_budget_or_broker_startup(tmp_path, mon
     assert any(row.get("cause") == "capital_plan_recovery" for row in rows)
     last_cycle = json.loads((state_dir / "last_cycle.json").read_text(encoding="utf-8"))
     assert last_cycle["error"] == "missing_trading_budget"
+
+
+def test_cancel_after_recovery_uses_reviewed_cancellation_language(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=100.0, currency="USD")
+    plan = load_capital_plan(paths.capital_plan_path)
+    assert plan is not None
+    plan.status = DEFERRED
+    plan.result = {"recovery": {"classification": "unknown_no_recorded_order_evidence"}}
+    save_capital_plan(paths.capital_plan_path, plan)
+
+    from app.live.control import cancel_scheduled_allocation
+
+    cancelled = cancel_scheduled_allocation(paths)
+    assert cancelled is not None
+    assert cancelled["status"] == "cancelled"
+    assert "after deferred review" in str(cancelled["note"])
+    assert "before execution" not in str(cancelled["note"])

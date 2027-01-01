@@ -277,8 +277,14 @@ def cancel_capital_plan(path: Path) -> CapitalPlan | None:
     plan = load_capital_plan(path)
     if plan is None or plan.status not in {PENDING, PARTIAL, DEFERRED}:
         return plan
+    prior_status = str(plan.status)
     plan.status = CANCELLED
-    plan.note = "Cancelled by user before execution"
+    if prior_status == DEFERRED:
+        plan.note = "Cancelled by user after deferred review; allocation will not retry."
+    elif prior_status == PARTIAL:
+        plan.note = "Cancelled by user while allocation completion was waiting; no further allocation retry will occur."
+    else:
+        plan.note = "Cancelled by user before execution"
     save_capital_plan(path, plan)
     return plan
 
