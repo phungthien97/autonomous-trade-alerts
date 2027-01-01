@@ -186,6 +186,8 @@ systemctl is-active ibgateway-api-firewall.service
 
 From outside the VPS, a TCP connection to the public IP on port 4002 should time out. On the VPS, `127.0.0.1:4002` must still connect. A future Live Gateway API port must receive the same treatment before real-money use.
 
+Unprivileged netfilter inspection is intentionally unavailable after sudo reduction: `/usr/local/sbin/ibgateway-api-firewall status` can print empty rule sections and still exit zero because `iptables` cannot read the rules without root. Treat that output as inconclusive, not as proof that the rule is present or absent. Definitive iptables inspection or firewall-rule repair is an external host-admin operation.
+
 ## IBC incoming-API hardening
 
 The required application-level posture is `AcceptIncomingConnectionAction=reject` in `/home/ubuntu/ibc/config.ini` with explicit Gateway trusted API IPs in `/home/ubuntu/Jts/jts.ini`. The worker needs only `127.0.0.1`. No Tailscale client IP is currently trusted intentionally; direct API access from Tailscale devices is not part of the dashboard or worker design. If that ever changes, add the exact client IP explicitly and document why it is needed.
