@@ -53,7 +53,7 @@ Priority meanings:
 | 21 | P1 | Done | Paper/live account-type validation is incomplete | Endpoint/account identity now fails closed before order-capable paths; production attestation verified. |
 | 22 | P1 | **Complete** | Safety-critical file writes are atomic/recoverable | Central durable writes, backups, corruption incidents, and fault-injection tests are implemented and deployed. |
 | 23 | P1 | **Complete** | Manual/maintenance actions can race in-flight orders | Shared maintenance locking, natural worker drain, broker quiescence checks, scoped cancellation drain, and deployment/Gateway coordination are implemented and deployed. |
-| 24 | P2 | Open | Worker/picker services lack finite execution timeouts | A hung oneshot can suppress future timer activations indefinitely. |
+| 24 | P2 | **Complete** | Finite service timeouts are deployed | Worker/picker/health oneshots now have finite start timeouts; timeout kills write durable evidence and send distinct email alerts; controlled production probe verified recovery. |
 | 25 | P2 | Open | Alert cooldowns are mis-scoped and written before send success | Failed emails can be suppressed for six hours; the legacy cross-account cooldown path is still active. |
 | 26 | P1 | Open | Host/dashboard hardening is not live-money ready | SSH password auth, inactive fail2ban, passwordless sudo, and no app-level dashboard authentication remain. |
 | 27 | P2 | Open | Hard budget is an estimate under market orders | Fixed targets plus market orders cannot absolutely guarantee final fill cost during gaps or abnormal slippage. |
@@ -2194,15 +2194,17 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
-- [ ] **24. P2 — Worker and picker services lack finite execution timeouts**
+- [x] **24. P2 — Worker and picker services lack finite execution timeouts**
 
   **Problem statement.** Key oneshot services can hang indefinitely, suppressing future timer activations without a clear failure.
 
   **Evidence — fresh 2026-12-31 check.** `live-worker.service` and `picker-rank.service` both report `TimeoutStartUSec=infinity` and `RuntimeMaxUSec=infinity`. Normal inactivity between timer runs is expected; the concern is a process that never exits.
 
-  **Fix direction.** Add finite workload-appropriate timeouts (short for worker, generous but finite for picker ranking), alert distinctly on timeout kills, and keep health checks as observability rather than the only backstop.
+  **Resolution — deployed 2027-01-01 UTC.** The deployed systemd units now use finite workload-appropriate oneshot start timeouts: `live-worker.service` 15 minutes, `picker-rank.service` 6 hours, `picker-summary.service` and `picker-artifact-retention.service` 15 minutes, and `gateway-health.service` 5 minutes. Because systemd reports `RuntimeMaxSec` as ineffective for `Type=oneshot`, `TimeoutStartSec` is the intentional effective bound. Each unit also has an `ExecStopPost` hook invoking `/opt/autonomous-trade-alerts/scripts/report_service_timeout.py` by absolute path with the production state root. The reporter no-ops for ordinary non-timeout failures, records timeout evidence in `service_timeouts.jsonl`, sends a distinct `[OPS] ... killed by systemd timeout` email in production, preserves the evidence record if email fails, and records email delivery outcome in the ops row.
 
-  **Acceptance criteria.** Hung test workers/pickers are killed and alerted; later timer activations resume; normal long picker runs are not prematurely killed.
+  **Verification.** Local full suite passed 644 tests; VPS deployment suite passed 644 tests. Production unit inspection at application commit `690ff3148e2391af6ad7cd0870f64b4b08ef843f` confirmed the five intended timeout values, absolute reporter paths, successful latest unit results, and no unexpected production `service_timeouts.jsonl` rows. A transient controlled `item24-timeout-probe.service` with `Type=oneshot`, `TimeoutStartSec=3s`, and `--no-email` was deliberately made to sleep past its timeout. First activation produced `Result=timeout`, killed the process, and wrote durable evidence containing `result=timeout`, `exec_main_status=TERM`, `email_sent=false`, and `reported=true`; a second activation then completed with `Result=success` and `ActiveState=inactive`, proving the timeout did not suppress future activations. The transient unit, script, marker, and temporary state root were removed after verification. Normal application services and timers were healthy after the probe.
+
+  **Remaining operational note.** Normal long picker ranking remains bounded at six hours rather than infinite. If legitimate future workloads approach that bound, raise it deliberately with evidence rather than restoring infinity.
 
 ---
 
@@ -2367,8 +2369,8 @@ The original repair order below has largely been completed. As of the
 1. Verify the deployed conservative queued-order expiry behavior (item 18) at
    the next regular-session open; treat any queue-originated fill as an
    incident and close the item only after production expiry evidence exists.
-2. Add finite service timeouts, fix alert cooldown semantics, and complete
-   host/dashboard hardening (items 24–26).
+2. Fix alert cooldown semantics and complete host/dashboard hardening
+   (items 25–26).
 3. Continue the controlled item-7 forward baseline only after the execution
    integrity issues above are closed; treat benchmark output as preliminary
    until then (items 7, 17, and 27).
