@@ -60,6 +60,12 @@ Priority meanings:
 | 28 | P1 | **Complete** | Capital-plan crash recovery is deployed | Stale `running` plans are quarantined for review; retry requires operator review plus zero open broker orders; production probe verified. |
 | 29 | P3 | Done | Registry budget display is stale/misleading | Registry setup budgets are explicitly labeled as metadata and never presented as the active hard cap. |
 | 30 | P1 | Done | Fee model assumed Tiered while fills are billed Fixed | Conservative Fixed default, billed-fill plan inference, production calibration, and fee double-count correction are deployed and verified. |
+| 31 | P0 | Done | Deployment/recovery regression cluster | Deployment drains Gateway health, fails closed on service-control failure, blocks pre-existing/unverifiable open orders, preserves outage start, and serializes capital-plan execution transition. |
+| 32 | P0 | Done | Manual order pause invisible to Gateway health | Manual maintenance now writes/restores worker pause coordination correctly; production smoke verified. |
+| 33 | P0 | Done | Unverified cancellation reported as cancelled | Cancel uses original order object, preserves truthful submitted state, and keeps broker-reported unfilled quantity. |
+| 34 | P0 | Done | Manual/capital loops missed mid-execution disable | Manual/capital order submissions now re-read the atomic trading gate immediately before each order. |
+| 35 | P2 | Open | Manual-order state persistence uses full-object writes | Deferred design item; order-disable bypass is closed, but concurrent non-order operator edits can still be lost. |
+| 36 | P3 | Open | Gateway-health restart not serialized with manual maintenance | Design question; do not block Gateway recovery blindly without an explicit outage/recovery policy. |
 
 Keep this table synchronized whenever a numbered item changes state.
 
@@ -2613,6 +2619,129 @@ grouping/causality/outage presentation without disrupting the baseline.
   evidence-based commission classification; modeled sell fees are not
   double-counted.
 
+---
+
+## 2027-01-01 independent audit addendum
+
+These entries were found after the original numbered backlog was closed. They
+are numbered here so future audits do not lose them.
+
+- [x] **31. P0 — Deployment/recovery regression cluster — CLOSED**
+
+  **Findings.** Routine deployment did not drain the Gateway health timer
+  before stopping the worker timer, so the health helper could immediately
+  restart the worker during deployment. The deployment script also suppressed
+  some service-stop failures. Worker startup did not consistently fail closed
+  when pre-existing broker open orders or malformed open-order rows were
+  present. Repeated outage cycles moved `started_at_utc` forward, erasing the
+  true outage duration. Capital-plan execution could read a scheduled row
+  before a concurrent cancel committed and then overwrite that cancel.
+
+  **Resolution.** Commit `ded3696` (`Close independent audit recovery gaps`)
+  is deployed. Deployment now fails closed if controlled units cannot be
+  stopped, drains Gateway health before app service control, enforces the
+  documented post-sudo rollback boundary before mutation, fails worker cycles
+  before fresh decisions when open-order state is present or unverifiable,
+  preserves outage start while refreshing `last_seen_at_utc`, and serializes
+  the capital-plan read/check/mark-running transition. Production evidence:
+  cross-boundary rollback was refused before mutation; a repeat deployment
+  completed with the new drain sequence; the corrected production outage start
+  `2027-01-01T05:04:12.894755+00:00` remained fixed while `last_seen_at_utc`
+  advanced through post-fix no-price cycles.
+
+- [x] **32. P0 — Manual order pause was invisible to Gateway health — CLOSED**
+
+  **Finding.** Dashboard manual order actions stopped `live-worker.timer` but
+  did not write `live-worker.pause`. Gateway health could therefore observe a
+  healthy Gateway and restart the worker timer while manual order maintenance
+  was still in progress. The IBC hardening wrapper also suppressed a worker
+  timer stop failure.
+
+  **Resolution.** Commit `a81f8a5` (`Coordinate manual order pauses with
+  Gateway health`) is deployed. Manual order maintenance now writes a pause
+  file before stopping the timer, preserves a pre-existing operator pause,
+  removes only a pause file it created, and restarts the timer only when it
+  was active beforehand. The hardening wrapper refuses maintenance if the
+  timer cannot be stopped. A controlled production smoke test showed
+  `active/failed/no-pause -> inactive/failed/pause -> active/failed/no-pause`
+  for timer/service/pause state; no order state changed.
+
+- [x] **33. P0 — Unverified order cancellation could be reported as cancelled — CLOSED**
+
+  **Findings.** The IBKR adapter tried to cancel a just-submitted order by
+  looking it up in open-order state first; visibility lag could silently skip
+  the cancel. If the order still reported `Submitted` after the cancel wait,
+  the adapter rewrote the result to `cancelled` anyway. Partial-order cancel
+  handling also rewrote the broker-reported unfilled quantity to zero. This
+  could hide an actually open order from audit semantics, although the later
+  end-of-cycle open-order check was a partial backstop.
+
+  **Resolution.** Commit `82a8596` (`Fail closed on unverified cancels and
+  mid-order disables`) is deployed. Timeout cancellation now uses the original
+  order object whenever possible, preserves truthful `submitted` status when
+  cancellation is not broker-confirmed, waits after partial-cancel requests,
+  and preserves broker-reported unfilled quantity. Regression tests cover
+  successful cancellation, visibility lag, unconfirmed cancellation, and
+  partial-fill unfilled-quantity evidence.
+
+- [x] **34. P0 — Manual/capital order loops did not recheck disable during execution — CLOSED**
+
+  **Finding.** The ordinary worker rechecked the trading-enabled gate before
+  new signal orders, but manual rebalance/reduce and capital-plan order loops
+  checked it only at action start. A disable issued while an earlier broker
+  order was executing would not prevent later orders in the same maintenance
+  sequence.
+
+  **Resolution.** Commit `82a8596` is deployed. Rebalance sells, rebalance
+  buys, and reduce flatten submissions now re-read the atomic config/risk
+  gate immediately before each broker order. A mid-sequence disable raises
+  fail-closed, writes `control_gate_blocked_order`, and leaves already
+  submitted orders visible in audit. Regression coverage proves a reduce that
+  becomes disabled after its first fill does not submit the second order.
+
+- [ ] **35. P2 — Manual-order state persistence still uses full-object writes**
+
+  **Finding.** Several manual/capital control paths still persist accumulated
+  `state.json` objects through `_write_state()` rather than patch-based
+  transactions or a three-way merge. The critical trading-disable bypass is
+  now closed in item 34, and the maintenance lock plus worker drain prevents
+  concurrent worker/manual order execution. Remaining exposure is narrower:
+  overlapping dashboard/control edits during a long manual action can lose
+  non-order state edits such as allocation-target approval metadata. Most such
+  losses fail closed rather than creating order permission, and this system is
+  currently operated as a single-operator deployment.
+
+  **Defer rationale.** Correctly fixing this requires separating worker-owned
+  runtime fields from operator-owned control fields in manual-action state or
+  implementing a second three-way merge with an explicit base snapshot. That
+  is broader than the emergency order-gate fix and should not be conflated
+  with it. Before implementation, write concurrent mutation tests around
+  allocation approval, order counters, target-set updates, and final manual
+  synchronization.
+
+  **Acceptance criteria.** Concurrent non-order operator edits either survive
+  manual maintenance or produce explicit conflict audit evidence; order
+  counters remain immediately durable if the process crashes mid-action; no
+  stale full-object write can silently overwrite a newer operator control
+  field.
+
+- [ ] **36. P3 — Gateway-health automatic restart is not serialized with manual maintenance**
+
+  **Finding.** `gateway-health.sh` honors the worker pause file when deciding
+  whether to restart the worker, but it does not acquire the shared
+  maintenance lock before restarting an unhealthy Gateway. In principle it can
+  restart Gateway while a manual order action is using a broker connection.
+
+  **Design caveat.** This is not automatically wrong: the health path only
+  restarts when its API probe indicates Gateway is already unhealthy, and
+  delaying recovery behind a long maintenance lock could prolong a real
+  outage. A correct design must distinguish a truly dead Gateway from a false
+  or transient probe failure and decide whether health recovery should wait
+  briefly for order-capable maintenance to finish. Do not “fix” this by
+  blindly blocking Gateway recovery without an explicit operational design.
+
+---
+
 ## Verified non-problems / do not chase these first
 
 - `live-worker.service` showing `inactive` between timer runs is normal; it is
@@ -2630,9 +2759,11 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ## Suggested first implementation order
 
-The original repair order has been completed through item 30. As of the
-2027-01-01 host-hardening closeout, there is no remaining open implementation
-item in the numbered backlog. The practical order is now:
+The original repair order has been completed through item 30. The fresh
+2027-01-01 independent audit added items 31-36; items 31-34 are already closed
+and deployed, item 35 is a deferred manual-state persistence design item, and
+item 36 is a Gateway-recovery design question rather than a confirmed defect.
+The practical order is now:
 
 1. Verify the deployed conservative queued-order expiry behavior (item 18) at
    the next regular-session open; treat any queue-originated fill as an
