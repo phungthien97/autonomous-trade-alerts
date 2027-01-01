@@ -3,7 +3,6 @@ Description=Compress and prune picker ranking artifacts
 After=network.target
 
 [Service]
-RuntimeMaxSec=15min
 Type=oneshot
 User=ubuntu
 WorkingDirectory=/opt/autonomous-trade-alerts

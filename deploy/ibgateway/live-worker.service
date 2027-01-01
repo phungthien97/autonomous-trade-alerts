@@ -5,7 +5,6 @@ Wants=ibgateway.service
 
 [Service]
 TimeoutStartSec=15min
-RuntimeMaxSec=15min
 Type=oneshot
 User=ubuntu
 WorkingDirectory=/opt/autonomous-trade-alerts

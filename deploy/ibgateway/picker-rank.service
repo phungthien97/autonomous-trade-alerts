@@ -9,7 +9,6 @@ StartLimitBurst=5
 
 [Service]
 TimeoutStartSec=6h
-RuntimeMaxSec=6h
 Type=oneshot
 User=ubuntu
 WorkingDirectory=/opt/autonomous-trade-alerts
