@@ -117,6 +117,24 @@ def test_normal_sell_attributes_net_proceeds_and_enforces_budget_cap():
     assert result2["base_proceeds_usd"] == result2["extra_proceeds_usd"] == 0
 
 
+def test_normal_sell_modeled_fees_are_not_double_counted():
+    from app.fees import ibkr_pro_fixed_us_stock_schedule
+
+    state = AllocationState(100, ["AAA"], {"AAA": BaseSleeve(1, 1, 0)}, 0)
+    result = record_normal_sell(
+        state,
+        "AAA",
+        price=50,
+        current_holdings_value_after_sell=0,
+        schedule=ibkr_pro_fixed_us_stock_schedule(),
+    )
+    # Fixed-plan non-slippage cost for two shares at $50 is the $1 commission
+    # minimum plus SEC/TAF/CAT: exactly 1.002456. Slippage is price execution,
+    # not an extra broker fee, and must not be double-counted through "total".
+    assert result["net_proceeds_usd"] == pytest.approx(98.997544)
+    assert result["base_proceeds_usd"] == pytest.approx(49.498772)
+
+
 def test_allocation_store_round_trip(tmp_path):
     path = tmp_path / "allocation.json"
     state = AllocationState(1000, ["AAA"], {"AAA": BaseSleeve(2, 1, 4)}, 50)

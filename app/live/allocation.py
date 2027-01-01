@@ -114,8 +114,8 @@ def record_normal_sell(
         raise ValueError("cannot record a sell without shares and a positive price")
     schedule = schedule or default_ibkr_us_stock_schedule()
     modeled_fees = estimate_equity_order_fees("SELL", total, price, schedule)
-    fee = float(actual_fees_usd) if actual_fees_usd is not None else sum(
-        value for key, value in modeled_fees.items() if key != "slippage"
+    fee = float(actual_fees_usd) if actual_fees_usd is not None else (
+        float(modeled_fees["total"]) - float(modeled_fees["slippage"])
     )
     net = max(0.0, total * float(price) - fee)
     base_proceeds = net * sleeve.base_shares / total

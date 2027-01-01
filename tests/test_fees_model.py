@@ -11,11 +11,19 @@ from app.fees import (
     estimate_round_trip_fees,
     ibkr_pro_fixed_us_stock_schedule,
     ibkr_pro_tiered_us_stock_schedule,
+    ibkr_us_stock_schedule,
 )
 
 
-def test_default_is_tiered() -> None:
+def test_default_is_fixed_and_conservative() -> None:
     schedule = default_ibkr_us_stock_schedule()
+    assert schedule.plan == "fixed"
+    assert schedule.commission_min_usd == 1.0
+    assert schedule.commission_per_share == 0.005
+
+
+def test_explicit_tiered_schedule_remains_available() -> None:
+    schedule = ibkr_us_stock_schedule("tiered")
     assert schedule.plan == "tiered"
     assert schedule.commission_min_usd == 0.35
     assert schedule.commission_per_share == 0.0035

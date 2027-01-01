@@ -8,8 +8,9 @@ are omitted (highly path-dependent); Tiered may add them in practice.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from app.paths import ROOT
+from dataclasses import dataclass, replace
+
+from app import paths
 from typing import Literal
 
 Side = Literal["BUY", "SELL"]
@@ -86,15 +87,37 @@ def ibkr_pro_fixed_us_stock_schedule() -> FeeSchedule:
     )
 
 
+def ibkr_us_stock_schedule(plan: CommissionPlan) -> FeeSchedule:
+    """Return the published IBKR Pro US-stock schedule for ``plan``.
+
+    Keeping this explicit prevents a desired future pricing plan from being
+    mistaken for the account's actual commission plan.
+    """
+    if plan == "fixed":
+        return ibkr_pro_fixed_us_stock_schedule()
+    if plan == "tiered":
+        return ibkr_pro_tiered_us_stock_schedule()
+    raise ValueError(f"unsupported IBKR commission plan: {plan!r}")
+
+
 def default_ibkr_us_stock_schedule() -> FeeSchedule:
-    """Default live fee schedule: IBKR Pro Tiered (R2 choice for ~$1k accounts)."""
-    schedule = ibkr_pro_tiered_us_stock_schedule()
+    """Default live fee schedule, conservative Fixed unless evidence says Tiered.
+
+    IBKR production-paper fill evidence in Dec-2026 matched the Fixed schedule
+    exactly (for example USD 1.000021 for seven shares: USD 1.00 commission
+    plus CAT). Fixed is therefore the safe default. The weekly fill
+    calibration may persist ``commission_plan`` when repeated actual fills
+    unambiguously match one published plan.
+    """
+    schedule = ibkr_pro_fixed_us_stock_schedule()
     # One shared assumption is written by the weekly picker from all-account fills.
-    calibration_path = ROOT / "state_picker" / "slippage_calibration.json"
+    calibration_path = paths.ROOT / "state_picker" / "slippage_calibration.json"
     try:
         import json
         saved = json.loads(calibration_path.read_text(encoding="utf-8"))
-        from dataclasses import replace
+        saved_plan = str(saved.get("commission_plan") or "").strip().lower()
+        if saved_plan in {"fixed", "tiered"}:
+            schedule = ibkr_us_stock_schedule(saved_plan)  # type: ignore[arg-type]
         buy = float(saved.get("assumption_buy_bps", saved.get("assumption_bps", schedule.slippage_bps)))
         sell = float(saved.get("assumption_sell_bps", saved.get("assumption_bps", schedule.slippage_bps)))
         if buy >= 0 and sell >= 0:

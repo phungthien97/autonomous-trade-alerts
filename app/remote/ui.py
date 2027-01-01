@@ -1832,15 +1832,20 @@ def _render_allocation_section(
         "prices and FX. Later price movement does not retarget shares."
     )
     with st.expander("How order cost protection works", expanded=False):
+        from app.fees import default_ibkr_us_stock_schedule
+
+        commission_plan = default_ibkr_us_stock_schedule().plan
         st.caption(
             "Buy orders use regular-hours marketable limit orders rather than uncapped "
             "market orders. Each limit is derived from the approved per-order modeled "
-            "cost, including published-fee and slippage assumptions. If the price moves "
-            "beyond that cap, the order can cancel and retry later instead of chasing "
+            "cost, including published-fee and slippage assumptions. The active "
+            f"commission model is IBKR Pro {commission_plan}; weekly billed-fill evidence "
+            "can confirm or revise that classification. If the price moves beyond the "
+            "approved cost cap, the order can cancel and retry later instead of chasing "
             "the move. The limit strictly caps gross share cost; fee-inclusive cost is "
             "still model-based because venue fees/rebates and billed commissions can "
             "differ from estimates. Actual fills remain audited against their reference "
-            "prices for weekly slippage calibration."
+            "prices and billed costs for weekly cost calibration."
         )
     a, b, c = st.columns(3)
     a.metric("Budget", f"{target_display:,.2f} {display}")

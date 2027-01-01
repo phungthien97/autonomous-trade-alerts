@@ -8,6 +8,7 @@ from app.fees.model import (
     estimate_round_trip_fees,
     ibkr_pro_fixed_us_stock_schedule,
     ibkr_pro_tiered_us_stock_schedule,
+    ibkr_us_stock_schedule,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "estimate_round_trip_fees",
     "ibkr_pro_fixed_us_stock_schedule",
     "ibkr_pro_tiered_us_stock_schedule",
+    "ibkr_us_stock_schedule",
 ]

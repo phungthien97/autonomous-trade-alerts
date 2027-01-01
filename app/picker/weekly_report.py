@@ -289,9 +289,14 @@ def _account_report(root: Path, account, now: datetime) -> tuple[list[str], floa
         lines.append("  Active buy/sell settings: " + "; ".join(
             f"{symbol} {buy * 100:g}% / {sell * 100:g}%" for symbol, (buy, sell) in current_settings.items()
         ))
+    calibration_path = root / "state_picker" / "slippage_calibration.json"
+    calibration = _read_json(calibration_path)
+    commission_plan = str(calibration.get("commission_plan") or "fixed")
+    commission_source = str(calibration.get("commission_plan_source") or "conservative_fixed_default").replace("_", " ")
     if active_rows:
         lines.append(
-            "  Simulation fee model: IBKR US stocks; separate buy and sell slippage assumptions."
+            f"  Simulation fee model: IBKR US stocks ({commission_plan} commission plan, "
+            f"{commission_source}); separate buy and sell slippage assumptions."
         )
     if rank_status.get("status") == "failed" or workflow.get("status") == "failed":
         lines.append(
@@ -302,8 +307,6 @@ def _account_report(root: Path, account, now: datetime) -> tuple[list[str], floa
         lines.append("  Actual IBKR commissions from fills: not available yet.")
     else:
         lines.append(f"  Actual IBKR commissions from {fee_fill_count} fills (USD): ${known_fees:,.2f}.")
-    calibration_path = root / "state_picker" / "slippage_calibration.json"
-    calibration = _read_json(calibration_path)
     lines.append(
         f"  Slippage assumptions: buy {current_slippage_bps(root, 'BUY'):g} bps, "
         f"sell {current_slippage_bps(root, 'SELL'):g} bps. "
