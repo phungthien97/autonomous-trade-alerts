@@ -61,6 +61,16 @@ def test_picker_artifact_retention_timer_is_weekly_after_picker_cutoff() -> None
     assert "picker-artifact-retention.timer" in deploy
 
 
+def test_paper_deployment_waits_for_worker_and_uses_maintenance_lock() -> None:
+    deploy = (DEPLOY / "deploy_paper.sh").read_text(encoding="utf-8")
+    assert "acquire_maintenance_lock" in deploy
+    assert "flock -w 10 8" in deploy
+    assert "wait_for_live_worker_idle" in deploy
+    assert "systemctl show live-worker.service -p ActiveState" in deploy
+    stop_section = deploy.split('log "stopping app timers', 1)[1].split('git checkout --detach', 1)[0]
+    assert "live-worker.service" not in stop_section.split("wait_for_live_worker_idle", 1)[0]
+
+
 def test_deployment_record_writer(tmp_path) -> None:
     import importlib.util
     import json

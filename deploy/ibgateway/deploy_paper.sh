@@ -13,6 +13,41 @@ REF=${1:-origin/main}
 log() { printf '[deploy] %s\n' "$*"; }
 fail() { printf '[deploy] ERROR: %s\n' "$*" >&2; exit 1; }
 
+MAINTENANCE_LOCK="$STATE_ROOT/.maintenance.lock"
+
+acquire_maintenance_lock() {
+  mkdir -p "$STATE_ROOT"
+  # Keep fd 8 open for the deployment lifetime. Dashboard/manual maintenance
+  # uses the same path through app.atomic.FileLock/flock.
+  if ! exec 8<>"$MAINTENANCE_LOCK"; then
+    fail "could not open maintenance lock $MAINTENANCE_LOCK"
+  fi
+  if ! flock -w 10 8; then
+    fail "another order-capable maintenance action holds $MAINTENANCE_LOCK"
+  fi
+  log "acquired maintenance lock $MAINTENANCE_LOCK"
+}
+
+live_worker_idle() {
+  local state
+  state=$(systemctl show live-worker.service -p ActiveState --value 2>/dev/null || printf 'unknown')
+  [[ "$state" == "inactive" || "$state" == "failed" ]]
+}
+
+wait_for_live_worker_idle() {
+  local deadline=$((SECONDS + 600))
+  if live_worker_idle; then
+    return 0
+  fi
+  log "waiting for live-worker.service to finish naturally"
+  while ! live_worker_idle; do
+    if (( SECONDS >= deadline )); then
+      return 1
+    fi
+    sleep 5
+  done
+}
+
 # Never execute the copy inside the checkout while git is replacing it: bash can
 # read scripts incrementally. Re-exec a temporary copy first.
 if [ "${DEPLOY_SCRIPT_COPY:-0}" != "1" ]; then
@@ -86,10 +121,20 @@ else
   fi
   log "target commit $TARGET_SHA"
 
-  log "stopping app timers/services (Gateway and Xvfb stay running)"
+  acquire_maintenance_lock
+
+  log "stopping app timers (Gateway and Xvfb stay running)"
   sudo systemctl stop \
     live-worker.timer picker-rank.timer picker-summary.timer picker-artifact-retention.timer gateway-health.timer \
-    live-worker.service picker-rank.service picker-summary.service picker-artifact-retention.service streamlit-dashboard.service \
+    2>/dev/null || true
+
+  if ! wait_for_live_worker_idle; then
+    fail "live-worker.service did not become idle; refusing deployment while broker order state may be in flight"
+  fi
+
+  log "stopping app services after worker became idle"
+  sudo systemctl stop \
+    picker-rank.service picker-summary.service picker-artifact-retention.service streamlit-dashboard.service \
     2>/dev/null || true
 
   git checkout --detach "$TARGET_SHA"
