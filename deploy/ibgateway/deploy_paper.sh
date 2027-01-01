@@ -327,7 +327,16 @@ systemctl is-active --quiet picker-rank.timer || fail "picker-rank.timer is not 
 systemctl is-active --quiet picker-summary.timer || fail "picker-summary.timer is not active"
 systemctl is-active --quiet picker-artifact-retention.timer || fail "picker-artifact-retention.timer is not active"
 systemctl is-active --quiet gateway-health.timer || fail "gateway-health.timer is not active"
-ss -ltn | grep -q ':4002' || fail "Gateway API port 4002 is not listening"
+gateway_port_ok=0
+for _ in $(seq 1 36); do
+  if ss -ltn | grep -q ':4002'; then
+    gateway_port_ok=1
+    break
+  fi
+  log "waiting for Gateway API port 4002"
+  sleep 5
+done
+[ "$gateway_port_ok" = "1" ] || fail "Gateway API port 4002 is not listening"
 
 dashboard_ok=0
 for _ in $(seq 1 24); do
