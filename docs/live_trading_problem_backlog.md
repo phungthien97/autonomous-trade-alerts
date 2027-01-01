@@ -50,7 +50,7 @@ Priority meanings:
 | 18 | P0 | In progress | Queued outside-RTH orders bypass execution controls | Conservative queue-expiry fix is deployed and the first post-deploy cycle is healthy; natural production expiry evidence is still pending. |
 | 19 | P1 | Open | Control-plane writes race worker saves | A mid-cycle config/control write was reproduced being overwritten by the worker's stale end-of-cycle save. |
 | 20 | P1 | Done | New-account budget can seed to full account cash | Approved setup budgets are written before activation; broker modes fail closed when missing; explicit zero is full-exit. Deployed and smoke-verified. |
-| 21 | P1 | Open | Paper/live account-type validation is incomplete | Mode/port/env separation exists, but the connected account type is not validated before order submission. |
+| 21 | P1 | Done | Paper/live account-type validation is incomplete | Endpoint/account identity now fails closed before order-capable paths; production attestation verified. |
 | 22 | P1 | Open | Safety-critical file writes are not uniformly atomic | Worker state, config, risk, cooldown, and audit-prune writes still have direct-write/truncation risk. |
 | 23 | P1 | Open | Manual/maintenance actions can race in-flight orders | Item-14 wrapper preflight hardening is deployed and verified read-only; broader manual-control drain/locking remains open. |
 | 24 | P2 | Open | Worker/picker services lack finite execution timeouts | A hung oneshot can suppress future timer activations indefinitely. |
@@ -1912,13 +1912,61 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
-- [ ] **21. P1 — Paper/live account-type validation is incomplete**
+- [x] **21. P1 — Paper/live account-type validation is incomplete**
 
   **Problem statement.** Paper/live separation depends heavily on environment variables, port conventions, and the Gateway login. The connected account type is not independently validated before order submission.
 
   **Evidence.** Current separation evidence is good (`BOT_DEPLOYMENT=paper`, localhost port 4002, no live confirmation, `DU...` Paper account), and no current misconfiguration was found. However, a nominal `broker_paper` worker is not hard-proven to be connected to a paper account; a bad `IB_PORT` or Gateway login could bypass the intended boundary.
 
   **Fix direction.** At startup validate expected account ID, account type/paper flag when exposed by the API, deployment mode, host, and port as one consistency check. Fail closed before market-data/order paths on mismatch and write a non-secret attestation to audit/state.
+
+  **Implementation and deployment evidence — closed 2027-01-01.**
+  Commit `88073fc` (`Validate IBKR deployment identity before trading`) is deployed
+  on the Paper VPS. The new broker connection policy requires a localhost API
+  endpoint, requires port `4002` for Paper and port `4001` for Live, validates
+  the configured endpoint before opening the socket, then validates managed
+  account membership and expected account identity immediately after connection
+  and before any market-data or order call. Validated broker instances pin that
+  account identity so a later account override or mutation cannot silently
+  switch order scope. Order-capable worker startup, dashboard Save &
+  rebalance/Reduce execution, and the baseline-reset script all use the
+  validated constructor. `live_dry_run` now follows its existing Live deployment
+  classification and defaults to the Live endpoint rather than the Paper port.
+
+  IBKR does **not** expose a definitive paper-account boolean through the API.
+  A read-only production probe of the Paper Gateway returned managed account
+  `DUR235447` and `AccountType=INDIVIDUAL`, showing that `AccountType` is the
+  legal account structure rather than a paper/live flag. The attestation
+  records that legal structure, but the paper/live guard is the strict endpoint
+  contract plus the fail-closed DU paper-account ID-family convention: Paper
+  requires a `DU` account ID and Live rejects one. This is deliberately
+  conservative; an unusual but legitimate non-DU paper account would fail
+  closed rather than be trusted.
+
+  Successful validation writes atomic non-secret state to
+  `ibkr_connection_attestation.json`; failures write the same attestation when
+  the failure is known and write `last_cycle.error=ibkr_connection_policy_failed`
+  without marking a transient outage. Regression coverage includes port/host
+  mismatches, missing/unmanaged accounts, non-DU accounts in Paper, DU accounts
+  in Live, failure before socket connection on wrong port, failure before
+  market data on wrong account family, Live's default port `4001`, explicit
+  deployment-environment requirements for order paths, constructor attestation,
+  and rejection of post-validation account switching. The full suite passed
+  locally with `607 passed in 14.25s` and in the deployed VPS checkout with
+  `607 passed in 13.22s`.
+
+  Production verification: the VPS checkout is clean at exact commit
+  `88073fc4a6f8c6b58201571c43961352b56e24c2`; dashboard, Gateway, Xvfb, API
+  firewall, and worker timer are active; the worker service is inactive only
+  between normal oneshot cycles. The first post-deploy worker cycle at
+  `2027-01-01T02:15:51.046228+00:00` completed with `ok=True`, no actions, no
+  skip/error, no pause file, queue length zero, unchanged positions
+  (`CRWD=7`, `FTNT=9`), and unchanged order counters (`orders_today=2`). Its
+  attestation reported `ok=true`, `deployment=paper`, `mode=broker_paper`,
+  `host=127.0.0.1`, `port=4002`, `expected_port=4002`,
+  `account_id=DUR235447`, `account_id_family=paper_du_prefix`,
+  `managed_account_count=1`, `account_type=INDIVIDUAL`, and no errors. The
+  same concise attestation is visible in `last_cycle.ibkr_connection`.
 
   **Acceptance criteria.** Paper mode cannot submit through a live account even with a manually wrong port; live mode requires explicit confirmation plus matching live account identity/type; regression tests cover mismatched combinations.
 
@@ -2074,14 +2122,12 @@ The original repair order below has largely been completed. As of the
 1. Verify the deployed conservative queued-order expiry behavior (item 18) at
    the next regular-session open; treat any queue-originated fill as an
    incident and close the item only after production expiry evidence exists.
-2. Add hard paper/live account-type and endpoint validation before any real
-   money is enabled (item 21).
-3. Serialize control-plane mutations and make safety-critical writes atomic
+2. Serialize control-plane mutations and make safety-critical writes atomic
    (items 19 and 22).
-4. Add crash recovery for running capital plans and drain/verify in-flight
+3. Add crash recovery for running capital plans and drain/verify in-flight
    orders around manual/maintenance operations (items 23 and 28).
-5. Add finite service timeouts, fix alert cooldown semantics, and complete
+4. Add finite service timeouts, fix alert cooldown semantics, and complete
    host/dashboard hardening (items 24–26).
-6. Continue the controlled item-7 forward baseline only after the execution
+5. Continue the controlled item-7 forward baseline only after the execution
    integrity issues above are closed; treat benchmark output as preliminary
    until then (items 7, 17, and 27).
