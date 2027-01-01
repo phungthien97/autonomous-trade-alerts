@@ -57,7 +57,7 @@ Priority meanings:
 | 25 | P2 | Open | Alert cooldowns are mis-scoped and written before send success | Failed emails can be suppressed for six hours; the legacy cross-account cooldown path is still active. |
 | 26 | P1 | Open | Host/dashboard hardening is not live-money ready | SSH password auth, inactive fail2ban, passwordless sudo, and no app-level dashboard authentication remain. |
 | 27 | P2 | Open | Hard budget is an estimate under market orders | Fixed targets plus market orders cannot absolutely guarantee final fill cost during gaps or abnormal slippage. |
-| 28 | P1 | Open | Capital plan can become permanently stuck running | A crash after status `running` leaves the plan neither executable nor cancellable; reproduced in a narrow local probe. |
+| 28 | P1 | **Complete** | Capital-plan crash recovery is deployed | Stale `running` plans are quarantined for review; retry requires operator review plus zero open broker orders; production probe verified. |
 | 29 | P3 | Open | Registry budget display is stale/misleading | Registry still shows the original large budget while the controlled live budget is $10k. |
 
 Keep this table synchronized whenever a numbered item changes state.
@@ -2056,7 +2056,9 @@ grouping/causality/outage presentation without disrupting the baseline.
   longer use ad hoc temp/rename implementations.
 
   Corrupt safety-critical `config.json`, `state.json`, or `risk.json` now
-  fails closed before broker startup/order paths. The worker writes an
+  fails closed before broker startup/order paths. Item 28 later extended the
+  same validation to `capital_plan.json` so a malformed allocation cannot
+  silently disappear. The worker writes an
   atomic `integrity_incident.json`, appends `state_integrity_failure`, marks
   the account outage, records `state_integrity_failure` in `last_cycle`, and
   sends a risk alert. It does not overwrite, delete, quarantine, or silently
@@ -2181,13 +2183,91 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
-- [ ] **28. P1 — Capital plan can become permanently stuck in `running`**
+- [x] **28. P1 — Capital plan can become permanently stuck in `running` — CLOSED**
 
   **Problem statement.** A capital plan is marked `running` before execution. Python exceptions become `deferred`, but SIGKILL, power loss, or process termination can bypass that handler. No janitor/reset path was found.
 
   **Evidence.** `execute_scheduled_allocation()` executes only `scheduled`/`partial`; `cancel_capital_plan()` cancels only `pending`/`partial`/`deferred`. A narrow local probe with status `running` printed `execute_result None` and `status_after_cancel_attempt running`. No current production plan is stuck; this is a crash-recovery defect.
 
   **Fix direction.** Add a lease/heartbeat or startup janitor that quarantines stale running plans into a reviewed deferred state. Record enough metadata to distinguish never-started, partially submitted, and unknown broker outcome; require operator review before retry because orders may already have reached the broker.
+
+  **Implementation update — closed and deployed.**
+
+  Capital-plan execution now stamps a unique execution attempt, start time,
+  last progress time, and phase before broker/order work. The phase is saved
+  again immediately before the order-capable rebalance/reduce call, and
+  terminal Python outcomes record completion, waiting, blocking review, or
+  exception review phases. Because the production worker is a single oneshot
+  service, a plan already marked `running` when a new worker invocation starts
+  means the prior invocation did not reach its terminal handler. The startup
+  janitor therefore quarantines it to `deferred` before budget validation,
+  broker startup, market-data use, or any order-capable path. Direct
+  `run_live_once()` invocation performs the same idempotent check for test and
+  maintenance callers.
+
+  Recovery metadata distinguishes:
+
+  - `never_started` — the attempt stopped before the order-execution phase;
+  - `submitted_order_evidence` — capital-execution order audit rows exist;
+  - `unknown_no_recorded_order_evidence` — the order phase began but no order
+    row was recorded, so broker outcome cannot be excluded;
+  - `unknown_legacy_running` / `unknown_audit_unreadable` — metadata needed
+    for a narrower classification is unavailable.
+
+  The quarantined plan records the attempt ID, timestamps, classification,
+  explanatory detail, recorded order-event count, and recorded order IDs. A
+  `capital_plan_result` audit row with cause `capital_plan_recovery` is
+  written and a risk alert is sent. The plan never retries automatically.
+  `capital_plan.json` is also included in fail-closed integrity validation so
+  malformed allocation state cannot silently vanish.
+
+  The dashboard now explains a transient `running` state, displays recovery
+  classification/order evidence for deferred plans, and exposes explicit
+  reviewed retry/cancel controls. Retry requires the operator checkbox, a
+  broker open-order verification, and zero currently open broker orders. The
+  IBKR adapter prefers the all-clients `reqAllOpenOrders` snapshot rather than
+  only current-client `openTrades`, and cancel verification understands those
+  rows. An approved retry does not replay stale order rows: it requeues the
+  plan as `partial` so the worker calculates a fresh plan from current broker
+  positions and prices. Cancellation remains available and now uses honest
+  post-review language rather than claiming a deferred interrupted plan was
+  cancelled before execution.
+
+  Crash-injection coverage uses `KeyboardInterrupt` before and during the
+  order phase, proving the plan remains visibly `running` only until the
+  janitor quarantines it. Tests cover never-started, no-recorded-evidence,
+  and submitted-order-evidence classifications; prove deferred plans are not
+  automatically executed; verify retry refusal without operator affirmation,
+  without broker verification, or with open orders; verify successful reviewed
+  retry audit/state; and verify the main startup janitor runs even when the
+  worker later fails closed for a missing budget. Local full suite:
+  `628 passed in 22.06s`.
+
+  Production verification used a controlled non-order probe outside market
+  hours after implementation commit `84b4e5ab4c42d4ffbfd8e2abc627438f5018f316`
+  was deployed. The probe created a `$1` paper plan already marked `running`
+  with phase `execution_in_progress`; because the status was `running`, it was
+  not executable even if recovery had failed. The manually started oneshot
+  worker quarantined it within about one second at
+  `2027-01-01T03:22:10.176248+00:00`, produced classification
+  `unknown_no_recorded_order_evidence`, wrote exactly one matching
+  `capital_plan_recovery` audit row, and completed the cycle at
+  `2027-01-01T03:22:10.669428+00:00` with `ok=True`, no error/skip/actions.
+  Positions remained `CRWD=7`, `FTNT=9`; `orders_today` remained `2`; no probe
+  order events existed; zero temporary files remained. The probe was then
+  cancelled through the normal control path and produced one cancellation
+  audit row. This was a controlled crash-recovery probe, not a natural
+  production crash.
+
+  Final implementation commit `ca9e44462e3e05a741bfb814b2e63b49b5f02e44`
+  (which only clarified post-review cancellation wording) was deployed after
+  the probe. The VPS deployment suite passed `628 passed in 17.16s`; the
+  checkout was clean at the exact target; dashboard, Gateway, API firewall,
+  and worker timer were active; static deployed-code inspection confirmed the
+  startup janitor, dashboard retry control, and all-client open-order lookup.
+  The first post-final-deploy worker cycle at `2027-01-01T03:27:13.775516+00:00` completed
+  with `ok=True`, no error/skip/actions, unchanged positions/order counters,
+  and no active capital plan. This closes item 28.
 
   **Acceptance criteria.** Crash-injection tests leave no invisible permanent running plan; recovery never blindly duplicates potentially submitted orders; dashboard exposes a safe reviewed retry/cancel path.
 
@@ -2228,12 +2308,10 @@ The original repair order below has largely been completed. As of the
 1. Verify the deployed conservative queued-order expiry behavior (item 18) at
    the next regular-session open; treat any queue-originated fill as an
    incident and close the item only after production expiry evidence exists.
-2. Serialize control-plane mutations and make safety-critical writes atomic
-   (items 19 and 22).
-3. Add crash recovery for running capital plans and drain/verify in-flight
-   orders around manual/maintenance operations (items 23 and 28).
-4. Add finite service timeouts, fix alert cooldown semantics, and complete
+2. Drain/verify in-flight orders around manual/maintenance operations and add
+   a shared maintenance lock where needed (item 23).
+3. Add finite service timeouts, fix alert cooldown semantics, and complete
    host/dashboard hardening (items 24–26).
-5. Continue the controlled item-7 forward baseline only after the execution
+4. Continue the controlled item-7 forward baseline only after the execution
    integrity issues above are closed; treat benchmark output as preliminary
    until then (items 7, 17, and 27).
