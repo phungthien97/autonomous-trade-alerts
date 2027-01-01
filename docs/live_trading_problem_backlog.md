@@ -2358,7 +2358,7 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
-- [ ] **29. P3 — Registry budget display is stale and can mislead operators**
+- [x] **29. P3 — Registry budget display is stale and can mislead operators — CLOSED**
 
   **Problem statement.** The account registry still displays the original large account budget while the controlled live hard budget is $10k. This is not currently a sizing bug, but it is misleading operational metadata.
 
@@ -2367,6 +2367,27 @@ grouping/causality/outage presentation without disrupting the baseline.
   **Fix direction.** Synchronize registry budget deliberately when live budget changes, or relabel it as setup/historical metadata. Operator displays should identify the authoritative live hard budget and currency explicitly.
 
   **Acceptance criteria.** No operator-facing summary presents stale setup budget as the active hard cap; tests cover registry/live disagreement presentation.
+
+  **Implementation update — closed and deployed.** Registry `budget_usd` is
+  now treated as setup metadata rather than silently fallback-active state.
+  `load_bot_accounts_status()` exposes the authoritative live hard budget,
+  setup budget, source, and match/mismatch flag separately. If live config has
+  no numeric `trading_budget_usd`, the active budget is reported as not
+  configured instead of presenting the registry value as current. The
+  multi-account dashboard now says **Active live hard budget** and shows the
+  registry value only with the explicit caption that it is setup metadata and
+  not the active hard cap. `status.sh` independently prints the active live
+  hard budget and labels the registry value as not active.
+
+  Regression coverage tests live/registry disagreement, matching budgets, and
+  missing-live-budget presentation. Local full suite passed 658 tests; VPS
+  deployment suite passed 658 tests. Production is deployed at
+  `2ff508471b8133d056620d2b80d97cb8a06e5561`. Fresh VPS output showed
+  `active budget: $10,000.00 USD live hard budget` and
+  `registry setup budget: 561209.7437235705 (setup metadata only; not active)`;
+  the deployed dashboard summary helper produced
+  `Active live hard budget $10,000.00 USD` plus the setup-metadata caption.
+  No registry values were rewritten and no trading semantics changed.
 
 ---
 
@@ -2394,7 +2415,7 @@ The original repair order below has largely been completed. As of the
    the next regular-session open; treat any queue-originated fill as an
    incident and close the item only after production expiry evidence exists.
 2. Complete host/dashboard hardening (item 26), then address the remaining
-   market-order budget-limit and registry-display issues (items 27 and 29).
+   market-order budget-limit issue (item 27); item 29 is now closed.
 3. Continue the controlled item-7 forward baseline only after the execution
    integrity issues above are closed; treat benchmark output as preliminary
    until then (items 7, 17, and 27).
