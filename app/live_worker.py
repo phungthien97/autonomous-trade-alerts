@@ -403,6 +403,7 @@ def run_live_once(
     closes_by_symbol: dict[str, list[float]] | None = None,
     price_meta_by_symbol: dict[str, dict] | None = None,
 ) -> dict:
+    _set_alert_paths(paths)
     bootstrap_live_state(paths.state_dir)
     validate_critical_json_files(paths)
     audit.prune()
@@ -2434,9 +2435,24 @@ def run_live_once(
     }
 
 
+_ALERT_PATHS: LivePaths | None = None
+
+
+def _set_alert_paths(paths: LivePaths) -> None:
+    """Bind this oneshot worker process to its account-scoped alert store."""
+    global _ALERT_PATHS
+    _ALERT_PATHS = paths
+
+
 def _safe_notify(kind: str, body: str, flags: dict | None) -> None:
     try:
-        notify_live_event(kind, body, flags)
+        kwargs = {}
+        if _ALERT_PATHS is not None:
+            kwargs = {
+                "cooldown_path": _ALERT_PATHS.alert_cooldown_path,
+                "account_id": _ALERT_PATHS.account_id,
+            }
+        notify_live_event(kind, body, flags, **kwargs)
     except Exception as exc:  # noqa: BLE001
         print(f"notify_failed kind={kind} error={exc}")
 
@@ -2701,6 +2717,7 @@ def main(argv: list[str] | None = None) -> int:
         if configured_accounts[account_id].setup_status != "ready":
             raise SystemExit("This IBKR account is inactive; finish account setup before running it")
     paths = LivePaths(account_id=account_id)
+    _set_alert_paths(paths)
     bootstrap_live_state(paths.state_dir)
     audit = AuditLog(paths.audit_log_path)
     try:
@@ -2776,7 +2793,11 @@ def main(argv: list[str] | None = None) -> int:
                 account_id=account_id,
                 required_deployment=broker_deployment,
             )
-            clear_alert_cooldown("disconnect")
+            clear_alert_cooldown(
+                "disconnect",
+                paths.alert_cooldown_path,
+                account_id=account_id,
+            )
         except ConnectionPolicyError as exc:
             message = (
                 "IBKR connection failed deployment identity validation: "

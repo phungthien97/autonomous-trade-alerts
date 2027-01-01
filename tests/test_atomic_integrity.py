@@ -84,7 +84,7 @@ def test_corrupt_control_plane_file_fails_closed_with_visible_incident(tmp_path,
     monkeypatch.setattr(
         live_worker,
         "notify_live_event",
-        lambda alert_kind, body, flags=None: alerts.append((alert_kind, body)) or True,
+        lambda alert_kind, body, flags=None, **_kwargs: alerts.append((alert_kind, body)) or True,
     )
 
     assert live_worker.main(["--mode", "broker_paper", "--broker", "memory"]) == 1

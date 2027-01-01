@@ -130,7 +130,13 @@ def _trigger_order_cap_incident(
         ]
     )
     try:
-        notify_live_event("risk_alert", body, alerts)
+        notify_live_event(
+            "risk_alert",
+            body,
+            alerts,
+            cooldown_path=paths.alert_cooldown_path,
+            account_id=paths.account_id,
+        )
     except Exception as exc:  # noqa: BLE001
         print(f"notify risk_alert failed: {exc}")
 
