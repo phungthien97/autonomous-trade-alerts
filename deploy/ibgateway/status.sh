@@ -79,8 +79,24 @@ if not accounts:
 
 for account_id, row in sorted(accounts.items()):
     alias = row.get("alias") or account_id
-    print(f"  {alias} [{account_id}] status={row.get('setup_status')} budget={row.get('budget_usd')}")
     live = root / "accounts" / account_id / "live"
+    registry_budget = row.get("budget_usd")
+    live_budget = None
+    config_path = live / "config.json"
+    if config_path.exists():
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            raw_budget = config.get("trading_budget_usd")
+            if isinstance(raw_budget, (int, float)) and not isinstance(raw_budget, bool):
+                live_budget = float(raw_budget)
+        except Exception:
+            pass
+    print(f"  {alias} [{account_id}] status={row.get('setup_status')}")
+    if live_budget is None:
+        print("    active budget: live hard budget not configured")
+    else:
+        print(f"    active budget: ${live_budget:,.2f} USD live hard budget")
+    print(f"    registry setup budget: {registry_budget} (setup metadata only; not active)")
     cycle_path = live / "last_cycle.json"
     state_path = live / "state.json"
     if not cycle_path.exists():

@@ -38,6 +38,7 @@ from app.remote.health import build_health_strip
 from app.remote.marks import dashboard_ib_client_id, overlay_ibkr_marks
 from app.remote.money import live_money_snapshot
 from app.remote.status import (
+    account_budget_display,
     load_bot_accounts_status,
     load_live_status,
     load_picker_status,
@@ -2761,11 +2762,13 @@ def render_all_accounts_tab(st: Any, project_root: Path | None = None) -> None:
         for account in accounts_status.get("accounts", []):
             account_id = str(account["account_id"])
             label = display_account_name(account.get("alias"), account_id)
+            budget_primary, budget_secondary = account_budget_display(account)
             st.write(
                 f"{label} · {account.get('stock_source', 'automatic')} · "
-                f"Current bot budget ${float(account.get('budget_usd', 0)):,.2f} USD · "
-                f"{account.get('setup_status')}"
+                f"{budget_primary} · {account.get('setup_status')}"
             )
+            if budget_secondary:
+                st.caption(budget_secondary)
             pending = account.get("pending_allocation")
             if isinstance(pending, dict):
                 st.caption(

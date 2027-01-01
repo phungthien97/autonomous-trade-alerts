@@ -241,6 +241,23 @@ def load_live_status(state_live_dir: Path, *, project_root: Path | None = None) 
     }
 
 
+def account_budget_display(account: dict[str, Any]) -> tuple[str, str | None]:
+    """Operator-facing budget wording that never labels setup metadata as active."""
+    setup_budget = float(account.get("setup_budget_usd") or 0.0)
+    setup_text = (
+        f"Registry setup budget ${setup_budget:,.2f} USD "
+        "(setup metadata only; not the active hard cap)"
+    )
+    if account.get("budget_source") == "live_config" and isinstance(
+        account.get("budget_usd"), (int, float)
+    ):
+        primary = f"Active live hard budget ${float(account['budget_usd']):,.2f} USD"
+        if account.get("budget_matches_setup"):
+            return primary, None
+        return primary, setup_text
+    return "Live hard budget not configured", setup_text
+
+
 def load_bot_accounts_status(project_root: Path) -> dict[str, Any]:
     """Registry summary used by dashboard navigation and first-run messaging."""
     from app.accounts import AccountRegistry
@@ -252,9 +269,14 @@ def load_bot_accounts_status(project_root: Path) -> dict[str, Any]:
         picker_dir = Path(project_root) / "accounts" / account.account_id / "picker"
         config = _read_json(live_dir / "config.json") or {}
         capital_plan = _read_json(live_dir / "capital_plan.json")
-        current_budget = config.get("trading_budget_usd")
-        if not isinstance(current_budget, (int, float)):
-            current_budget = account.budget_usd
+        live_budget = config.get("trading_budget_usd")
+        has_live_budget = isinstance(live_budget, (int, float)) and not isinstance(live_budget, bool)
+        setup_budget = float(account.budget_usd)
+        current_budget = float(live_budget) if has_live_budget else None
+        budget_source = "live_config" if has_live_budget else "missing_live_config"
+        budget_matches_setup = (
+            has_live_budget and abs(float(current_budget) - setup_budget) < 0.01
+        )
         pending_allocation = None
         if (
             isinstance(capital_plan, dict)
@@ -274,7 +296,10 @@ def load_bot_accounts_status(project_root: Path) -> dict[str, Any]:
         rows.append({
             "account_id": account.account_id,
             "alias": account.alias,
-            "budget_usd": float(current_budget),
+            "budget_usd": current_budget,
+            "setup_budget_usd": setup_budget,
+            "budget_source": budget_source,
+            "budget_matches_setup": budget_matches_setup,
             "pending_allocation": pending_allocation,
             "stock_source": account.stock_source,
             "setup_status": account.setup_status,

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from app.accounts import AccountRegistry, BotAccount
 from app.remote.status import (
+    account_budget_display,
     last_cycle_age_minutes,
     load_live_status,
     load_picker_status,
@@ -205,12 +206,57 @@ def test_bot_account_status_uses_live_budget_and_shows_pending_allocation(tmp_pa
     account = load_bot_accounts_status(tmp_path)["accounts"][0]
 
     assert account["budget_usd"] == 1200
+    assert account["setup_budget_usd"] == 500
+    assert account["budget_source"] == "live_config"
+    assert account["budget_matches_setup"] is False
+    primary, secondary = account_budget_display(account)
+    assert primary == "Active live hard budget $1,200.00 USD"
+    assert "Registry setup budget $500.00 USD" in secondary
+    assert "not the active hard cap" in secondary
     assert account["pending_allocation"] == {
         "amount": 900_000.0,
         "currency": "CAD",
         "status": "scheduled",
         "note": None,
     }
+
+
+def test_missing_live_budget_is_not_presented_as_active(tmp_path: Path):
+    account_id = "A124"
+    AccountRegistry(tmp_path / "bot_accounts.json").save({
+        account_id: BotAccount(account_id, budget_usd=500, setup_status="ready")
+    })
+
+    account = load_bot_accounts_status(tmp_path)["accounts"][0]
+
+    assert account["budget_usd"] is None
+    assert account["setup_budget_usd"] == 500
+    assert account["budget_source"] == "missing_live_config"
+    assert account["budget_matches_setup"] is False
+    primary, secondary = account_budget_display(account)
+    assert primary == "Live hard budget not configured"
+    assert "Registry setup budget $500.00 USD" in secondary
+    assert "not the active hard cap" in secondary
+
+
+def test_matching_registry_budget_does_not_need_mismatch_caption(tmp_path: Path):
+    account_id = "A125"
+    AccountRegistry(tmp_path / "bot_accounts.json").save({
+        account_id: BotAccount(account_id, budget_usd=500, setup_status="ready")
+    })
+    live = tmp_path / "accounts" / account_id / "live"
+    live.mkdir(parents=True)
+    (live / "config.json").write_text(
+        json.dumps({"trading_budget_usd": 500}), encoding="utf-8"
+    )
+
+    account = load_bot_accounts_status(tmp_path)["accounts"][0]
+
+    assert account["budget_matches_setup"] is True
+    assert account_budget_display(account) == (
+        "Active live hard budget $500.00 USD",
+        None,
+    )
 
 
 def test_load_live_status_exposes_capital_gate_preview(tmp_path: Path) -> None:
