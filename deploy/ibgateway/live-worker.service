@@ -4,6 +4,8 @@ After=ibgateway.service network.target
 Wants=ibgateway.service
 
 [Service]
+TimeoutStartSec=15min
+RuntimeMaxSec=15min
 Type=oneshot
 User=ubuntu
 WorkingDirectory=/opt/autonomous-trade-alerts
@@ -11,4 +13,5 @@ Environment=DISPLAY=:1
 EnvironmentFile=-/etc/autonomous-trade-alerts/paper.env
 Environment=BOT_DEPLOYMENT=paper
 Environment=BOT_STATE_ROOT=/var/lib/autonomous-trade-alerts/paper
+ExecStopPost=/opt/autonomous-trade-alerts-venv/bin/python scripts/report_service_timeout.py --unit %n --state-root /var/lib/autonomous-trade-alerts/paper
 ExecStart=/opt/autonomous-trade-alerts-venv/bin/python -m app.live_worker --mode broker_paper --broker ibkr

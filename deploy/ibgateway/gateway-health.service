@@ -3,6 +3,9 @@ Description=IB Gateway health check (port 4002)
 After=network.target
 
 [Service]
+TimeoutStartSec=5min
+RuntimeMaxSec=5min
 Type=oneshot
 User=ubuntu
+ExecStopPost=/opt/autonomous-trade-alerts-venv/bin/python scripts/report_service_timeout.py --unit %n --state-root /var/lib/autonomous-trade-alerts/paper
 ExecStart=/home/ubuntu/ibc/gateway-health.sh

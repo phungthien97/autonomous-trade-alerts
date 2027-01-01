@@ -195,6 +195,7 @@ units=(
 )
 for unit in "${units[@]}"; do
   sudo install -m 0644 "$APP_ROOT/deploy/ibgateway/$unit" "/etc/systemd/system/$unit"
+  systemd-analyze verify "/etc/systemd/system/$unit" >/dev/null
 done
 sudo install -o ubuntu -g ubuntu -m 0755 \
   "$APP_ROOT/deploy/ibgateway/gateway-health.sh" \

@@ -3,6 +3,7 @@ Description=Compress and prune picker ranking artifacts
 After=network.target
 
 [Service]
+RuntimeMaxSec=15min
 Type=oneshot
 User=ubuntu
 WorkingDirectory=/opt/autonomous-trade-alerts
@@ -11,4 +12,5 @@ Environment=BOT_DEPLOYMENT=paper
 Environment=BOT_STATE_ROOT=/var/lib/autonomous-trade-alerts/paper
 # Initial migration of large artifacts can be CPU-bound; normal weekly runs are short.
 TimeoutStartSec=15min
+ExecStopPost=/opt/autonomous-trade-alerts-venv/bin/python scripts/report_service_timeout.py --unit %n --state-root /var/lib/autonomous-trade-alerts/paper
 ExecStart=/opt/autonomous-trade-alerts-venv/bin/python scripts/report_picker_artifact_retention.py --state-root /var/lib/autonomous-trade-alerts/paper --all-accounts --execute

@@ -8,6 +8,8 @@ StartLimitIntervalSec=30min
 StartLimitBurst=5
 
 [Service]
+TimeoutStartSec=6h
+RuntimeMaxSec=6h
 Type=oneshot
 User=ubuntu
 WorkingDirectory=/opt/autonomous-trade-alerts
@@ -25,4 +27,5 @@ Restart=on-failure
 RestartSec=120
 # Ranking and retry work only; Monday email is sent by picker-summary.service.
 # Client id 7 avoids clash with live-worker (1) and dashboard (9).
+ExecStopPost=/opt/autonomous-trade-alerts-venv/bin/python scripts/report_service_timeout.py --unit %n --state-root /var/lib/autonomous-trade-alerts/paper
 ExecStart=/opt/autonomous-trade-alerts-venv/bin/python -m app.picker_rank
