@@ -149,6 +149,20 @@ def test_scoped_polkit_service_control_is_exact() -> None:
     assert "live-worker.service" not in rule
 
 
+def test_polkit_controllable_services_run_as_ubuntu() -> None:
+    for name in (
+        "ibgateway.service",
+        "streamlit-dashboard.service",
+        "picker-rank.service",
+        "picker-summary.service",
+        "picker-artifact-retention.service",
+    ):
+        text = (DEPLOY / name).read_text(encoding="utf-8")
+        assert "User=ubuntu" in text, name
+        assert "PermissionsStartOnly" not in text
+        assert "AmbientCapabilities" not in text
+
+
 def test_recurring_service_control_paths_do_not_use_sudo() -> None:
     for name in (
         "deploy_paper.sh",

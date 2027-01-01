@@ -2619,15 +2619,13 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ## Suggested first implementation order
 
-The original repair order below has largely been completed. As of the
-2027-01-01 fee-model closeout, the practical order is now:
+The original repair order has been completed through item 30. As of the
+2027-01-01 host-hardening closeout, there is no remaining open implementation
+item in the numbered backlog. The practical order is now:
 
 1. Verify the deployed conservative queued-order expiry behavior (item 18) at
    the next regular-session open; treat any queue-originated fill as an
    incident and close the item only after production expiry evidence exists.
-2. Decide whether to redesign deployment/maintenance root access narrowly
-   enough to reduce the accepted passwordless-sudo residual (item 26). Do not
-   apply a superficial allowlist that remains root-equivalent.
-3. Continue the controlled item-7 forward baseline and collect a real top-up
+2. Continue the controlled item-7 forward baseline and collect a real top-up
    deficit for item 4; these are time/evidence dependent rather than coding
    tasks.
