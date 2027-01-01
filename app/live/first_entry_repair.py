@@ -9,6 +9,7 @@ from pathlib import Path
 from app.atomic import write_json_atomic
 from typing import Any, Mapping, Sequence
 
+from app.live.control_plane import control_plane_lock
 from app.paths import LivePaths
 
 
@@ -98,7 +99,7 @@ def _write_state_atomic(paths: LivePaths, state: Mapping[str, Any]) -> None:
     write_json_atomic(paths.state_path, dict(state), backup=True)
 
 
-def repair_first_entry_state(
+def _repair_first_entry_state_unlocked(
     paths: LivePaths,
     *,
     symbols: Sequence[str],
@@ -163,3 +164,22 @@ def repair_first_entry_state(
     if changed and not dry_run:
         _write_state_atomic(paths, raw)
     return {"dry_run": dry_run, "changed": changed, "skipped": skipped}
+
+def repair_first_entry_state(
+    paths: LivePaths,
+    *,
+    symbols: Sequence[str],
+    positions: Mapping[str, float] | None = None,
+    dry_run: bool = True,
+    quantity_tolerance: float = 1e-6,
+) -> dict[str, Any]:
+    """Repair first-entry metadata inside the shared control-plane lock."""
+    with control_plane_lock(paths.state_path):
+        return _repair_first_entry_state_unlocked(
+            paths,
+            symbols=symbols,
+            positions=positions,
+            dry_run=dry_run,
+            quantity_tolerance=quantity_tolerance,
+        )
+
