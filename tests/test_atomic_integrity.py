@@ -62,7 +62,7 @@ def test_audit_prune_failure_never_exposes_partial_jsonl(tmp_path, monkeypatch):
     assert backup_path_for(path).read_text(encoding="utf-8") == original_text
 
 
-@pytest.mark.parametrize("kind", ["config", "state", "risk"])
+@pytest.mark.parametrize("kind", ["config", "state", "risk", "capital_plan"])
 def test_corrupt_control_plane_file_fails_closed_with_visible_incident(tmp_path, monkeypatch, kind):
     import app.paths as paths_module
     from app import live_worker

@@ -523,3 +523,25 @@ def test_place_market_order_returns_first_execution_fill_time(monkeypatch) -> No
 
     assert result.status == "filled"
     assert result.filled_at == fill_time.isoformat()
+
+
+def test_open_orders_prefers_all_client_request_for_crash_recovery():
+    fake = _FakeIB()
+    fake.managedAccounts = lambda: ["U1", "U2"]
+    fake.reqAllOpenOrders = lambda: [
+        SimpleNamespace(account="U1", orderId=11),
+        SimpleNamespace(account="U2", orderId=22),
+    ]
+    fake.openTrades = lambda: []
+    rows = IbkrBroker(ib=fake).get_open_orders("U2")
+    assert [row.orderId for row in rows] == [22]
+
+
+def test_cancel_order_can_use_all_client_order_rows():
+    fake = _FakeIB()
+    fake.managedAccounts = lambda: ["U1"]
+    order = SimpleNamespace(account="U1", orderId=77)
+    fake.reqAllOpenOrders = lambda: [order]
+    broker = IbkrBroker(ib=fake, account_id="U1")
+    broker.cancel_order("77")
+    assert fake.cancelled == [order]

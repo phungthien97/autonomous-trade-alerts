@@ -19,7 +19,7 @@ class StateIntegrityError(RuntimeError):
 
 
 def validate_critical_json_files(paths) -> None:
-    """Fail fast when config/state/risk is corrupt rather than using defaults.
+    """Fail fast when config/state/risk/capital-plan data is corrupt.
 
     This intentionally validates only presence-as-valid-JSON-object semantics.
     It does not overwrite, quarantine, or silently restore stale backups: a
@@ -29,6 +29,7 @@ def validate_critical_json_files(paths) -> None:
         ("config", paths.config_path),
         ("state", paths.state_path),
         ("risk", paths.risk_path),
+        ("capital_plan", paths.capital_plan_path),
     ):
         if not path.exists():
             continue

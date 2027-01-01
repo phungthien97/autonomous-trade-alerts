@@ -23,6 +23,7 @@ from app.live.control import (
     execute_rebalance_to_equal,
     execute_reduce_to_budget,
     preview_rebalance_from_broker,
+    retry_deferred_allocation,
     schedule_allocation,
     set_daily_order_cap,
     set_trading_budget_usd,
@@ -1864,6 +1865,13 @@ def _render_allocation_section(
             except Exception as exc:  # noqa: BLE001
                 st.error(str(exc))
 
+    if plan and plan.get("status") == "running":
+        st.info(
+            "Allocation execution is marked running. If the worker was interrupted, "
+            "the next worker cycle quarantines it for review instead of retrying blindly."
+        )
+        return
+
     if plan and plan.get("status") in {"scheduled", "partial", "deferred"}:
         note = str(plan.get("note") or "Will use fresh broker positions and prices at the next open.")
         if plan.get("status") == "deferred":
@@ -1873,7 +1881,61 @@ def _render_allocation_section(
             st.caption("It retries every five minutes during US market hours. Protective sells remain active.")
         else:
             st.info(note)
-        if st.button("Cancel allocation", key=widget_key("cancel_capital_plan")):
+
+        if plan.get("status") == "deferred":
+            result = plan.get("result") if isinstance(plan.get("result"), dict) else {}
+            recovery = result.get("recovery") if isinstance(result.get("recovery"), dict) else {}
+            if recovery:
+                st.caption(
+                    "Recovery classification: "
+                    f"{recovery.get('classification') or 'unknown'}; "
+                    f"recorded order events: {int(recovery.get('recorded_order_event_count') or 0)}."
+                )
+                order_ids = [str(x) for x in (recovery.get("recorded_order_ids") or []) if str(x)]
+                if order_ids:
+                    st.caption("Recorded order IDs: " + ", ".join(order_ids[:8]))
+            st.caption(
+                "Retry does not replay stale orders. It first verifies that no broker orders are open, "
+                "then lets the worker calculate a fresh plan from current positions and prices. "
+                "Cancelling the allocation does not cancel broker orders that may already exist."
+            )
+            reviewed = st.checkbox(
+                "I reviewed current broker positions/open orders and approve one fresh allocation replan.",
+                key=widget_key("allocation_retry_reviewed"),
+            )
+            retry_col, cancel_col = st.columns(2)
+            if retry_col.button(
+                "Retry allocation after review",
+                key=widget_key("retry_capital_plan"),
+                disabled=not reviewed,
+            ):
+                broker = None
+                try:
+                    os.environ.setdefault("IB_CLIENT_ID", str(dashboard_ib_client_id()))
+                    from app.broker.ibkr import IbkrBroker
+
+                    broker = IbkrBroker(
+                        dry_run=True,
+                        account_id=live_paths.account_id,
+                        required_deployment=deployment_from_env(),
+                    )
+                    retry_deferred_allocation(
+                        live_paths,
+                        broker=broker,
+                        operator_reviewed=True,
+                    )
+                    st.success("Allocation approved for one fresh worker replan.")
+                    st.rerun()
+                except Exception as exc:  # noqa: BLE001
+                    st.error(str(exc))
+                finally:
+                    ib = getattr(broker, "ib", None) if broker is not None else None
+                    if ib is not None and getattr(ib, "isConnected", lambda: False)():
+                        ib.disconnect()
+            if cancel_col.button("Cancel allocation", key=widget_key("cancel_capital_plan")):
+                cancel_scheduled_allocation(live_paths)
+                st.rerun()
+        elif st.button("Cancel allocation", key=widget_key("cancel_capital_plan")):
             cancel_scheduled_allocation(live_paths)
             st.rerun()
         return

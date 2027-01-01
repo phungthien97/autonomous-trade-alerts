@@ -119,7 +119,12 @@ def capital_plan_summary(result: dict[str, Any] | None) -> dict[str, Any]:
     except (TypeError, ValueError):
         order_count = len(orders)
 
-    if error:
+    recovery = result.get("recovery") if isinstance(result.get("recovery"), dict) else {}
+    if error == "capital_plan_execution_interrupted":
+        classification = str(recovery.get("classification") or "unknown")
+        detail = str(recovery.get("detail") or "Broker outcome is unknown.")
+        base = f"Capital allocation was interrupted and requires operator review ({classification}): {detail}"
+    elif error:
         base = f"Capital allocation needs review: {error}"
     elif status == "partial":
         parts: list[str] = []
@@ -164,6 +169,7 @@ def capital_plan_summary(result: dict[str, Any] | None) -> dict[str, Any]:
         "target_shares": target_set.get("target_shares"),
         "target_set_created_at_utc": target_set.get("created_at_utc"),
         "error": result.get("error"),
+        "recovery": recovery or None,
         "source": "Capital Plan",
         "sleeve": "Portfolio",
         "symbols": symbols,

@@ -8,9 +8,17 @@ import pytest
 from app.account_snapshot import AccountSnapshot
 from app.audit.log import AuditLog
 from app.broker import InMemoryBroker
-from app.live.capital_plan import COMPLETED, DEFERRED, PARTIAL, PENDING, load_capital_plan
+from app.live.capital_plan import (
+    COMPLETED,
+    DEFERRED,
+    PARTIAL,
+    PENDING,
+    RUNNING,
+    load_capital_plan,
+    recover_interrupted_capital_plan,
+)
 from app.live.config import LiveConfig, SymbolParams, load_live_config, save_live_config
-from app.live.control import execute_scheduled_allocation, schedule_allocation
+from app.live.control import execute_scheduled_allocation, retry_deferred_allocation, schedule_allocation
 from app.live.modes import TradingMode
 from app.live.capital_plan import save_capital_plan
 from app.live_worker import run_live_once
@@ -1496,3 +1504,189 @@ def test_reduce_fails_closed_instead_of_state_price_fallback(tmp_path) -> None:
     assert result["target_generation_pending"] is True
     assert result["sells"] == []
     assert not broker.orders
+
+
+class _OpenOrderBroker:
+    def __init__(self, rows=None):
+        self.rows = list(rows or [])
+        self.calls = 0
+
+    def get_open_orders(self, account_id=None):
+        self.calls += 1
+        return list(self.rows)
+
+
+def test_crash_before_order_execution_recovers_as_never_started(tmp_path, monkeypatch) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=100.0, currency="USD")
+
+    class CrashingSnapshotBroker:
+        def get_account_snapshot(self):
+            raise KeyboardInterrupt("injected crash")
+
+    with pytest.raises(KeyboardInterrupt):
+        execute_scheduled_allocation(CrashingSnapshotBroker(), paths=paths)
+
+    crashed = load_capital_plan(paths.capital_plan_path)
+    assert crashed is not None
+    assert crashed.status == RUNNING
+    assert crashed.execution_phase == "starting"
+
+    recovered = recover_interrupted_capital_plan(paths.capital_plan_path, paths.audit_log_path)
+    assert recovered is not None
+    plan = recovered["plan"]
+    assert plan.status == DEFERRED
+    recovery = recovered["recovery"]
+    assert recovery["classification"] == "never_started"
+    assert recovery["recorded_order_event_count"] == 0
+    assert "operator review" in plan.note
+
+
+def test_crash_during_order_execution_without_audit_is_unknown_not_retried(tmp_path, monkeypatch) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=100.0, currency="USD")
+
+    def crashing_rebalance(*_args, **_kwargs):
+        raise KeyboardInterrupt("injected crash")
+
+    monkeypatch.setattr("app.live.control.execute_rebalance_to_equal", crashing_rebalance)
+    with pytest.raises(KeyboardInterrupt):
+        execute_scheduled_allocation(InMemoryBroker(1000.0), paths=paths)
+
+    crashed = load_capital_plan(paths.capital_plan_path)
+    assert crashed is not None
+    assert crashed.status == RUNNING
+    assert crashed.execution_phase == "execution_in_progress"
+
+    recovered = recover_interrupted_capital_plan(paths.capital_plan_path, paths.audit_log_path)
+    assert recovered is not None
+    assert recovered["plan"].status == DEFERRED
+    assert recovered["recovery"]["classification"] == "unknown_no_recorded_order_evidence"
+    # The quarantined deferred plan is not eligible for automatic execution.
+    assert execute_scheduled_allocation(InMemoryBroker(1000.0), paths=paths) is None
+
+
+def test_crash_recovery_detects_recorded_partial_order_evidence(tmp_path, monkeypatch) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=100.0, currency="USD")
+
+    def partially_crashing_rebalance(*_args, **_kwargs):
+        AuditLog(paths.audit_log_path).append(
+            "order_submitted",
+            {"order_id": "crash-1", "symbol": "AAA", "side": "BUY", "quantity": 1.0},
+            actor="worker",
+            cause="capital_plan_execution",
+            initiated_by="user",
+        )
+        raise KeyboardInterrupt("injected crash")
+
+    monkeypatch.setattr("app.live.control.execute_rebalance_to_equal", partially_crashing_rebalance)
+    with pytest.raises(KeyboardInterrupt):
+        execute_scheduled_allocation(InMemoryBroker(1000.0), paths=paths)
+
+    recovered = recover_interrupted_capital_plan(paths.capital_plan_path, paths.audit_log_path)
+    assert recovered is not None
+    recovery = recovered["recovery"]
+    assert recovery["classification"] == "submitted_order_evidence"
+    assert recovery["recorded_order_event_count"] == 1
+    assert recovery["recorded_order_ids"] == ["crash-1"]
+    assert recovered["plan"].status == DEFERRED
+
+
+def test_reviewed_retry_requires_affirmation_broker_and_zero_open_orders(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=100.0, currency="USD")
+    plan = load_capital_plan(paths.capital_plan_path)
+    assert plan is not None
+    plan.status = DEFERRED
+    plan.result = {"recovery": {"classification": "submitted_order_evidence"}}
+    save_capital_plan(paths.capital_plan_path, plan)
+
+    with pytest.raises(ValueError, match="review broker positions"):
+        retry_deferred_allocation(paths, broker=_OpenOrderBroker(), operator_reviewed=False)
+    with pytest.raises(ValueError, match="broker open-order verification"):
+        retry_deferred_allocation(paths, broker=None, operator_reviewed=True)
+    with pytest.raises(RuntimeError, match="still open"):
+        retry_deferred_allocation(paths, broker=_OpenOrderBroker([{"order_id": "open-1"}]), operator_reviewed=True)
+    assert load_capital_plan(paths.capital_plan_path).status == DEFERRED
+
+    empty = _OpenOrderBroker()
+    approved = retry_deferred_allocation(paths, broker=empty, operator_reviewed=True)
+    assert approved["status"] == PARTIAL
+    assert approved["recovery_classification"] == "submitted_order_evidence"
+    assert approved["fresh_replan"] is True
+    assert empty.calls == 1
+    updated = load_capital_plan(paths.capital_plan_path)
+    assert updated is not None and updated.status == PARTIAL
+    assert updated.execution_phase == "operator_retry_approved"
+    rows = AuditLog(paths.audit_log_path).read_all()
+    assert rows[-1]["event_type"] == "capital_plan_retry_approved"
+    assert rows[-1]["cause"] == "capital_plan_retry_approval"
+
+
+def test_worker_startup_janitor_quarantines_stale_running_before_trading_gate(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=100.0, currency="USD")
+    plan = load_capital_plan(paths.capital_plan_path)
+    assert plan is not None
+    plan.status = RUNNING
+    plan.execution_phase = "execution_in_progress"
+    save_capital_plan(paths.capital_plan_path, plan)
+    config = load_live_config(paths.config_path)
+    config.trading_enabled = False
+    save_live_config(paths.config_path, config)
+
+    result = run_live_once(
+        paths,
+        InMemoryBroker(1000.0),
+        RiskController(paths.risk_path),
+        AuditLog(paths.audit_log_path),
+        datetime(2026, 9, 23, 14, 35, tzinfo=timezone.utc),
+        {},
+        {},
+    )
+
+    assert result == {"skipped": "trading_disabled"}
+    recovered = load_capital_plan(paths.capital_plan_path)
+    assert recovered is not None
+    assert recovered.status == DEFERRED
+    assert recovered.result["recovery"]["classification"] == "unknown_no_recorded_order_evidence"
+    rows = AuditLog(paths.audit_log_path).read_all()
+    recovery_rows = [row for row in rows if row.get("cause") == "capital_plan_recovery"]
+    assert len(recovery_rows) == 1
+    assert recovery_rows[0]["payload"]["status"] == DEFERRED
+
+
+def test_main_startup_janitor_runs_before_budget_or_broker_startup(tmp_path, monkeypatch) -> None:
+    import app.paths as paths_module
+    from app import live_worker
+
+    monkeypatch.setattr(live_worker, "ROOT", tmp_path)
+    monkeypatch.setattr(paths_module, "ROOT", tmp_path)
+    monkeypatch.setenv("BOT_DEPLOYMENT", "paper")
+    monkeypatch.setenv("BOT_STATE_ROOT", str(tmp_path))
+    state_dir = tmp_path / "state_live"
+    state_dir.mkdir(parents=True)
+    save_live_config(
+        state_dir / "config.json",
+        LiveConfig(symbols=["AAA"], assets=[SymbolParams("AAA")], trading_enabled=True),
+    )
+    paths = LivePaths(project_root=tmp_path)
+    schedule_allocation(paths, amount=100.0, currency="USD")
+    plan = load_capital_plan(paths.capital_plan_path)
+    assert plan is not None
+    plan.status = RUNNING
+    plan.execution_phase = "execution_in_progress"
+    save_capital_plan(paths.capital_plan_path, plan)
+    monkeypatch.setattr(live_worker, "notify_live_event", lambda *_args, **_kwargs: True)
+
+    assert live_worker.main(["--mode", "broker_paper", "--broker", "memory"]) == 1
+
+    recovered = load_capital_plan(paths.capital_plan_path)
+    assert recovered is not None
+    assert recovered.status == DEFERRED
+    assert recovered.result["recovery"]["classification"] == "unknown_no_recorded_order_evidence"
+    rows = AuditLog(paths.audit_log_path).read_all()
+    assert any(row.get("cause") == "capital_plan_recovery" for row in rows)
+    last_cycle = json.loads((state_dir / "last_cycle.json").read_text(encoding="utf-8"))
+    assert last_cycle["error"] == "missing_trading_budget"

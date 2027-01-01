@@ -31,7 +31,13 @@ from app.live.config import (
     update_live_config,
     trading_budget_or_total_cash,
 )
-from app.live.capital_plan import DEFERRED, PARTIAL, PENDING, load_capital_plan
+from app.live.capital_plan import (
+    DEFERRED,
+    PARTIAL,
+    PENDING,
+    load_capital_plan,
+    recover_interrupted_capital_plan,
+)
 from app.live.capital_plan_audit import (
     append_capital_plan_result_transition,
     capital_plan_summary,
@@ -346,6 +352,46 @@ def _append_equity(path: Path, row: dict) -> None:
         writer.writerow(row)
 
 
+def _quarantine_interrupted_capital_plan(
+    paths: LivePaths,
+    audit: AuditLog,
+    alerts: dict | None,
+    now_utc: datetime,
+) -> dict | None:
+    """Startup janitor for interrupted capital-plan execution.
+
+    Runs before market-data/order-capable paths. A stale ``running`` row is
+    quarantined into deferred review and never retried automatically.
+    """
+    interrupted = recover_interrupted_capital_plan(
+        paths.capital_plan_path,
+        paths.audit_log_path,
+        now=now_utc,
+    )
+    if interrupted is None:
+        return None
+    recovery = dict(interrupted.get("recovery") or {})
+    audit.append(
+        "capital_plan_result",
+        dict(interrupted.get("summary") or {}),
+        actor="worker",
+        cause="capital_plan_recovery",
+        initiated_by="user",
+    )
+    _safe_notify(
+        "risk_alert",
+        "\n".join([
+            "Capital allocation interrupted — review required",
+            "",
+            str(recovery.get("detail") or "Broker outcome is unknown."),
+            f"Classification: {recovery.get('classification') or 'unknown'}",
+            "The plan is deferred and will not retry automatically. Review positions/open orders, then explicitly retry or cancel it on the dashboard.",
+        ]),
+        alerts,
+    )
+    return interrupted
+
+
 def run_live_once(
     paths: LivePaths,
     broker,
@@ -399,6 +445,8 @@ def run_live_once(
             ),
             config.alerts,
         )
+    _quarantine_interrupted_capital_plan(paths, audit, config.alerts, now_utc)
+
     if not risk.trading_enabled or not config.trading_enabled:
         return {"skipped": "trading_disabled"}
 
@@ -2663,6 +2711,12 @@ def main(argv: list[str] | None = None) -> int:
     config = update_live_config(
         paths.config_path,
         lambda current: setattr(current, "mode", mode),
+    )
+    _quarantine_interrupted_capital_plan(
+        paths,
+        audit,
+        config.alerts,
+        datetime.now(timezone.utc),
     )
     if explicit_trading_budget_required(config) and config.trading_budget_usd is None:
         message = "missing explicit trading_budget_usd; refusing broker-order worker startup"

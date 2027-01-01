@@ -166,12 +166,24 @@ class IbkrBroker:
 
     def get_open_orders(self, account_id: str | None = None) -> list[object]:
         account_id = self._account(account_id)
-        rows = list(self.ib.openTrades())
+        # A restarted worker/dashboard normally uses a fresh API client. Prefer
+        # the all-clients request so a still-open order submitted before a
+        # process crash is visible to recovery review; openTrades alone can be
+        # scoped to orders known by the current client/session.
+        req_all = getattr(self.ib, "reqAllOpenOrders", None)
+        if callable(req_all):
+            rows = list(req_all() or [])
+        else:
+            rows = list(self.ib.openTrades())
         if account_id is None:
             return rows
         return [
             row for row in rows
-            if getattr(getattr(row, "order", None), "account", account_id) == account_id
+            if getattr(
+                row if hasattr(row, "account") else getattr(row, "order", None),
+                "account",
+                account_id,
+            ) == account_id
         ]
 
     def search_us_symbols(self, query: str, *, limit: int = 20) -> list[dict[str, str]]:
@@ -401,12 +413,10 @@ class IbkrBroker:
 
     def cancel_order(self, order_id: str, account_id: str | None = None) -> None:
         account_id = self._account(account_id)
-        for trade in self.ib.openTrades():
-            if (
-                str(getattr(trade.order, "orderId", "")) == str(order_id)
-                and (account_id is None or getattr(trade.order, "account", account_id) == account_id)
-            ):
-                self.ib.cancelOrder(trade.order)
+        for row in self.get_open_orders(account_id):
+            order = row if hasattr(row, "account") else getattr(row, "order", None)
+            if order is not None and str(getattr(order, "orderId", "")) == str(order_id):
+                self.ib.cancelOrder(order)
                 return
 
     @staticmethod

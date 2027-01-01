@@ -51,9 +51,11 @@ from app.live.capital_plan import (
     RUNNING,
     cancel_capital_plan,
     load_capital_plan,
+    mark_capital_plan_execution_started,
     plan_budget_usd,
     save_capital_plan,
     schedule_capital_plan,
+    touch_capital_plan_execution,
 )
 from app.live.session import is_us_equity_rth, next_rth_open
 from app.paths import LivePaths, PickerPaths
@@ -337,6 +339,77 @@ def cancel_scheduled_allocation(paths: LivePaths | None = None) -> dict[str, Any
         cause="capital_plan_cancel",
     )
     return {"id": plan.id, "status": plan.status, "note": plan.note}
+
+
+def _broker_open_orders_for_review(broker: Any, account_id: str | None) -> list[Any]:
+    getter = getattr(broker, "get_open_orders", None)
+    if getter is None:
+        raise RuntimeError("broker open-order verification is unavailable; refusing allocation retry")
+    try:
+        rows = getter(account_id=account_id)
+    except TypeError:
+        rows = getter()
+    return list(rows or [])
+
+
+def retry_deferred_allocation(
+    paths: LivePaths | None = None,
+    *,
+    broker: Any | None = None,
+    operator_reviewed: bool = False,
+) -> dict[str, Any]:
+    """Approve one deferred allocation for a fresh worker replan.
+
+    This is deliberately not an automatic retry. Interrupted attempts may have
+    submitted broker orders before the process died. The operator must affirm
+    review, and this control verifies that no broker orders are currently open
+    before requeueing. Execution then plans from fresh positions/prices rather
+    than replaying stale order rows.
+    """
+    if not operator_reviewed:
+        raise ValueError("review broker positions/open orders before approving allocation retry")
+    chosen = _paths(paths)
+    plan = load_capital_plan(chosen.capital_plan_path)
+    if plan is None or plan.status != DEFERRED:
+        raise ValueError("only a deferred allocation can be approved for retry")
+    if broker is None:
+        raise ValueError("broker open-order verification is required before allocation retry")
+    open_orders = _broker_open_orders_for_review(broker, chosen.account_id)
+    if open_orders:
+        raise RuntimeError(
+            f"{len(open_orders)} broker order(s) are still open; cancel/reconcile them before retrying the allocation"
+        )
+    recovery = None
+    if isinstance(plan.result, dict):
+        candidate = plan.result.get("recovery")
+        if isinstance(candidate, dict):
+            recovery = dict(candidate)
+    reviewed_at = datetime.now(timezone.utc).isoformat()
+    plan.status = PARTIAL
+    plan.note = (
+        "Operator reviewed the interrupted/deferred allocation and approved a fresh "
+        "broker-state replan; no stale orders are replayed."
+    )
+    plan.execution_started_at = None
+    plan.execution_heartbeat_at = None
+    plan.execution_attempt_id = None
+    plan.execution_phase = "operator_retry_approved"
+    save_capital_plan(chosen.capital_plan_path, plan)
+    payload = {
+        "id": plan.id,
+        "status": plan.status,
+        "reviewed_at": reviewed_at,
+        "open_order_count": len(open_orders),
+        "recovery_classification": recovery.get("classification") if recovery else None,
+        "fresh_replan": True,
+    }
+    AuditLog(chosen.audit_log_path).append(
+        "capital_plan_retry_approved",
+        payload,
+        actor="user",
+        cause="capital_plan_retry_approval",
+    )
+    return payload
 
 
 def approve_allocation_target_drift(paths: LivePaths | None = None) -> dict[str, Any]:
@@ -1615,6 +1688,7 @@ def execute_scheduled_allocation(
     previous_status = str(plan.status)
     plan.status = RUNNING
     plan.note = None
+    mark_capital_plan_execution_started(plan, now=now)
     save_capital_plan(chosen.capital_plan_path, plan)
     try:
         snapshot = broker.get_account_snapshot()
@@ -1648,6 +1722,8 @@ def execute_scheduled_allocation(
         if not symbols:
             config = load_live_config(chosen.config_path)
             symbols = [str(sym).upper() for sym in config.symbols]
+        touch_capital_plan_execution(plan, "execution_in_progress", now=now)
+        save_capital_plan(chosen.capital_plan_path, plan)
         if budget_usd <= 1e-9:
             # Equalizing active sleeves alone would leave a retired
             # ``exit_only`` sleeve behind. A zero allocation is the explicit
@@ -1714,16 +1790,19 @@ def execute_scheduled_allocation(
             plan.symbols = list(symbols)
         if blocking:
             plan.status = DEFERRED
+            touch_capital_plan_execution(plan, "blocking_review_required", now=now)
             plan.note = "Allocation needs review: " + ", ".join(
                 f"{row.get('symbol', 'unknown')} ({row.get('reason', 'unknown')})" for row in blocking
             )
         elif retryable:
             plan.status = PARTIAL
+            touch_capital_plan_execution(plan, "partial_waiting", now=now)
             plan.note = "Waiting to complete: " + ", ".join(
                 f"{row.get('symbol', 'unknown')} ({row.get('reason', 'waiting')})" for row in retryable
             )
         else:
             plan.status = COMPLETED
+            touch_capital_plan_execution(plan, "completed", now=now)
             plan.note = "Allocation applied using fresh broker positions and prices."
         save_capital_plan(chosen.capital_plan_path, plan)
         return {"status": plan.status, "budget_usd": budget_usd, "symbols": list(symbols), **result}
@@ -1731,6 +1810,7 @@ def execute_scheduled_allocation(
         # Keep it available for a later user review; no hidden retry means no
         # surprise order days after the user scheduled it.
         plan.status = DEFERRED
+        touch_capital_plan_execution(plan, "exception_review_required", now=now)
         plan.note = str(exc)
         save_capital_plan(chosen.capital_plan_path, plan)
         return {

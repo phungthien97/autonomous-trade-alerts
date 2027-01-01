@@ -58,7 +58,9 @@ def _open_order_id(row) -> str | None:
         value = row.get("order_id", row.get("orderId", row.get("id")))
     else:
         order = getattr(row, "order", None)
-        value = getattr(order, "orderId", getattr(row, "order_id", None))
+        value = getattr(order, "orderId", None) if order is not None else None
+        if value in (None, ""):
+            value = getattr(row, "orderId", getattr(row, "order_id", None))
     return str(value) if value not in (None, "") else None
 
 
