@@ -2230,6 +2230,30 @@ grouping/causality/outage presentation without disrupting the baseline.
 
   **Acceptance criteria.** Public password SSH login fails while key access works; dashboard trading controls require authenticated operator identity recorded in audit; sudo/service permissions are documented and minimized.
 
+  **Implementation update — partial, operator-approved scope.** SSH password
+  and keyboard-interactive authentication are disabled, public-key
+  authentication remains enabled, and fail2ban is active with an SSH jail.
+  Both the original operator key and the backup key were re-tested
+  successfully after the change, while a password-only client probe failed
+  with only `publickey` advertised. The sshd pre-change backup is recorded in
+  `docs/host_access_hardening.md`; `deploy/ibgateway/harden_host_access.sh`
+  now provides reproducible report/apply helper behavior. The Streamlit
+  backend remains localhost-only behind Tailscale Serve; direct tailnet access
+  to `100.89.255.114:8501` fails to connect. Tailscale-authenticated operator
+  identity is now required and checked against a server-side allowlist, the
+  production dashboard displayed the authenticated operator caption through
+  the Serve path, and a deployed-code temporary-state probe proved
+  `operator_identity` is centrally attached to audit rows when a request
+  context is bound. Deployment commit `a6c8b20c91ac477cd0142fc0c86f1a33d2944b3d`
+  passed 656 VPS tests.
+
+  This item remains open because broad passwordless sudo is deliberately
+  unchanged. The operator explicitly deferred sudo restriction after reviewing
+  the lockout/automation tradeoff. Current recovery and deployment automation
+  depends on noninteractive root actions, and a superficial `systemctl`/`install`
+  allowlist would remain root-equivalent. `docs/host_access_hardening.md`
+  records this residual and the required redesign-before-restriction approach.
+
 ---
 
 - [ ] **27. P2 — Hard budget is an estimate under market orders, not an absolute fill-cost guarantee**
