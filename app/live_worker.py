@@ -339,6 +339,7 @@ def _pause_for_position_drift(
                 "then acknowledge the risk incident and resume trading.",
             ]),
             alerts,
+            incident_key="position-drift",
         )
 
 
@@ -388,6 +389,7 @@ def _quarantine_interrupted_capital_plan(
             "The plan is deferred and will not retry automatically. Review positions/open orders, then explicitly retry or cancel it on the dashboard.",
         ]),
         alerts,
+        incident_key=f"capital-plan-interrupted-{getattr(interrupted.get('plan'), 'id', 'unknown')}",
     )
     return interrupted
 
@@ -1143,6 +1145,7 @@ def run_live_once(
                     ]
                 ),
                 config.alerts,
+                incident_key=f"short-detected-{symbol}",
             )
             continue
         if exit_pending and broker_shares <= 1e-9:
@@ -1637,6 +1640,7 @@ def run_live_once(
                         ]
                     ),
                     config.alerts,
+                    incident_key=f"daily-order-cap-{symbol}",
                 )
             intent = None
         if intent is not None:
@@ -1705,6 +1709,7 @@ def run_live_once(
                             ]
                         ),
                         config.alerts,
+                        incident_key=f"reject-storm-{symbol}",
                     )
             if _orders_today_for_symbol(raw, symbol) >= order_cap:
                 _, created = risk.trigger("max_orders", now_utc)
@@ -1725,6 +1730,7 @@ def run_live_once(
                             ]
                         ),
                         config.alerts,
+                        incident_key=f"daily-order-cap-{symbol}",
                     )
             if result.status == "filled":
                 qty = intent.quantity
@@ -2444,7 +2450,7 @@ def _set_alert_paths(paths: LivePaths) -> None:
     _ALERT_PATHS = paths
 
 
-def _safe_notify(kind: str, body: str, flags: dict | None) -> None:
+def _safe_notify(kind: str, body: str, flags: dict | None, *, incident_key: str | None = None) -> None:
     try:
         kwargs = {}
         if _ALERT_PATHS is not None:
@@ -2452,6 +2458,8 @@ def _safe_notify(kind: str, body: str, flags: dict | None) -> None:
                 "cooldown_path": _ALERT_PATHS.alert_cooldown_path,
                 "account_id": _ALERT_PATHS.account_id,
             }
+        if incident_key is not None:
+            kwargs["incident_key"] = incident_key
         notify_live_event(kind, body, flags, **kwargs)
     except Exception as exc:  # noqa: BLE001
         print(f"notify_failed kind={kind} error={exc}")
@@ -2666,6 +2674,7 @@ def _fail_closed_integrity(paths: LivePaths, exc: Exception, *, mode_value: str)
             ]
         ),
         None,
+        incident_key=f"state-integrity-{kind}",
     )
     try:
         _write_last_cycle(

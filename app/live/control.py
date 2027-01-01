@@ -136,6 +136,7 @@ def _trigger_order_cap_incident(
             alerts,
             cooldown_path=paths.alert_cooldown_path,
             account_id=paths.account_id,
+            incident_key=f"daily-order-cap-{symbol}",
         )
     except Exception as exc:  # noqa: BLE001
         print(f"notify risk_alert failed: {exc}")

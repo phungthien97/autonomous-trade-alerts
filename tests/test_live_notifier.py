@@ -155,11 +155,12 @@ def test_worker_safe_notify_uses_account_scoped_cooldown(monkeypatch, tmp_path) 
         return True
 
     monkeypatch.setattr(live_worker, "notify_live_event", fake_notify)
-    live_worker._safe_notify("risk_alert", "body", None)
+    live_worker._safe_notify("risk_alert", "body", None, incident_key="daily-order-cap-CRWD")
 
     assert captured["kind"] == "risk_alert"
     assert captured["kwargs"]["account_id"] == "DU111"
     assert captured["kwargs"]["cooldown_path"] == paths.alert_cooldown_path
+    assert captured["kwargs"]["incident_key"] == "daily-order-cap-CRWD"
 
 
 def test_send_signal_email_body_gets_eastern_stamp(monkeypatch) -> None:
