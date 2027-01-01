@@ -51,7 +51,7 @@ Priority meanings:
 | 19 | P1 | Open | Control-plane writes race worker saves | A mid-cycle config/control write was reproduced being overwritten by the worker's stale end-of-cycle save. |
 | 20 | P1 | Done | New-account budget can seed to full account cash | Approved setup budgets are written before activation; broker modes fail closed when missing; explicit zero is full-exit. Deployed and smoke-verified. |
 | 21 | P1 | Done | Paper/live account-type validation is incomplete | Endpoint/account identity now fails closed before order-capable paths; production attestation verified. |
-| 22 | P1 | Open | Safety-critical file writes are not uniformly atomic | Worker state, config, risk, cooldown, and audit-prune writes still have direct-write/truncation risk. |
+| 22 | P1 | **Complete** | Safety-critical file writes are atomic/recoverable | Central durable writes, backups, corruption incidents, and fault-injection tests are implemented and deployed. |
 | 23 | P1 | Open | Manual/maintenance actions can race in-flight orders | Item-14 wrapper preflight hardening is deployed and verified read-only; broader manual-control drain/locking remains open. |
 | 24 | P2 | Open | Worker/picker services lack finite execution timeouts | A hung oneshot can suppress future timer activations indefinitely. |
 | 25 | P2 | Open | Alert cooldowns are mis-scoped and written before send success | Failed emails can be suppressed for six hours; the legacy cross-account cooldown path is still active. |
@@ -1972,13 +1972,65 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
-- [ ] **22. P1 — Safety-critical file writes are not uniformly atomic or recoverable**
+- [x] **22. P1 — Safety-critical file writes are not uniformly atomic or recoverable — CLOSED**
 
   **Problem statement.** Some allocation-control writes are atomic, but important runtime files still use direct writes or whole-file rewrites.
 
   **Evidence.** Worker final `_save_state()`, `save_live_config()`, `RiskController._write()`, alert cooldown writes, and `AuditLog.prune()` use direct `write_text`/rewrite patterns rather than one uniform write-temp/fsync/atomic-replace protocol. A crash or power loss can truncate/corrupt active files. Invalid JSON generally makes the worker fail closed, but recovery becomes manual and avoidable.
 
   **Fix direction.** Use one durable atomic-write helper everywhere, retain last-known-good backups, and define fail-closed corrupted-file behavior with operator alerts.
+
+  **Implementation update — closed and deployed.**
+
+  `app/atomic.py` is now the single durable replacement protocol for regular
+  application state files: a unique same-directory temporary file is written,
+  flushed, file-fsynced, atomically renamed with retry, and followed by a
+  best-effort directory fsync on POSIX. `write_json_atomic()` and
+  `write_text_atomic()` can retain a single-generation `<name>.bak` copy of the
+  pre-write active file. Backups are operator recovery evidence only; the
+  application does not silently treat stale backups as authoritative state.
+
+  The direct-write/rewrite paths identified in this item were converted:
+  worker state and `last_cycle`, live config, risk state, capital plan,
+  execution queue, active selection, allocation target state, outage marker,
+  idempotency records, alert cooldown state, audit pruning, picker/manual
+  artifacts, reports, deployment markers, calibration metadata, and related
+  maintenance scripts. Audit append/prune operations also fsync their file and
+  directory before reporting success. `app/ibc_hardening.py` remains a
+  separate maintenance-script writer because it mutates host configuration and
+  reports rather than trading state; regular application JSON writers no
+  longer use ad hoc temp/rename implementations.
+
+  Corrupt safety-critical `config.json`, `state.json`, or `risk.json` now
+  fails closed before broker startup/order paths. The worker writes an
+  atomic `integrity_incident.json`, appends `state_integrity_failure`, marks
+  the account outage, records `state_integrity_failure` in `last_cycle`, and
+  sends a risk alert. It does not overwrite, delete, quarantine, or silently
+  restore the corrupt file; operator repair/review remains mandatory.
+
+  Fault-injection coverage proves that replacing the active file after a
+  simulated pre-rename interruption raises while preserving the previous
+  byte-for-byte active JSON and cleaning temporary files. Backup tests prove
+  the previous complete JSON generation is retained. Audit-prune injection
+  proves the original JSONL remains intact after interruption, and a later
+  successful prune retains the pre-prune backup. Parameterized worker tests
+  cover corrupt config/state/risk and verify the visible incident, outage,
+  audit row, risk alert, and nonzero worker exit. The full suite passed
+  locally with `613 passed in 16.61s`.
+
+  Deployment evidence: implementation commit `9a8f5730359ffe7b6ac3d4eb5de4e153d407de32`
+  was deployed at approximately `2027-01-01T02:44Z`. The VPS deployment suite
+  passed `613 passed in 16.02s`; the checkout was clean at the exact target.
+  Dashboard, Gateway, Xvfb, API firewall, and worker timer were active. The
+  first post-deploy worker cycle at `2027-01-01T02:46:10.258986+00:00`
+  completed with `ok=True`, no actions, no skip/error, no integrity incident,
+  no outage, unchanged positions (`CRWD=7`, `FTNT=9`), unchanged order
+  counters (`orders_today=2`), and zero leftover temporary files.
+  `state.json.bak` and `config.json.bak` were created after their post-deploy
+  writes; `risk.json.bak` remained absent because the already-valid risk file
+  had not needed a post-deploy mutation. This closes item 22. Control-plane
+  logical lost updates remain separate under item 19: atomic durability does
+  not by itself serialize stale in-memory writers.
 
   **Acceptance criteria.** Fault-injection tests prove interrupted writes never activate partial JSON; corrupt state/config/risk causes a visible fail-closed incident rather than silent defaults; audit pruning is atomic and tested.
 
