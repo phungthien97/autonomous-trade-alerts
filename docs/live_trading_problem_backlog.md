@@ -52,7 +52,7 @@ Priority meanings:
 | 20 | P1 | Done | New-account budget can seed to full account cash | Approved setup budgets are written before activation; broker modes fail closed when missing; explicit zero is full-exit. Deployed and smoke-verified. |
 | 21 | P1 | Done | Paper/live account-type validation is incomplete | Endpoint/account identity now fails closed before order-capable paths; production attestation verified. |
 | 22 | P1 | **Complete** | Safety-critical file writes are atomic/recoverable | Central durable writes, backups, corruption incidents, and fault-injection tests are implemented and deployed. |
-| 23 | P1 | Open | Manual/maintenance actions can race in-flight orders | Item-14 wrapper preflight hardening is deployed and verified read-only; broader manual-control drain/locking remains open. |
+| 23 | P1 | **Complete** | Manual/maintenance actions can race in-flight orders | Shared maintenance locking, natural worker drain, broker quiescence checks, scoped cancellation drain, and deployment/Gateway coordination are implemented and deployed. |
 | 24 | P2 | Open | Worker/picker services lack finite execution timeouts | A hung oneshot can suppress future timer activations indefinitely. |
 | 25 | P2 | Open | Alert cooldowns are mis-scoped and written before send success | Failed emails can be suppressed for six hours; the legacy cross-account cooldown path is still active. |
 | 26 | P1 | Open | Host/dashboard hardening is not live-money ready | SSH password auth, inactive fail2ban, passwordless sudo, and no app-level dashboard authentication remain. |
@@ -1574,7 +1574,7 @@ grouping/causality/outage presentation without disrupting the baseline.
   The narrow correction is now deployed: wait for the service to finish
   naturally, check all-clients open orders, create timestamped backups, and fail
   closed. Use only the deployed corrected wrapper for `restart-verify`. Broader
-  manual-action ordering safety remains tracked in item 23.
+  manual-action ordering safety was subsequently closed in item 23.
 
   **Resolution — controlled activation, 2026-12-31 23:47 UTC.**
 
@@ -1607,9 +1607,9 @@ grouping/causality/outage presentation without disrupting the baseline.
   - The item-7 operator report regenerated successfully at
     `2026-12-31T23:47:42Z`; Stage 1 was `in_progress(1/10)` and Stage 2
     `not_started(0/30)`.
-  - Item 14 is therefore closed. Item 23 remains open only for the broader
-    manual dashboard/maintenance ordering-safety class, not for the specific
-    item-14 wrapper gaps.
+  - Item 14 is therefore closed. Item 23 initially remained open for the
+    broader manual dashboard/maintenance ordering-safety class and is now also
+    closed below.
 
   **Acceptance criteria.**
 
@@ -1906,7 +1906,7 @@ grouping/causality/outage presentation without disrupting the baseline.
   counters (`orders_today=2`), consistent config/risk/last-cycle enablement
   (`True/True/True`), `.control-plane.lock` present, and zero temporary files.
   This closes item 19. Broker-order draining around manual rebalance/reduce
-  and maintenance remains separate under item 23.
+  and maintenance was subsequently closed in item 23.
 
   **Acceptance criteria.** Regression tests prove mid-cycle budget/cap/trading/symbol edits survive or are visibly rejected as conflicts; config and risk cannot diverge silently; routine worker NAV/state writes do not rewrite unrelated controls.
 
@@ -2092,7 +2092,7 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
-- [ ] **23. P1 — Manual and maintenance actions can race or interrupt in-flight broker orders**
+- [x] **23. P1 — Manual and maintenance actions can race or interrupt in-flight broker orders**
 
   **Problem statement.** Manual rebalance/reduce/full-exit flows stop the worker but do not prove broker orders are drained and stable before placing new orders. Before the local preflight correction, the prepared item-14 wrapper stopped only the worker timer, not an already-running worker service.
 
@@ -2130,6 +2130,65 @@ grouping/causality/outage presentation without disrupting the baseline.
   (`CRWD=7`, `FTNT=9`). This does **not** close item 23: manual dashboard
   rebalance/reduce/full-exit flows still need their own termination-during-order
   tests, stable-position verification, and ideally a shared maintenance lock.
+
+  **Implementation update — shared maintenance ordering safety, deployed.**
+
+  Manual dashboard rebalance/reduce/full-exit execution now uses the canonical
+  deployment maintenance lock at `<state-root>/.maintenance.lock` before
+  touching worker or broker state. It stops only `live-worker.timer`, waits for
+  any already-running `live-worker.service` oneshot to finish naturally, and
+  never terminates the service inside broker/order logic. Before planning or
+  submitting manual orders, the broker must prove zero open orders, positions
+  must remain stable across a short settle window, and open orders are checked
+  again after that window. Failure writes a `manual_maintenance_blocked` audit
+  row with cause `manual_order_drain_blocked` and refuses before order
+  submission. If broker state cannot be proven stable, the worker timer remains
+  stopped for operator inspection; after a successful quiescence check, the
+  normal `finally` path restarts the timer when the manual action finishes.
+  Ambiguous open orders are not blindly cancelled by dashboard manual actions
+  because IBKR does not provide reliable bot-versus-manual ownership metadata;
+  refusing is the fail-closed behavior.
+
+  Shared maintenance coordination is now used consistently:
+
+  - dashboard/manual order-capable actions use the Python `FileLock` form of
+    the deployment lock;
+  - the item-14 Gateway hardening wrapper uses POSIX `flock` on the same lock
+    file for both configuration mutation and `restart-verify`;
+  - the Paper deployment script acquires the same lock, stops the worker timer,
+    waits for the worker service to become naturally idle, and no longer stops
+    `live-worker.service` as part of deployment;
+  - the baseline-reset maintenance script uses the same lock and worker-drain
+    helper;
+  - scoped baseline-reset cancellation now waits until cancelled orders
+    disappear from open-order state and verifies stable positions before
+    flattening, while leaving unrelated out-of-scope orders untouched.
+
+  Regression coverage proves an active worker is never terminated and no manual
+  order is submitted while it remains active; open broker orders block manual
+  execution and produce the expected audit row; position changes and orders
+  appearing during the settle window fail closed; scoped cancellation waits for
+  terminal drain visibility; unrelated open orders are not cancelled; and the
+  root maintenance lock serializes concurrent actions. Local full suite:
+  `639 passed in 21.62s`.
+
+  Deployment evidence: implementation commits `cf1a107` and `e56d3bb` were
+  deployed as exact commit `e56d3bb113e2fba5f8bfcbfed8defb6688f8df7d`. The VPS
+  deployment suite passed `639 passed in 17.60s`; the checkout was clean at the
+  exact target; dashboard, Gateway, Xvfb, API firewall, and worker timer were
+  active; both deployment shell scripts passed `bash -n`; static deployed-code
+  inspection found the maintenance module, deployment drain helper, and shared
+  Gateway lock. A live read-only all-clients broker probe returned
+  `open_order_count=0`. A real VPS lock-interoperability probe held the lock
+  with shell `flock`, proved Python `FileLock` acquisition was blocked, and then
+  acquired successfully after shell release. The first post-deploy worker
+  cycle at `2027-01-01T03:37:23.207051+00:00` completed with `ok=True`, no
+  actions, no error/skip, empty queue, positions unchanged (`CRWD=7`,
+  `FTNT=9`), and order counters unchanged (`orders_today=2`, `CRWD=1`,
+  `FTNT=1`). The deployment of this exact commit necessarily used the prior
+  deployment script, so the new deployment-drain path was static/test verified
+  rather than naturally exercised; the worker was confirmed inactive before
+  deployment. Future deployments use the corrected script. This closes item 23.
 
   **Acceptance criteria.** Termination-during-order tests prove manual flow refuses to continue until broker order state is known/stable; item-14 cannot restart Gateway while the worker service is active; config backups exist before every mutation.
 
@@ -2308,10 +2367,8 @@ The original repair order below has largely been completed. As of the
 1. Verify the deployed conservative queued-order expiry behavior (item 18) at
    the next regular-session open; treat any queue-originated fill as an
    incident and close the item only after production expiry evidence exists.
-2. Drain/verify in-flight orders around manual/maintenance operations and add
-   a shared maintenance lock where needed (item 23).
-3. Add finite service timeouts, fix alert cooldown semantics, and complete
+2. Add finite service timeouts, fix alert cooldown semantics, and complete
    host/dashboard hardening (items 24–26).
-4. Continue the controlled item-7 forward baseline only after the execution
+3. Continue the controlled item-7 forward baseline only after the execution
    integrity issues above are closed; treat benchmark output as preliminary
    until then (items 7, 17, and 27).
