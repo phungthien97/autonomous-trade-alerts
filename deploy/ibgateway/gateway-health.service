@@ -6,5 +6,5 @@ After=network.target
 TimeoutStartSec=5min
 Type=oneshot
 User=ubuntu
-ExecStopPost=/opt/autonomous-trade-alerts-venv/bin/python scripts/report_service_timeout.py --unit %n --state-root /var/lib/autonomous-trade-alerts/paper
+ExecStopPost=/opt/autonomous-trade-alerts-venv/bin/python /opt/autonomous-trade-alerts/scripts/report_service_timeout.py --unit %n --state-root /var/lib/autonomous-trade-alerts/paper
 ExecStart=/home/ubuntu/ibc/gateway-health.sh

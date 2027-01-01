@@ -90,7 +90,7 @@ def test_oneshot_services_have_finite_timeouts_and_failure_hooks() -> None:
     }
     for name, (start_timeout, _runtime_timeout) in expectations.items():
         text = (DEPLOY / name).read_text(encoding="utf-8")
-        assert "ExecStopPost=/opt/autonomous-trade-alerts-venv/bin/python scripts/report_service_timeout.py --unit %n" in text
+        assert "ExecStopPost=/opt/autonomous-trade-alerts-venv/bin/python /opt/autonomous-trade-alerts/scripts/report_service_timeout.py --unit %n" in text
         assert f"TimeoutStartSec={start_timeout}" in text
         # RuntimeMaxSec is ignored by systemd for Type=oneshot; TimeoutStartSec
         # is the effective finite lifetime bound for these units.
