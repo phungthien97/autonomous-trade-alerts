@@ -104,6 +104,7 @@ _CAUSE_LABELS = {
     "control_plane_merge": "Control-plane state merge",
     "control_plane_reconciliation": "Control-plane divergence reconciliation",
     "corrupt_control_plane_file": "Corrupt control-plane file",
+    "manual_order_drain_blocked": "Manual order drain blocked",
 }
 
 

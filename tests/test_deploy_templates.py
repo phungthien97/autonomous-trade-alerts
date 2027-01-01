@@ -100,6 +100,8 @@ def test_ibc_incoming_api_hardening_is_reject_and_requires_confirmation() -> Non
     assert "wait_for_worker_idle" in apply_script
     assert "systemctl show live-worker.service -p ActiveState" in apply_script
     assert "scripts/check_ibkr_open_orders.py" in apply_script
+    assert 'MAINTENANCE_LOCK="$STATE_ROOT/.maintenance.lock"' in apply_script
+    assert "flock -w 10 9" in apply_script
     assert "Timestamped config backup:" in apply_script
     assert "mktemp -d" in apply_script
     assert "sha256sum config.ini jts.ini" in apply_script

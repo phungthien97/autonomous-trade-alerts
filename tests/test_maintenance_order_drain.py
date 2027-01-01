@@ -1,0 +1,294 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from app.broker import InMemoryBroker
+from app.live.config import LiveConfig, SymbolParams, save_live_config
+from app.live.control import execute_reduce_to_budget
+from app.live.maintenance import (
+    cancel_scoped_open_orders_and_verify,
+    maintenance_lock,
+    stop_worker_timer_and_wait_idle,
+    verify_broker_ordering_quiescent,
+)
+from app.paths import LivePaths
+
+
+def _paths(tmp_path) -> LivePaths:
+    paths = LivePaths(project_root=tmp_path)
+    paths.state_dir.mkdir(parents=True)
+    save_live_config(
+        paths.config_path,
+        LiveConfig(
+            symbols=["AAA"],
+            assets=[SymbolParams("AAA")],
+            trading_enabled=True,
+            trading_budget_usd=1000.0,
+        ),
+    )
+    return paths
+
+
+def test_root_maintenance_lock_serializes_order_capable_actions(tmp_path) -> None:
+    first = maintenance_lock(tmp_path, timeout_seconds=0.2).acquire()
+    try:
+        with pytest.raises(TimeoutError):
+            maintenance_lock(tmp_path, timeout_seconds=0.2).acquire()
+    finally:
+        first.release()
+
+    second = maintenance_lock(tmp_path, timeout_seconds=0.2).acquire()
+    second.release()
+
+
+def test_worker_pause_stops_only_timer_and_waits_for_natural_idle(monkeypatch) -> None:
+    calls: list[list[str]] = []
+    states = iter(["active", "inactive"])
+    sleeps: list[float] = []
+
+    monkeypatch.setattr(
+        "app.live.maintenance.systemctl",
+        lambda args, *, dry_run=False: calls.append(list(args)),
+    )
+    monkeypatch.setattr(
+        "app.live.maintenance.systemd_active_state",
+        lambda unit: next(states, "inactive"),
+    )
+
+    state = stop_worker_timer_and_wait_idle(
+        timeout_seconds=10,
+        poll_seconds=0.25,
+        sleep_fn=sleeps.append,
+    )
+
+    assert state == "inactive"
+    assert calls == [["stop", "live-worker.timer"]]
+    assert ["stop", "live-worker.service"] not in calls
+    assert sleeps == [0.25]
+
+
+def test_worker_pause_times_out_without_termination(monkeypatch) -> None:
+    calls: list[list[str]] = []
+    ticks = iter([0.0, 0.0, 2.0])
+
+    monkeypatch.setattr(
+        "app.live.maintenance.systemctl",
+        lambda args, *, dry_run=False: calls.append(list(args)),
+    )
+    monkeypatch.setattr("app.live.maintenance.systemd_active_state", lambda unit: "active")
+    monkeypatch.setattr("app.live.maintenance.time.monotonic", lambda: next(ticks, 99.0))
+
+    with pytest.raises(RuntimeError, match="did not become idle"):
+        stop_worker_timer_and_wait_idle(
+            timeout_seconds=1,
+            poll_seconds=0.1,
+            sleep_fn=lambda seconds: None,
+        )
+
+    assert calls == [["stop", "live-worker.timer"]]
+    assert ["stop", "live-worker.service"] not in calls
+
+
+def test_manual_reduce_active_worker_refuses_before_order_submission(tmp_path, monkeypatch) -> None:
+    paths = _paths(tmp_path)
+    broker = InMemoryBroker(0.0, positions={"AAA": 5.0}, last_prices={"AAA": 100.0})
+
+    def active_worker(**kwargs):
+        raise RuntimeError("live-worker.service did not become idle; worker timer remains stopped")
+
+    monkeypatch.setattr("app.live.control.stop_worker_timer_and_wait_idle", active_worker)
+
+    with pytest.raises(RuntimeError, match="did not become idle"):
+        execute_reduce_to_budget(
+            broker,
+            budget_usd=0.0,
+            dry_run=False,
+            paths=paths,
+            pause_worker=True,
+            now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        )
+
+    assert broker.orders == []
+
+
+class OpenOrderMemoryBroker(InMemoryBroker):
+    def __init__(self, *args, open_orders=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.open_order_rows = list(open_orders or [])
+
+    def get_open_orders(self, account_id=None):
+        return list(self.open_order_rows)
+
+
+def test_manual_reduce_open_broker_order_refuses_and_audits(tmp_path, monkeypatch) -> None:
+    paths = _paths(tmp_path)
+    trade = SimpleNamespace(
+        order=SimpleNamespace(orderId=123, action="BUY", totalQuantity=5, account="DUR123"),
+        contract=SimpleNamespace(symbol="AAA"),
+    )
+    broker = OpenOrderMemoryBroker(
+        0.0,
+        positions={"AAA": 5.0},
+        last_prices={"AAA": 100.0},
+        open_orders=[trade],
+    )
+    monkeypatch.setattr("app.live.control.stop_worker_timer_and_wait_idle", lambda **kwargs: "inactive")
+
+    with pytest.raises(RuntimeError, match="order drain verification failed"):
+        execute_reduce_to_budget(
+            broker,
+            budget_usd=0.0,
+            dry_run=False,
+            paths=paths,
+            pause_worker=True,
+            now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        )
+
+    assert broker.orders == []
+    rows = [json.loads(line) for line in paths.audit_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    blocked = [row for row in rows if row.get("event_type") == "manual_maintenance_blocked"]
+    assert len(blocked) == 1
+    assert blocked[0]["cause"] == "manual_order_drain_blocked"
+    assert blocked[0]["payload"]["worker_timer"] == "left_stopped"
+
+
+def test_quiescence_rejects_position_change() -> None:
+    class ChangingBroker:
+        def __init__(self):
+            self.reads = 0
+
+        def get_open_orders(self, account_id=None):
+            return []
+
+        def get_positions(self, account_id=None):
+            self.reads += 1
+            return {"AAA": 5.0 if self.reads == 1 else 4.0}
+
+    with pytest.raises(RuntimeError, match="positions are not stable"):
+        verify_broker_ordering_quiescent(
+            ChangingBroker(),
+            account_id="DUR123",
+            settle_seconds=0.0,
+            sleep_fn=lambda seconds: None,
+        )
+
+
+def test_quiescence_rechecks_orders_after_settle_window() -> None:
+    class AppearingOrderBroker:
+        def __init__(self):
+            self.open_reads = 0
+
+        def get_open_orders(self, account_id=None):
+            self.open_reads += 1
+            if self.open_reads == 1:
+                return []
+            return [SimpleNamespace(order=SimpleNamespace(orderId=9), contract=SimpleNamespace(symbol="AAA"))]
+
+        def get_positions(self, account_id=None):
+            return {"AAA": 5.0}
+
+    with pytest.raises(RuntimeError, match="appeared during stability verification"):
+        verify_broker_ordering_quiescent(
+            AppearingOrderBroker(),
+            account_id="DUR123",
+            settle_seconds=0.0,
+            sleep_fn=lambda seconds: None,
+        )
+
+
+def test_quiescent_broker_returns_stable_summary() -> None:
+    broker = OpenOrderMemoryBroker(0.0, positions={"AAA": 5.0}, last_prices={"AAA": 100.0})
+
+    result = verify_broker_ordering_quiescent(
+        broker,
+        account_id="DUR123",
+        settle_seconds=0.0,
+        sleep_fn=lambda seconds: None,
+    )
+
+    assert result["open_order_count"] == 0
+    assert result["position_symbols"] == 1
+
+
+def test_scoped_cancellation_waits_until_order_disappears() -> None:
+    class DrainBroker:
+        def __init__(self):
+            self.rows = [
+                SimpleNamespace(
+                    order=SimpleNamespace(orderId=11, action="SELL", totalQuantity=5),
+                    contract=SimpleNamespace(symbol="AAA"),
+                )
+            ]
+            self.cancelled: list[str] = []
+
+        def get_open_orders(self, account_id=None):
+            return list(self.rows)
+
+        def cancel_order(self, order_id, account_id=None):
+            self.cancelled.append(str(order_id))
+            self.rows = []
+
+        def get_positions(self, account_id=None):
+            return {"AAA": 5.0}
+
+    broker = DrainBroker()
+
+    result = cancel_scoped_open_orders_and_verify(
+        broker,
+        account_id="DUR123",
+        symbols={"AAA"},
+        timeout_seconds=5,
+        poll_seconds=0.1,
+        settle_seconds=0.0,
+        sleep_fn=lambda seconds: None,
+    )
+
+    assert broker.cancelled == ["11"]
+    assert result["cancelled_order_ids"] == ["11"]
+    assert result["open_order_count"] == 0
+
+
+def test_scoped_cancellation_leaves_unrelated_manual_orders_alone() -> None:
+    class MixedBroker:
+        def __init__(self):
+            self.rows = [
+                SimpleNamespace(
+                    order=SimpleNamespace(orderId=11),
+                    contract=SimpleNamespace(symbol="AAA"),
+                ),
+                SimpleNamespace(
+                    order=SimpleNamespace(orderId=22),
+                    contract=SimpleNamespace(symbol="BBB"),
+                ),
+            ]
+            self.cancelled: list[str] = []
+
+        def get_open_orders(self, account_id=None):
+            return list(self.rows)
+
+        def cancel_order(self, order_id, account_id=None):
+            self.cancelled.append(str(order_id))
+            self.rows = [row for row in self.rows if row.order.orderId != int(order_id)]
+
+        def get_positions(self, account_id=None):
+            return {"AAA": 5.0, "BBB": 1.0}
+
+    broker = MixedBroker()
+
+    result = cancel_scoped_open_orders_and_verify(
+        broker,
+        account_id="DUR123",
+        symbols={"AAA"},
+        timeout_seconds=5,
+        poll_seconds=0.1,
+        settle_seconds=0.0,
+        sleep_fn=lambda seconds: None,
+    )
+
+    assert broker.cancelled == ["11"]
+    assert result["cancelled_order_ids"] == ["11"]
+    assert [row.order.orderId for row in broker.rows] == [22]

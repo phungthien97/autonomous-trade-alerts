@@ -37,6 +37,11 @@ from app.live.allocation_targets import (
     target_set_public_summary,
     sync_rows_from_target_set,
 )
+from app.live.maintenance import (
+    maintenance_lock,
+    stop_worker_timer_and_wait_idle,
+    verify_broker_ordering_quiescent,
+)
 from app.live.order_counters import (
     COUNTED_ORDER_STATUSES,
     orders_today_for_symbol,
@@ -58,7 +63,7 @@ from app.live.capital_plan import (
     touch_capital_plan_execution,
 )
 from app.live.session import is_us_equity_rth, next_rth_open
-from app.paths import LivePaths, PickerPaths
+from app.paths import LivePaths, PickerPaths, ROOT
 from app.picker.active import clear_entry_pending, load_active, save_active
 from app.picker.trend_gate import seeded_bounce_entry
 from app.risk.escalate import RiskController
@@ -1096,10 +1101,25 @@ def _require_rth(now: datetime | None = None) -> None:
 
 
 def _pause_live_worker(*, dry_run: bool) -> None:
-    from app.live.paper_reset import systemctl
+    stop_worker_timer_and_wait_idle(dry_run=dry_run)
 
-    systemctl(["stop", "live-worker.timer"], dry_run=dry_run)
-    systemctl(["stop", "live-worker.service"], dry_run=dry_run)
+
+def _verify_manual_ordering_quiescent(paths: LivePaths, broker: Any) -> dict[str, Any]:
+    """Fail closed before manual orders unless broker order state is stable."""
+    try:
+        return verify_broker_ordering_quiescent(broker, account_id=paths.account_id)
+    except Exception as exc:
+        AuditLog(paths.audit_log_path).append(
+            "manual_maintenance_blocked",
+            {
+                "decision": "Manual order-capable action refused before submission",
+                "reason": str(exc),
+                "worker_timer": "left_stopped",
+            },
+            actor="system",
+            cause="manual_order_drain_blocked",
+        )
+        raise
 
 
 def _resume_live_worker(*, dry_run: bool) -> None:
@@ -1245,11 +1265,14 @@ def execute_rebalance_to_equal(
     execution_initiated_by = "user" if allocation_id else None
 
     worker_paused = False
-    if pause_worker and not dry_run:
-        _pause_live_worker(dry_run=False)
-        worker_paused = True
-
+    manual_lock = None
     try:
+        if pause_worker and not dry_run:
+            manual_lock = maintenance_lock(chosen.project_root or ROOT)
+            manual_lock.acquire()
+            _pause_live_worker(dry_run=False)
+            _verify_manual_ordering_quiescent(chosen, broker)
+            worker_paused = True
         counter_state = _state_for_update(chosen, state)
         reset_order_counters_if_new_day(counter_state, now)
         order_cap = _configured_daily_order_cap(chosen)
@@ -1666,6 +1689,8 @@ def execute_rebalance_to_equal(
                 _resume_live_worker(dry_run=False)
             except Exception as exc:  # noqa: BLE001
                 print(f"rebalance: failed to restart live-worker.timer: {exc}")
+        if manual_lock is not None:
+            manual_lock.release()
 
 
 def execute_scheduled_allocation(
@@ -1855,11 +1880,14 @@ def execute_reduce_to_budget(
         _require_rth(now)
 
     worker_paused = False
-    if pause_worker and not dry_run:
-        _pause_live_worker(dry_run=False)
-        worker_paused = True
-
+    manual_lock = None
     try:
+        if pause_worker and not dry_run:
+            manual_lock = maintenance_lock(chosen.project_root or ROOT)
+            manual_lock.acquire()
+            _pause_live_worker(dry_run=False)
+            _verify_manual_ordering_quiescent(chosen, broker)
+            worker_paused = True
         counter_state = _state_for_update(chosen, state)
         reset_order_counters_if_new_day(counter_state, now)
         order_cap = _configured_daily_order_cap(chosen)
@@ -2080,6 +2108,8 @@ def execute_reduce_to_budget(
                 _resume_live_worker(dry_run=False)
             except Exception as exc:  # noqa: BLE001
                 print(f"reduce: failed to restart live-worker.timer: {exc}")
+        if manual_lock is not None:
+            manual_lock.release()
 
 
 def disable_trading(paths: LivePaths | None = None) -> None:

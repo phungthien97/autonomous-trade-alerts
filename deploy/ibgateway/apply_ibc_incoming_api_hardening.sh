@@ -8,6 +8,7 @@ VENV=/opt/autonomous-trade-alerts-venv
 STATE_ROOT=${BOT_STATE_ROOT:-/var/lib/autonomous-trade-alerts/paper}
 REPORT_DIR="$STATE_ROOT/ibc_hardening_reports"
 PAUSE_FILE="$STATE_ROOT/live-worker.pause"
+MAINTENANCE_LOCK="$STATE_ROOT/.maintenance.lock"
 IBC_CONFIG=${IBC_CONFIG:-/home/ubuntu/ibc/config.ini}
 JTS_INI=${JTS_INI:-/home/ubuntu/Jts/jts.ini}
 API_PORT=${IBKR_API_PORT:-${IB_PORT:-4002}}
@@ -29,6 +30,21 @@ restart-verify  update configuration, restart Gateway, probe localhost and the
                 Set SKIP_UNTRUSTED_PROBE=YES only if there is intentionally no
                 non-local probe path and rejection will be verified another way.
 EOF
+}
+
+acquire_maintenance_lock() {
+  mkdir -p "$STATE_ROOT"
+  # Keep this fd open for the lifetime of the maintenance process. Dashboard
+  # manual order actions use the same file through app.atomic.FileLock/flock.
+  if ! exec 9<>"$MAINTENANCE_LOCK"; then
+    echo "Could not open maintenance lock: $MAINTENANCE_LOCK" >&2
+    return 1
+  fi
+  if ! flock -w 10 9; then
+    echo "Another order-capable maintenance action holds $MAINTENANCE_LOCK" >&2
+    return 1
+  fi
+  echo "Acquired maintenance lock: $MAINTENANCE_LOCK"
 }
 
 run_python() {
@@ -94,6 +110,10 @@ case "$MODE" in
     exit $?
     ;;
   execute)
+    if ! acquire_maintenance_lock; then
+      echo "Refusing configuration mutation without the shared maintenance lock." >&2
+      exit 1
+    fi
     if ! create_config_backups; then
       echo "Could not create timestamped config backups; refusing to mutate configuration." >&2
       exit 1
@@ -119,6 +139,10 @@ if [[ "${CONFIRM_GATEWAY_RESTART:-}" != "YES" ]]; then
 fi
 if [[ ! -x "$VENV/bin/python" ]]; then
   echo "Missing venv python: $VENV/bin/python" >&2
+  exit 1
+fi
+if ! acquire_maintenance_lock; then
+  echo "Refusing Gateway restart without the shared maintenance lock." >&2
   exit 1
 fi
 

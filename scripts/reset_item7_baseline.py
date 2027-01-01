@@ -37,6 +37,11 @@ from app.live.baseline_reset import (
 )
 from app.live.config import load_live_config
 from app.live.control import bot_book_symbols, scoped_bot_positions
+from app.live.maintenance import (
+    cancel_scoped_open_orders_and_verify,
+    maintenance_lock,
+    stop_worker_timer_and_wait_idle,
+)
 from app.live.paper_reset import flatten_longs, systemctl, wait_until_rth
 from app.live.session import is_us_equity_rth, next_rth_open
 from app.paths import LivePaths
@@ -53,7 +58,7 @@ def cancel_account_open_orders(
     *,
     dry_run: bool,
 ) -> int:
-    """Cancel open orders only for symbols in the scoped bot book."""
+    """Cancel scoped bot-book orders only after terminal drain verification."""
     allowed = {str(symbol).upper() for symbol in symbols}
     rows = []
     for trade in broker.get_open_orders(account_id):
@@ -63,14 +68,12 @@ def cancel_account_open_orders(
             rows.append(trade)
     if dry_run:
         return len(rows)
-    ib = getattr(broker, "ib", None)
-    for trade in rows:
-        order = getattr(trade, "order", None)
-        if order is not None and hasattr(ib, "cancelOrder"):
-            ib.cancelOrder(order)
-    if hasattr(ib, "sleep"):
-        ib.sleep(1)
-    return len(rows)
+    result = cancel_scoped_open_orders_and_verify(
+        broker,
+        account_id=account_id,
+        symbols=allowed,
+    )
+    return len(result.get("cancelled_order_ids") or [])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -107,81 +110,85 @@ def main(argv: list[str] | None = None) -> int:
         })
         return 0
 
-    worker_stopped = False
-    worker_pause_path = args.state_root / "live-worker.pause"
-    if not args.no_worker_control:
-        args.state_root.mkdir(parents=True, exist_ok=True)
-        write_json_atomic(worker_pause_path, {
-            "reason": "item7 baseline reset in progress",
-            "account_id": args.account_id,
-            "created_at_utc": datetime.now(timezone.utc).isoformat(),
-        })
-        systemctl(["stop", "live-worker.timer"], dry_run=False)
-        systemctl(["stop", "live-worker.service"], dry_run=False)
-        worker_stopped = True
-
+    maintenance_file_lock = maintenance_lock(args.state_root)
+    maintenance_file_lock.acquire()
     try:
-        if args.wait_for_rth:
-            wait_until_rth()
-        elif not is_us_equity_rth(datetime.now(timezone.utc)):
-            raise RuntimeError(f"not regular hours; next open {next_rth_open(datetime.now(timezone.utc)).isoformat()}")
+        worker_stopped = False
+        worker_pause_path = args.state_root / "live-worker.pause"
+        if not args.no_worker_control:
+            args.state_root.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(worker_pause_path, {
+                "reason": "item7 baseline reset in progress",
+                "account_id": args.account_id,
+                "created_at_utc": datetime.now(timezone.utc).isoformat(),
+            })
+            stop_worker_timer_and_wait_idle(dry_run=False)
+            worker_stopped = True
 
-        archive = archive_live_state(paths, backup_root, label="item7-baseline-reset")
-        broker = IbkrBroker(
-            account_id=args.account_id,
-            required_deployment=deployment_from_env(),
-        )
-        cancelled = cancel_account_open_orders(broker, args.account_id, book, dry_run=False)
-        positions = scoped_bot_positions(paths, broker.get_positions(args.account_id) or {})
-        flatten_longs(
-            broker,
-            positions,
-            dry_run=False,
-            timeout_sec=240,
-            audit=AuditLog(paths.audit_log_path),
-            audit_actor="system",
-            audit_cause="baseline_reset",
-            audit_reason="Item 7 baseline reset flatten",
-        )
-        remaining = scoped_bot_positions(paths, broker.get_positions(args.account_id) or {})
-        if remaining:
-            raise RuntimeError(f"baseline reset refused: bot positions remain after flatten: {remaining}")
+        try:
+            if args.wait_for_rth:
+                wait_until_rth()
+            elif not is_us_equity_rth(datetime.now(timezone.utc)):
+                raise RuntimeError(f"not regular hours; next open {next_rth_open(datetime.now(timezone.utc)).isoformat()}")
 
-        preserve_post_flatten_audit(paths, archive)
-        removed = clear_experiment_files(paths)
-        started_at = datetime.now(timezone.utc)
-        written = write_clean_baseline_state(
-            paths,
-            capital_usd=args.capital_usd,
-            symbols=list(config.symbols),
-            started_at=started_at,
-            archive_dir=archive,
-        )
-        summary = {
-            "status": "reset_complete",
-            "archive_dir": str(archive),
-            "cancelled_open_orders": cancelled,
-            "flattened_positions": positions,
-            "removed_files": removed,
-            "started_at_utc": started_at.isoformat(),
-            "capital_usd": args.capital_usd,
-            "symbols": list(config.symbols),
-            "target_generation": "worker will regenerate whole-share allocation targets from the $10k budget",
-            "baseline_metadata": written["metadata"],
-        }
-        _json(summary)
-    except Exception as exc:
-        _json({
-            "status": "reset_failed",
-            "error": str(exc),
-            "worker_timer": "left stopped; inspect and fix before restarting" if worker_stopped else "unchanged",
-        })
-        return 2
+            archive = archive_live_state(paths, backup_root, label="item7-baseline-reset")
+            broker = IbkrBroker(
+                account_id=args.account_id,
+                required_deployment=deployment_from_env(),
+            )
+            cancelled = cancel_account_open_orders(broker, args.account_id, book, dry_run=False)
+            positions = scoped_bot_positions(paths, broker.get_positions(args.account_id) or {})
+            flatten_longs(
+                broker,
+                positions,
+                dry_run=False,
+                timeout_sec=240,
+                audit=AuditLog(paths.audit_log_path),
+                audit_actor="system",
+                audit_cause="baseline_reset",
+                audit_reason="Item 7 baseline reset flatten",
+            )
+            remaining = scoped_bot_positions(paths, broker.get_positions(args.account_id) or {})
+            if remaining:
+                raise RuntimeError(f"baseline reset refused: bot positions remain after flatten: {remaining}")
 
-    if worker_stopped:
-        worker_pause_path.unlink(missing_ok=True)
-        systemctl(["start", "live-worker.timer"], dry_run=False)
-    return 0
+            preserve_post_flatten_audit(paths, archive)
+            removed = clear_experiment_files(paths)
+            started_at = datetime.now(timezone.utc)
+            written = write_clean_baseline_state(
+                paths,
+                capital_usd=args.capital_usd,
+                symbols=list(config.symbols),
+                started_at=started_at,
+                archive_dir=archive,
+            )
+            summary = {
+                "status": "reset_complete",
+                "archive_dir": str(archive),
+                "cancelled_open_orders": cancelled,
+                "flattened_positions": positions,
+                "removed_files": removed,
+                "started_at_utc": started_at.isoformat(),
+                "capital_usd": args.capital_usd,
+                "symbols": list(config.symbols),
+                "target_generation": "worker will regenerate whole-share allocation targets from the $10k budget",
+                "baseline_metadata": written["metadata"],
+            }
+            _json(summary)
+        except Exception as exc:
+            _json({
+                "status": "reset_failed",
+                "error": str(exc),
+                "worker_timer": "left stopped; inspect and fix before restarting" if worker_stopped else "unchanged",
+            })
+            return 2
+
+        if worker_stopped:
+            worker_pause_path.unlink(missing_ok=True)
+            systemctl(["start", "live-worker.timer"], dry_run=False)
+        return 0
+    finally:
+        maintenance_file_lock.release()
 
 
 if __name__ == "__main__":
