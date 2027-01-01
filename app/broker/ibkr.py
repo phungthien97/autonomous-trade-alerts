@@ -323,16 +323,65 @@ class IbkrBroker:
         wait_timeout_sec: float = 45.0,
         poll_sec: float = 0.25,
     ) -> OrderResult:
-        """Place a DAY RTH market order and wait for a terminal status.
+        """Place a DAY RTH market order and wait for a terminal status."""
+        account_id = self._account(account_id)
+        contract, order = _market_order(symbol, side, quantity)
+        return self._place_order_and_wait(
+            contract,
+            order,
+            quantity=quantity,
+            dry_run=dry_run,
+            account_id=account_id,
+            wait_timeout_sec=wait_timeout_sec,
+            poll_sec=poll_sec,
+        )
+
+    def place_limit_order(
+        self,
+        symbol: str,
+        side: str,
+        quantity: float,
+        limit_price: float,
+        dry_run: bool | None = None,
+        *,
+        account_id: str | None = None,
+        wait_timeout_sec: float = 45.0,
+        poll_sec: float = 0.25,
+    ) -> OrderResult:
+        """Place a DAY RTH limit order and wait for a terminal status."""
+        if float(limit_price) <= 0:
+            return OrderResult("", "rejected", 0.0, 0.0, float(quantity))
+        account_id = self._account(account_id)
+        contract, order = _limit_order(symbol, side, quantity, limit_price)
+        return self._place_order_and_wait(
+            contract,
+            order,
+            quantity=quantity,
+            dry_run=dry_run,
+            account_id=account_id,
+            wait_timeout_sec=wait_timeout_sec,
+            poll_sec=poll_sec,
+        )
+
+    def _place_order_and_wait(
+        self,
+        contract,
+        order,
+        *,
+        quantity: float,
+        dry_run: bool | None,
+        account_id: str | None,
+        wait_timeout_sec: float,
+        poll_sec: float,
+    ) -> OrderResult:
+        """Shared terminal-status/cancel/commission handling for order types.
 
         IBKR often returns ``Submitted`` immediately. The live worker is a
         oneshot that ``disconnect()``s at end of cycle; unfilled DAY orders are
-        then cancelled by the gateway. Waiting here is what lets liquid sells
-        (and slower names like a large NCLH lot) actually fill before teardown.
+        then cancelled by the gateway. Waiting here is what lets liquid orders
+        actually fill before teardown.
         """
-        account_id = self._account(account_id)
         is_dry = self.dry_run if dry_run is None else dry_run
-        contract, order = _market_order(symbol, side, quantity)
         if account_id is not None:
             order.account = account_id
         if is_dry:
@@ -797,6 +846,15 @@ def _market_order(symbol: str, side: str, quantity: float):
     from ib_insync import MarketOrder
 
     order = MarketOrder(side, quantity, tif="DAY")
+    order.outsideRth = False
+    return _stock_contract(symbol), order
+
+
+def _limit_order(symbol: str, side: str, quantity: float, limit_price: float):
+    """US equity DAY RTH limit order used as a cost-capped marketable order."""
+    from ib_insync import LimitOrder
+
+    order = LimitOrder(side, quantity, float(limit_price), tif="DAY")
     order.outsideRth = False
     return _stock_contract(symbol), order
 

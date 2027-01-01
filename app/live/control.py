@@ -42,6 +42,11 @@ from app.live.maintenance import (
     stop_worker_timer_and_wait_idle,
     verify_broker_ordering_quiescent,
 )
+from app.live.order_protection import (
+    max_buy_limit_price,
+    reference_buy_cost_cap,
+    submit_order_with_cost_protection,
+)
 from app.live.order_counters import (
     COUNTED_ORDER_STATUSES,
     orders_today_for_symbol,
@@ -140,6 +145,28 @@ def _trigger_order_cap_incident(
         )
     except Exception as exc:  # noqa: BLE001
         print(f"notify risk_alert failed: {exc}")
+
+
+def _incomplete_order_skip(order: RebalanceOrder, result: Any) -> RebalanceSkip | None:
+    """Visible retry state when a submitted order did not complete its target."""
+    filled = max(0.0, float(getattr(result, "filled_qty", 0.0) or 0.0))
+    if filled + 1e-9 >= float(order.shares):
+        return None
+    status = str(getattr(result, "status", "") or "")
+    if status == "rejected":
+        reason = "order_rejected"
+    elif order.side == "BUY":
+        reason = "cost_cap_unfilled"
+    else:
+        reason = "order_incomplete"
+    return RebalanceSkip(
+        symbol=order.symbol,
+        reason=reason,
+        target_usd=order.target_usd,
+        current_usd=order.current_usd,
+        price=order.price,
+        target_shares=order.target_shares,
+    )
 
 
 def _order_cap_skip(order: RebalanceOrder) -> RebalanceSkip:
@@ -1562,6 +1589,9 @@ def execute_rebalance_to_equal(
             print(
                 f"rebalance: SELL {o.symbol} x {o.shares} -> {getattr(result, 'status', result)}"
             )
+            incomplete = _incomplete_order_skip(o, result)
+            if incomplete is not None:
+                cap_skips.append(incomplete)
             sold_syms.append(o.symbol)
             if ib is not None and hasattr(ib, "sleep"):
                 ib.sleep(1)
@@ -1611,6 +1641,7 @@ def execute_rebalance_to_equal(
         bought_syms: list[str] = []
         submitted_buys: list[RebalanceOrder] = []
         buy_fill_state: dict[str, dict[str, Any]] = {}
+        buy_fee_schedule = default_ibkr_us_stock_schedule()
         for o in plan_buys.buys:
             order_count = orders_today_for_symbol(counter_state, o.symbol)
             if order_count >= order_cap:
@@ -1624,7 +1655,39 @@ def execute_rebalance_to_equal(
                 )
                 print(f"rebalance: BUY {o.symbol} x {o.shares} -> order_cap")
                 continue
-            result = broker.place_market_order(o.symbol, "BUY", o.shares)
+            cost_cap = reference_buy_cost_cap(o.shares, o.price, buy_fee_schedule)
+            limit_price = max_buy_limit_price(o.shares, cost_cap, buy_fee_schedule)
+            if limit_price is None:
+                cap_skips.append(RebalanceSkip(
+                    symbol=o.symbol,
+                    reason="cost_protection_unavailable",
+                    target_usd=o.target_usd,
+                    current_usd=o.current_usd,
+                    price=o.price,
+                    target_shares=o.target_shares,
+                ))
+                AuditLog(chosen.audit_log_path).append(
+                    "skipped",
+                    {
+                        "symbol": o.symbol,
+                        "side": "BUY",
+                        "quantity": float(o.shares),
+                        "reason": "cost protection unavailable",
+                        "approved_cost_cap_usd": cost_cap,
+                    },
+                    actor=execution_actor,
+                    cause=execution_cause,
+                    initiated_by=execution_initiated_by,
+                )
+                print(f"rebalance: BUY {o.symbol} x {o.shares} -> cost_protection_unavailable")
+                continue
+            result = submit_order_with_cost_protection(
+                broker,
+                o.symbol,
+                "BUY",
+                o.shares,
+                limit_price=limit_price,
+            )
             submitted_buys.append(o)
             _record_counted_control_order(
                 chosen,
@@ -1638,13 +1701,18 @@ def execute_rebalance_to_equal(
                                 side="BUY", quantity=o.shares, expected_price=o.price,
                                 reason=execution_reason, sleeve="Base",
                                 estimated_fees=estimate_equity_order_fees("BUY", o.shares, o.price,
-                                    default_ibkr_us_stock_schedule())["total"],
+                                    buy_fee_schedule)["total"],
+                                limit_price=limit_price,
+                                approved_cost_cap_usd=cost_cap,
                                 price_metadata=allocation_price_metadata.get(str(o.symbol).upper()),
                                 actor=execution_actor, cause=execution_cause,
                                 initiated_by=execution_initiated_by)
             print(
                 f"rebalance: BUY {o.symbol} x {o.shares} -> {getattr(result, 'status', result)}"
             )
+            incomplete = _incomplete_order_skip(o, result)
+            if incomplete is not None:
+                cap_skips.append(incomplete)
             filled_qty = float(getattr(result, "filled_qty", 0.0) or 0.0)
             if filled_qty > 1e-9:
                 bought_syms.append(o.symbol)
@@ -1807,6 +1875,8 @@ def execute_scheduled_allocation(
             "hard_budget_drift",
             "target_price_pending",
             "target_generation_pending",
+            "cost_cap_unfilled",
+            "order_incomplete",
         }
         retryable = [row for row in skipped if row.get("reason") in retryable_reasons]
         blocking = [row for row in skipped if row.get("reason") not in retryable_reasons | {"zero_quantity"}]
@@ -2044,6 +2114,16 @@ def execute_reduce_to_budget(
             print(
                 f"reduce: SELL {s.symbol} x {s.shares} -> {getattr(result, 'status', result)}"
             )
+            filled = max(0.0, float(getattr(result, "filled_qty", 0.0) or 0.0))
+            if filled + 1e-9 < float(s.shares):
+                summary["skipped"].append({
+                    "symbol": s.symbol,
+                    "reason": "order_incomplete",
+                    "shares": s.shares,
+                    "filled_qty": filled,
+                    "price": s.price,
+                    "notional": s.notional,
+                })
             if ib is not None and hasattr(ib, "sleep"):
                 ib.sleep(1)
 

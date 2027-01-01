@@ -18,6 +18,8 @@ def record_broker_order(
     sleeve: str | None = None,
     estimated_fees: float | None = None,
     price_metadata: dict | None = None,
+    limit_price: float | None = None,
+    approved_cost_cap_usd: float | None = None,
     actor: str | None = None,
     cause: str | None = None,
     initiated_by: str | None = None,
@@ -44,6 +46,9 @@ def record_broker_order(
         "reason": reason,
         "estimated_fees": estimated_fees,
         "cancellation_reason": getattr(result, "cancellation_reason", None),
+        "limit_price": limit_price,
+        "approved_cost_cap_usd": approved_cost_cap_usd,
+        "order_type": "limit" if limit_price is not None else "market",
     }
     meta = dict(price_metadata or {})
     if meta:

@@ -5,8 +5,14 @@ from dataclasses import dataclass
 from app.fees import estimate_equity_order_fees
 from app.fees.model import FeeSchedule
 from app.account_snapshot import AccountSnapshot
+from app.live.order_protection import (
+    buy_quantity_within_cost_cap,
+    max_buy_limit_price,
+    protection_details,
+    reference_buy_cost_cap,
+)
 from app.live.risk_limits import sell_qty_would_short, would_create_debit
-from app.live.sizing import buy_share_quantity, sell_share_quantity
+from app.live.sizing import sell_share_quantity
 from app.strategy import StrategyState
 
 
@@ -81,22 +87,30 @@ def plan_from_signal(
         # clamp to stale per-symbol sleeve cash that can block whole-share buys.
         cash = float(buy_cash_cap) if buy_cash_cap is not None else float(strategy_state.cash)
         budget = min(cash, account_snapshot.spendable_usd)
-        qty = buy_share_quantity(budget, price, allow_fractional)
+        qty = buy_quantity_within_cost_cap(budget, price, allow_fractional, fee_schedule)
         if qty <= 0:
             return None, "zero quantity"
         fees = estimate_equity_order_fees("BUY", qty, price, fee_schedule)["total"]
         if would_create_debit("BUY", qty * price, fees, account_snapshot):
             spendable = account_snapshot.spendable_usd - fees
-            qty = buy_share_quantity(spendable, price, allow_fractional)
+            qty = buy_quantity_within_cost_cap(spendable, price, allow_fractional, fee_schedule)
             if qty <= 0:
                 return None, "would borrow"
             fees = estimate_equity_order_fees("BUY", qty, price, fee_schedule)["total"]
             if would_create_debit("BUY", qty * price, fees, account_snapshot):
                 return None, "would borrow"
+        reference_cap = reference_buy_cost_cap(qty, price, fee_schedule)
+        approved_cap = min(float(budget), reference_cap)
+        limit_price = max_buy_limit_price(qty, approved_cap, fee_schedule)
+        if limit_price is None:
+            return None, "cost protection unavailable"
+        protection_context = dict(sizing_context or {})
+        protection_context.update(protection_details(qty, price, approved_cap, limit_price))
         return (
             OrderIntent(symbol, "BUY", qty, fees, bar_ts, "buy signal", expected_price=float(price),
+                        limit_price=limit_price,
                         sizing_budget_usd=float(buy_cash_cap) if buy_cash_cap is not None else None,
-                        sizing_context=sizing_context, **oracle_fields),
+                        sizing_context=protection_context, **oracle_fields),
             "planned",
         )
     # Cap sell to broker long shares so stacked submits cannot create a short.

@@ -57,3 +57,19 @@ class BrokerGateway:
         if selected is None:
             return self.inner.place_market_order(symbol, side, quantity)
         return self.inner.place_market_order(symbol, side, quantity, account_id=selected)
+
+    def place_limit_order(self, symbol: str, side: str, quantity: float, limit_price: float, dry_run: bool | None = None, *, account_id: str | None = None) -> OrderResult:
+        selected = account_id or self.account_id
+        if self.mode in (TradingMode.sim, TradingMode.live_dry_run) or dry_run:
+            return OrderResult("blocked", "dry_run", 0.0, 0.0, float(quantity))
+        if self.mode is TradingMode.live and os.environ.get("LIVE_TRADING_CONFIRM") != "YES":
+            return OrderResult("blocked", "rejected", 0.0, 0.0, float(quantity))
+        if self.mode not in (TradingMode.broker_paper, TradingMode.live):
+            return OrderResult("blocked", "rejected", 0.0, 0.0, float(quantity))
+        method = getattr(self.inner, "place_limit_order", None)
+        if not callable(method):
+            return OrderResult("unsupported", "rejected", 0.0, 0.0, float(quantity))
+        self.submit_count += 1
+        if selected is None:
+            return method(symbol, side, quantity, limit_price)
+        return method(symbol, side, quantity, limit_price, account_id=selected)

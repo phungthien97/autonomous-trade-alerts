@@ -51,6 +51,15 @@ class BrokerClient(Protocol):
         self, symbol: str, side: str, quantity: float, account_id: str | None = None
     ) -> OrderResult: ...
 
+    def place_limit_order(
+        self,
+        symbol: str,
+        side: str,
+        quantity: float,
+        limit_price: float,
+        account_id: str | None = None,
+    ) -> OrderResult: ...
+
     def cancel_order(self, order_id: str, account_id: str | None = None) -> None: ...
 
     def supports_fractional(self, symbol: str) -> bool: ...

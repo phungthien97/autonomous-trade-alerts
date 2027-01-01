@@ -1831,6 +1831,17 @@ def _render_allocation_section(
         "session, the bot converts it once into fixed whole-share targets using fresh "
         "prices and FX. Later price movement does not retarget shares."
     )
+    with st.expander("How order cost protection works", expanded=False):
+        st.caption(
+            "Buy orders use regular-hours marketable limit orders rather than uncapped "
+            "market orders. Each limit is derived from the approved per-order modeled "
+            "cost, including published-fee and slippage assumptions. If the price moves "
+            "beyond that cap, the order can cancel and retry later instead of chasing "
+            "the move. The limit strictly caps gross share cost; fee-inclusive cost is "
+            "still model-based because venue fees/rebates and billed commissions can "
+            "differ from estimates. Actual fills remain audited against their reference "
+            "prices for weekly slippage calibration."
+        )
     a, b, c = st.columns(3)
     a.metric("Budget", f"{target_display:,.2f} {display}")
     b.metric("In stocks", shown(invested))

@@ -650,6 +650,59 @@ def test_allocation_respects_existing_shared_daily_order_cap(tmp_path) -> None:
     assert state["orders_today_by_symbol"] == {"AAA": 1}
 
 
+def test_allocation_cost_cap_cancel_retries_instead_of_completing(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=500.0, currency="USD")
+    seen_limits: list[float] = []
+
+    class CostCapCancelBroker(InMemoryBroker):
+        def place_limit_order(self, symbol: str, side: str, quantity: float, limit_price: float):
+            from app.broker.base import OrderResult
+
+            seen_limits.append(float(limit_price))
+            return OrderResult("cancelled-cost-cap", "cancelled", 0.0, 0.0, float(quantity))
+
+    broker = CostCapCancelBroker(1000.0, last_prices={"AAA": 100.0})
+    result = execute_scheduled_allocation(
+        broker,
+        paths=paths,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        entry_closes={"AAA": [98.0] * 20},
+    )
+
+    assert result is not None
+    assert result["status"] == PARTIAL
+    assert seen_limits and all(limit > 0 for limit in seen_limits)
+    assert broker.get_positions() == {}
+    assert any(row["reason"] == "cost_cap_unfilled" for row in result["skipped"])
+    plan = load_capital_plan(paths.capital_plan_path)
+    assert plan is not None and plan.status == PARTIAL
+
+
+def test_allocation_order_rejection_requires_review_instead_of_completing(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    schedule_allocation(paths, amount=500.0, currency="USD")
+
+    class RejectingBroker(InMemoryBroker):
+        def place_limit_order(self, symbol: str, side: str, quantity: float, limit_price: float):
+            from app.broker.base import OrderResult
+
+            return OrderResult("broker-reject", "rejected", 0.0, 0.0, float(quantity))
+
+    result = execute_scheduled_allocation(
+        RejectingBroker(1000.0, last_prices={"AAA": 100.0}),
+        paths=paths,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        entry_closes={"AAA": [98.0] * 20},
+    )
+
+    assert result is not None
+    assert result["status"] == DEFERRED
+    assert any(row["reason"] == "order_rejected" for row in result["skipped"])
+    plan = load_capital_plan(paths.capital_plan_path)
+    assert plan is not None and plan.status == DEFERRED
+
+
 def test_rebalance_dry_run_preview_shows_shared_order_cap(tmp_path) -> None:
     from zoneinfo import ZoneInfo
 

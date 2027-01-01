@@ -6,6 +6,7 @@ from app.audit.log import AuditLog
 from app.broker.base import BrokerClient
 from app.live.idempotency import IdempotencyStore, intent_key
 from app.live.modes import TradingMode
+from app.live.order_protection import submit_order_with_cost_protection
 from app.live.planner import OrderIntent
 from app.live.queue import PendingIntent, PendingIntentStore
 from app.live.sizing import sell_share_quantity
@@ -130,11 +131,20 @@ def execute_intent(
                 cause="strategy_execution",
             )
 
-    result = broker.place_market_order(live_intent.symbol, live_intent.side, live_intent.quantity)
+    result = submit_order_with_cost_protection(
+        broker,
+        live_intent.symbol,
+        live_intent.side,
+        live_intent.quantity,
+        limit_price=live_intent.limit_price,
+    )
     common = {
         "order_id": result.order_id, "status": result.status,
         "symbol": live_intent.symbol, "side": live_intent.side,
         "quantity": float(live_intent.quantity), "expected_price": live_intent.expected_price,
+        "limit_price": getattr(live_intent, "limit_price", None),
+        "order_type": "limit" if live_intent.side == "BUY" else "market",
+        "approved_cost_cap_usd": (getattr(live_intent, "sizing_context", None) or {}).get("approved_cost_cap_usd"),
         "reason": live_intent.reason,
         "source": live_intent.source,
         "sleeve": live_intent.sleeve,

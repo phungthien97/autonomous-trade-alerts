@@ -1411,6 +1411,7 @@ def run_live_once(
                     n_already_long=n_long,
                     price=order_reference_price,
                     allow_fractional=allow_frac,
+                    fee_schedule=fee_schedule,
                 )
                 # Fixed whole-share targets are authoritative. Dollar sleeves are
                 # indicative only; the exact base-cost cap is applied below.
@@ -1454,6 +1455,7 @@ def run_live_once(
                         n_already_long=n_long,
                         price=order_reference_price,
                         allow_fractional=allow_frac,
+                        fee_schedule=fee_schedule,
                     )
 
             if extra_buy_order:

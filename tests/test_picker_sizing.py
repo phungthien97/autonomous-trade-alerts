@@ -1,3 +1,7 @@
+import pytest
+
+from app.fees import default_ibkr_us_stock_schedule
+from app.live.order_protection import reference_buy_cost_cap
 from app.picker.sizing import (
     allocate_priority_sleeves,
     resolve_equal_buy_cash_cap,
@@ -18,7 +22,7 @@ def test_resolve_equal_buy_cash_cap_stretches() -> None:
         n_active_non_exit_only=5,
         n_already_long=0,
         price=800.0,
-    ) == 800.0
+    ) == pytest.approx(reference_buy_cost_cap(1.0, 800.0, default_ibkr_us_stock_schedule()))
 
 
 def test_resolve_equal_buy_cash_cap_keeps_equal_when_fit() -> None:

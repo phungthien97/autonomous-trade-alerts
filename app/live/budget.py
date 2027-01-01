@@ -12,6 +12,7 @@ from math import floor
 from typing import Any, Mapping, Sequence
 
 from app.fees import default_ibkr_us_stock_schedule, estimate_equity_order_fees
+from app.live.order_protection import reference_buy_cost_cap
 
 
 def invested_usd(
@@ -599,21 +600,33 @@ def _clamp_buys_to_cash(
     wants: Sequence[RebalanceOrder],
     available_usd: float,
 ) -> list[RebalanceOrder]:
-    """Shrink whole-share BUY legs until notional fits ``available_usd``."""
+    """Shrink whole-share BUY legs until modeled all-in cost fits cash.
+
+    The limit-order cost cap includes modeled fees/slippage. Clamping only raw
+    notional would leave no room for those modeled costs and would weaken the
+    hard-budget guarantee exactly at the cap boundary.
+    """
     cash = max(0.0, float(available_usd))
     if not wants or cash <= 1e-9:
         return []
+    schedule = default_ibkr_us_stock_schedule()
     # Mutable working set: symbol -> shares, price, meta
     work: list[list[Any]] = [
         [o.symbol, float(o.shares), float(o.price), float(o.target_usd), float(o.current_usd), o.target_shares]
         for o in wants
     ]
+
+    def modeled_cost(shares: float, price: float) -> float:
+        if shares < 1:
+            return 0.0
+        return reference_buy_cost_cap(shares, price, schedule)
+
     while True:
-        total = sum(sh * px for _, sh, px, _, _, _ in work if sh >= 1)
+        total = sum(modeled_cost(sh, px) for _, sh, px, _, _, _ in work)
         if total <= cash + 1e-6:
             break
-        # Drop 1 share from the largest notional leg.
-        candidates = [(i, sh * px) for i, (_, sh, px, _, _, _) in enumerate(work) if sh >= 1]
+        # Drop 1 share from the largest modeled-cost leg.
+        candidates = [(i, modeled_cost(sh, px)) for i, (_, sh, px, _, _, _) in enumerate(work) if sh >= 1]
         if not candidates:
             break
         i, _ = max(candidates, key=lambda row: row[1])

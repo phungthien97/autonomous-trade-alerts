@@ -6,6 +6,9 @@ from dataclasses import dataclass
 from math import floor
 from typing import Mapping, Sequence
 
+from app.fees import default_ibkr_us_stock_schedule
+from app.fees.model import FeeSchedule
+from app.live.order_protection import reference_buy_cost_cap
 from app.live.sizing import buy_share_quantity
 
 
@@ -36,13 +39,15 @@ def resolve_equal_buy_cash_cap(
     n_already_long: int,
     price: float,
     allow_fractional: bool = False,
+    fee_schedule: FeeSchedule | None = None,
 ) -> float:
     """Equal flat-sleeve budget, with 1-share stretch when the equal slot is too small.
 
     Long-term live contract:
     - Prefer equal USD among remaining flats (no forced rebalance of winners).
-    - If whole-share qty at that equal cap is 0 but ``price <= spendable``,
-      stretch the cap to ``price`` so an expensive name can still enter once.
+    - If whole-share qty at that equal cap is 0 but one share's modeled all-in
+      cost fits ``spendable``, stretch the cap to that cost so an expensive
+      name can still enter once.
     - If even 1 share exceeds the whole pool → return the equal cap (planner
       rejects as zero quantity; never borrow).
     """
@@ -57,8 +62,11 @@ def resolve_equal_buy_cash_cap(
         return equal_cap
     if buy_share_quantity(equal_cap, px, allow_fractional) > 0:
         return equal_cap
-    if not allow_fractional and px <= pool + 1e-9:
-        return px
+    if not allow_fractional:
+        schedule = fee_schedule or default_ibkr_us_stock_schedule()
+        one_share_cost = reference_buy_cost_cap(1.0, px, schedule)
+        if one_share_cost <= pool + 1e-9:
+            return one_share_cost
     return equal_cap
 
 

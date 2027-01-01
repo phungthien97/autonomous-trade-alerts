@@ -8,7 +8,7 @@ from app.live.planner import OrderIntent
 
 
 def _intent() -> OrderIntent:
-    return OrderIntent("AAPL", "BUY", 1.0, 0.4, "bar-1", "test")
+    return OrderIntent("AAPL", "BUY", 1.0, 0.4, "bar-1", "test", limit_price=101.0)
 
 
 def test_dry_run_does_not_change_positions(tmp_path) -> None:
@@ -43,7 +43,7 @@ def test_live_mode_changes_positions(tmp_path) -> None:
 
 def test_fill_history_has_expected_price_source_and_sleeve(tmp_path) -> None:
     intent = OrderIntent("AAPL", "BUY", 1.0, 0.4, "hourly-bar-1", "bounce",
-                         expected_price=100.0, source="Manual", sleeve="Base",
+                         expected_price=100.0, source="Manual", sleeve="Base", limit_price=102.0,
                          price_source="ibkr_confirmed_minute_trade_close",
                          price_bar_start="minute-bar-1", price_bar_end="minute-bar-1-end",
                          price_captured_at="captured", price_age_after_end_seconds=960.0,

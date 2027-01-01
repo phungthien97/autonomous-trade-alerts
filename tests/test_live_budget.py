@@ -9,6 +9,7 @@ import pytest
 
 from app.fees.model import FeeSchedule
 from app.fees.model import default_ibkr_us_stock_schedule, estimate_equity_order_fees
+from app.live.order_protection import reference_buy_cost_cap
 from app.live.budget import (
     budget_state,
     effective_buy_pool,
@@ -283,7 +284,9 @@ def test_rebalance_cash_clamp() -> None:
         spendable_usd=50.0,  # can only fund 50 total buys
         bounce_ok={"A": True, "B": True},
     )
-    assert sum(o.notional for o in plan.buys) == pytest.approx(50.0)
+    assert sum(o.notional for o in plan.buys) == pytest.approx(49.0)
+    schedule = default_ibkr_us_stock_schedule()
+    assert sum(reference_buy_cost_cap(o.shares, o.price, schedule) for o in plan.buys) <= 50.0
 
 
 def test_rebalance_budget_zero_sells_all() -> None:

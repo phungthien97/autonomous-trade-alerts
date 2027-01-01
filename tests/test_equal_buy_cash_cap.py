@@ -6,6 +6,7 @@ import pytest
 
 from app.account_snapshot import AccountSnapshot
 from app.fees import default_ibkr_us_stock_schedule
+from app.live.order_protection import reference_buy_cost_cap
 from app.live.planner import plan_from_signal
 from app.picker.sizing import resolve_equal_buy_cash_cap, sleeve_buy_budget
 from app.strategy import StrategyState
@@ -72,7 +73,7 @@ def test_stretch_when_equal_slot_below_one_share() -> None:
         price=800.0,
         allow_fractional=False,
     )
-    assert cap == pytest.approx(800.0)
+    assert cap == pytest.approx(reference_buy_cost_cap(1.0, 800.0, default_ibkr_us_stock_schedule()))
 
 
 def test_no_stretch_when_share_exceeds_entire_pool() -> None:

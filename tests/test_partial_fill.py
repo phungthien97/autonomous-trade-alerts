@@ -11,7 +11,7 @@ def test_partial_fill_cancels_rest_and_keeps_filled_only(tmp_path) -> None:
     broker = InMemoryBroker(1000.0, last_prices={"AAPL": 10.0}, partial_fill_ratio=0.5)
     audit = AuditLog(tmp_path / "audit.jsonl")
     result = execute_intent(
-        OrderIntent("AAPL", "BUY", 4.0, 0.4, "bar-1", "test"),
+        OrderIntent("AAPL", "BUY", 4.0, 0.4, "bar-1", "test", limit_price=11.0),
         broker,
         IdempotencyStore(tmp_path / "id.json"),
         audit,

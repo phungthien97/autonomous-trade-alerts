@@ -70,6 +70,18 @@ class InMemoryBroker:
         self.orders.append(result)
         return result
 
+    def place_limit_order(self, symbol: str, side: str, quantity: float, limit_price: float) -> OrderResult:
+        price = float(self.last_prices[symbol])
+        qty = float(quantity)
+        if float(limit_price) <= 0 or (side == "BUY" and price > float(limit_price) + 1e-9):
+            self._seq += 1
+            order_id = f"mem-{self._seq}"
+            status = "rejected" if float(limit_price) <= 0 else "cancelled"
+            result = OrderResult(order_id, status, 0.0, 0.0, qty)
+            self.orders.append(result)
+            return result
+        return self.place_market_order(symbol, side, quantity)
+
     def _apply_fill(self, symbol: str, side: str, qty: float, price: float) -> bool | None:
         if side == "BUY":
             cost = qty * price
