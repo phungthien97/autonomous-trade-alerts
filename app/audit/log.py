@@ -32,6 +32,14 @@ class AuditLog:
         }
         if actor is not None:
             row["actor"] = str(actor)
+        try:
+            from app.operator_context import current_operator_identity
+
+            operator_identity = current_operator_identity()
+        except Exception:  # noqa: BLE001 - audit must remain writable outside request contexts
+            operator_identity = None
+        if operator_identity:
+            row["operator_identity"] = operator_identity
         if cause is not None:
             row["cause"] = str(cause)
         if initiated_by is not None:
