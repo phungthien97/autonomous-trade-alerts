@@ -30,6 +30,23 @@ def test_environment_and_worker_mode_must_match(tmp_path):
         prepare_deployment_root(tmp_path, "live_dry_run", env={"BOT_DEPLOYMENT": "paper", "BOT_STATE_ROOT": str(tmp_path)})
 
 
+def test_paper_worker_cli_missing_explicit_budget_fails_before_broker_startup(tmp_path, monkeypatch):
+    import app.paths as paths_module
+    from app import live_worker
+
+    monkeypatch.setattr(live_worker, "ROOT", tmp_path)
+    monkeypatch.setattr(paths_module, "ROOT", tmp_path)
+    monkeypatch.setenv("BOT_DEPLOYMENT", "paper")
+    monkeypatch.setenv("BOT_STATE_ROOT", str(tmp_path))
+
+    assert live_worker.main(["--mode", "broker_paper", "--broker", "memory"]) == 1
+    assert configured_deployment(tmp_path) == "paper"
+    last_cycle = json.loads((tmp_path / "state_live" / "last_cycle.json").read_text())
+    assert last_cycle["ok"] is False
+    assert last_cycle["error"] == "missing_trading_budget"
+    assert not (tmp_path / "state_live" / "outage.json").exists()
+
+
 def test_paper_worker_cli_stamps_deployment_root_before_price_fetch(tmp_path, monkeypatch):
     import app.paths as paths_module
     from app import live_worker
@@ -39,6 +56,12 @@ def test_paper_worker_cli_stamps_deployment_root_before_price_fetch(tmp_path, mo
     monkeypatch.setenv("BOT_DEPLOYMENT", "paper")
     monkeypatch.setenv("BOT_STATE_ROOT", str(tmp_path))
     monkeypatch.setattr(live_worker, "_latest_prices", lambda *_args, **_kwargs: ({}, {}, {}, "test"))
+
+    from app.live.config import LiveConfig, save_live_config
+
+    state_dir = tmp_path / "state_live"
+    state_dir.mkdir()
+    save_live_config(state_dir / "config.json", LiveConfig(trading_budget_usd=1000.0))
 
     assert live_worker.main(["--mode", "broker_paper", "--broker", "memory"]) == 1
     assert configured_deployment(tmp_path) == "paper"

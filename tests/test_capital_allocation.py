@@ -25,7 +25,10 @@ def _paths(tmp_path) -> LivePaths:
     paths.state_dir.mkdir(parents=True)
     save_live_config(
         paths.config_path,
-        LiveConfig(symbols=["AAA"], assets=[SymbolParams("AAA")], trading_enabled=True),
+        LiveConfig(
+            symbols=["AAA"], assets=[SymbolParams("AAA")], trading_enabled=True,
+            trading_budget_usd=1000.0,
+        ),
     )
     return paths
 
@@ -200,6 +203,7 @@ def test_worker_preserves_allocation_state_written_during_cycle(tmp_path) -> Non
             mode=TradingMode.broker_paper,
             symbols=["AAA"],
             total_cash=1000.0,
+            trading_budget_usd=1000.0,
             assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
             trading_enabled=True,
         ),
@@ -250,6 +254,7 @@ def test_partial_allocation_allows_protective_strategy_sell(tmp_path, monkeypatc
         LiveConfig(
             mode=TradingMode.broker_paper,
             symbols=["AAA"],
+            trading_budget_usd=1000.0,
             assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=4.0)],
             trading_enabled=True,
         ),
@@ -391,6 +396,7 @@ def test_worker_does_not_update_first_entry_peak_from_pre_entry_bar(tmp_path) ->
             mode=TradingMode.broker_paper,
             symbols=["AAA"],
             total_cash=1000.0,
+            trading_budget_usd=1000.0,
             assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
             trading_enabled=True,
         ),
@@ -450,6 +456,7 @@ def test_worker_allocation_order_cap_is_shared_and_visible(tmp_path) -> None:
             mode=TradingMode.broker_paper,
             symbols=["AAA"],
             total_cash=1000.0,
+            trading_budget_usd=1000.0,
             daily_order_cap=1,
             assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
             trading_enabled=True,
@@ -1025,6 +1032,7 @@ def test_worker_preserves_fresh_topup_trough_written_during_cycle(tmp_path) -> N
             mode=TradingMode.broker_paper,
             symbols=["AAA"],
             total_cash=1000.0,
+            trading_budget_usd=1000.0,
             assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
             trading_enabled=True,
         ),
@@ -1108,6 +1116,7 @@ def test_worker_topup_gate_preview_does_not_seed_persistent_trough_after_hours(t
             mode=TradingMode.broker_paper,
             symbols=["AAA"],
             total_cash=1000.0,
+            trading_budget_usd=1000.0,
             assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
             trading_enabled=True,
         ),

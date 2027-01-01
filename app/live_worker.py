@@ -23,7 +23,13 @@ from app.broker.base import order_fill_timestamp
 from app.broker.memory import InMemoryBroker
 from app.fees import default_ibkr_us_stock_schedule, estimate_equity_order_fees
 from app.broker.gateway import BrokerGateway
-from app.live.config import bootstrap_live_state, load_live_config, save_live_config
+from app.live.config import (
+    bootstrap_live_state,
+    explicit_trading_budget_required,
+    load_live_config,
+    save_live_config,
+    trading_budget_or_total_cash,
+)
 from app.live.capital_plan import DEFERRED, PARTIAL, PENDING, load_capital_plan
 from app.live.capital_plan_audit import (
     append_capital_plan_result_transition,
@@ -388,6 +394,18 @@ def run_live_once(
     if not risk.trading_enabled or not config.trading_enabled:
         return {"skipped": "trading_disabled"}
 
+    if explicit_trading_budget_required(config) and config.trading_budget_usd is None:
+        print("missing explicit trading_budget_usd; refusing broker-order cycle")
+        return {
+            "actions": [],
+            "mode": config.mode.value,
+            "decisions": [],
+            "rth_ok": is_us_equity_rth(now_utc),
+            "skipped": "missing_trading_budget",
+            "trading_enabled": False,
+            "use_account_cash": bool(config.use_account_cash),
+        }
+
     picker_paths = PickerPaths(project_root=paths.project_root, account_id=paths.account_id)
     rth_ok = is_us_equity_rth(now_utc)
     pending_before_apply = load_pending(picker_paths.pending_selection_path)
@@ -501,14 +519,10 @@ def run_live_once(
 
     fee_schedule = default_ibkr_us_stock_schedule()
     snapshot = broker.get_account_snapshot()
-    # Seed the USD wallet before allocation targets are calculated on the
-    # first worker cycle; otherwise first-run base targets are incorrectly 0.
-    if config.use_account_cash and config.trading_budget_usd is None:
-        seed = max(0.0, float(snapshot.spendable_usd))
-        if seed > 0:
-            config.trading_budget_usd = seed
-            save_live_config(paths.config_path, config)
-            print(f"seeded trading_budget_usd={seed:.2f} from spendable_usd")
+    # Never infer the hard wallet from whole-account cash. Order-enabled
+    # broker modes fail closed above when the explicit budget is absent;
+    # legacy non-ordering simulations use total_cash only through the
+    # explicit-preserving helper below.
     actions: list[str] = []
     decisions: list[dict] = []
     idem = IdempotencyStore(paths.idempotency_path)
@@ -537,11 +551,7 @@ def run_live_once(
         for symbol in config.symbols
         if not (active_flags.get(str(symbol).upper()) and active_flags[str(symbol).upper()].exit_only)
     ]
-    allocation_budget_usd = float(
-        config.trading_budget_usd
-        if config.trading_budget_usd is not None
-        else config.total_cash
-    )
+    allocation_budget_usd = float(trading_budget_or_total_cash(config))
     allocation_signature = build_allocation_signature(allocation_symbols, allocation_budget_usd)
     previous_signature = raw.get("allocation_signature")
     existing_target_set = raw.get("allocation_target_set")
@@ -624,7 +634,7 @@ def run_live_once(
                 raw,
                 TargetGenerationError(message),
                 symbols=list(allocation_price_symbols),
-                budget_usd=float(config.trading_budget_usd if config.trading_budget_usd is not None else config.total_cash),
+                budget_usd=float(trading_budget_or_total_cash(config)),
                 source="worker_allocation",
             )
             raw["allocation_target_error"] = message
@@ -636,7 +646,7 @@ def run_live_once(
                 raw,
                 TargetGenerationError(message),
                 symbols=list(allocation_price_symbols),
-                budget_usd=float(config.trading_budget_usd if config.trading_budget_usd is not None else config.total_cash),
+                budget_usd=float(trading_budget_or_total_cash(config)),
                 source="worker_allocation",
             )
             raw["allocation_target_error"] = message
@@ -660,11 +670,7 @@ def run_live_once(
                 symbol: float(live_positions.get(symbol, 0.0) or 0.0) for symbol in exit_symbols
             }
             exit_only_invested = invested_usd(exit_positions, mark_prices)
-            wallet_usd = float(
-                config.trading_budget_usd
-                if config.trading_budget_usd is not None
-                else config.total_cash
-            )
+            wallet_usd = float(trading_budget_or_total_cash(config))
             prior_target_id = str((raw.get("allocation_target_set") or {}).get("target_set_id") or "")
             target_created_at = now_utc.isoformat()
             target_prices = dict(allocation_oracle_prices)
@@ -841,11 +847,7 @@ def run_live_once(
         raw["cash_usd"] = report.corrected.cash
         snapshot = broker.get_account_snapshot()
         config = load_live_config(paths.config_path)
-        allocation_budget_usd = float(
-            config.trading_budget_usd
-            if config.trading_budget_usd is not None
-            else config.total_cash
-        )
+        allocation_budget_usd = float(trading_budget_or_total_cash(config))
         allocation_signature = build_allocation_signature(allocation_symbols, allocation_budget_usd)
         capital_plan = load_capital_plan(paths.capital_plan_path)
         capital_pending = bool(capital_plan and capital_plan.status in {PENDING, PARTIAL, DEFERRED})
@@ -868,7 +870,7 @@ def run_live_once(
     allocation_price_guard_blocks_buys = bool(rth_ok and allocation_price_symbols and not allocation_oracle_available)
     allocation_invested = invested_usd(allocation_positions, allocation_prices)
     allocation_budget = budget_state(
-        float(config.trading_budget_usd or config.total_cash),
+        float(trading_budget_or_total_cash(config)),
         cash_usd=float(snapshot.spendable_usd), invested_usd=allocation_invested,
     ).effective_usd
     allocation_targets = {
@@ -935,7 +937,7 @@ def run_live_once(
         # Do not corrupt base/extra sleeve accounting when the allocation
         # oracle is unavailable. Reuse the prior ledger and block buys below.
         allocation_state = prior_allocation or AllocationState(
-            configured_budget_usd=float(config.trading_budget_usd or config.total_cash),
+            configured_budget_usd=float(trading_budget_or_total_cash(config)),
             priority=list(allocation_priority),
         )
     extra_bounce_signals: dict[str, bool] = {}
@@ -1302,7 +1304,7 @@ def run_live_once(
                 marks = dict(allocation_prices)
                 invested = invested_usd(live_pos, marks)
                 account_budget = budget_state(
-                    float(config.trading_budget_usd or 0.0),
+                    float(trading_budget_or_total_cash(config)),
                     cash_usd=float(snapshot.spendable_usd),
                     invested_usd=invested,
                 )
@@ -1375,7 +1377,7 @@ def run_live_once(
                     live_pos = broker.get_positions()
                     invested = invested_usd(live_pos, allocation_prices)
                     account_budget = budget_state(
-                        float(config.trading_budget_usd or config.total_cash),
+                        float(trading_budget_or_total_cash(config)),
                         cash_usd=float(snapshot.spendable_usd),
                         invested_usd=invested,
                     )
@@ -1416,7 +1418,7 @@ def run_live_once(
                     if n_active > 0 else 0.0
                 )
                 buy_sizing_context = {
-                    "configured_budget_usd": float(config.trading_budget_usd or 0.0),
+                    "configured_budget_usd": float(trading_budget_or_total_cash(config)),
                     "effective_budget_usd": float(sizing_budget),
                     "invested_before_buy_usd": float(invested),
                     "spendable_before_buy_usd": float(snapshot.spendable_usd),
@@ -2062,7 +2064,7 @@ def run_live_once(
             prices=allocation_end_marks,
             cash_usd=float(end_snapshot.spendable_usd),
             budget_usd=budget_state(
-                float(config.trading_budget_usd or config.total_cash),
+                float(trading_budget_or_total_cash(config)),
                 cash_usd=float(end_snapshot.spendable_usd), invested_usd=end_invested,
             ).effective_usd,
             existing=allocation_state,
@@ -2115,7 +2117,7 @@ def run_live_once(
     )
     raw["invested_usd"] = end_invested
     budget_view = budget_state(
-        float(config.trading_budget_usd or 0.0),
+        float(trading_budget_or_total_cash(config)),
         cash_usd=float(end_snapshot.spendable_usd),
         invested_usd=end_invested,
     )
@@ -2522,6 +2524,20 @@ def main(argv: list[str] | None = None) -> int:
     from app.live.config import save_live_config
 
     save_live_config(paths.config_path, config)
+    if explicit_trading_budget_required(config) and config.trading_budget_usd is None:
+        message = "missing explicit trading_budget_usd; refusing broker-order worker startup"
+        print(message, file=sys.stderr)
+        _write_last_cycle(
+            paths,
+            {
+                "ok": False,
+                "error": "missing_trading_budget",
+                "reason": message,
+                "at_utc": datetime.now(timezone.utc).isoformat(),
+                "mode": config.mode.value,
+            },
+        )
+        return 1
     if args.broker == "ibkr":
         from app.broker.ibkr import IbkrBroker
 

@@ -24,8 +24,9 @@ class LiveConfig:
     mode: TradingMode = TradingMode.live_dry_run
     symbols: list[str] = field(default_factory=list)
     total_cash: float = 1000.0
-    # Max USD the bot may keep invested (wallet). None = not seeded yet;
-    # worker seeds once from spendable_usd. Not auto-tracked to full equity.
+    # Max USD the bot may keep invested (wallet). None means the operator has
+    # not configured an explicit hard budget; order-enabled broker modes must
+    # fail closed rather than inferring one from whole-account cash.
     trading_budget_usd: float | None = None
     assets: list[SymbolParams] = field(default_factory=list)
     trading_enabled: bool = True
@@ -52,6 +53,26 @@ class LiveConfig:
     def __post_init__(self) -> None:
         if not self.assets:
             self.assets = [SymbolParams(symbol=symbol) for symbol in self.symbols]
+
+
+def explicit_trading_budget_required(config: LiveConfig) -> bool:
+    """Whether this config can reach an order-enabled broker mode."""
+    return config.mode in {
+        TradingMode.broker_paper,
+        TradingMode.live,
+    }
+
+
+def trading_budget_or_total_cash(config: LiveConfig) -> float:
+    """Return the explicit USD budget, preserving zero as a real value.
+
+    ``total_cash`` is only the legacy fallback for non-ordering simulation
+    configurations. It must never be substituted when an operator has
+    intentionally set ``trading_budget_usd`` to zero.
+    """
+    if config.trading_budget_usd is not None:
+        return float(config.trading_budget_usd)
+    return float(config.total_cash)
 
 
 def symbols_from_active_selection(project_root: Path) -> list[str]:

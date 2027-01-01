@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.accounts import AccountRegistry, BotAccount, validate_account_id
+from app.live.config import LiveConfig, save_live_config
 from app.paths import LivePaths, PickerPaths
 
 
@@ -80,11 +81,19 @@ def add_bot_account(
         return SetupResult(False, "budget_exceeds_available_usd",
                            additional_usd_required=round(budget_usd - available_usd, 2))
     record = BotAccount(account_id, alias, float(budget_usd), stock_source, "inactive")
-    live_dir = LivePaths(project_root, account_id).state_dir
+    live_paths = LivePaths(project_root, account_id)
+    live_dir = live_paths.state_dir
     picker_dir = PickerPaths(project_root, account_id).state_dir
     live_dir.mkdir(parents=True, exist_ok=True)
     try:
         picker_dir.mkdir(parents=True, exist_ok=True)
+        # Bind the operator-approved hard budget before the account can become
+        # ready. The worker must never infer this control from whole-account
+        # cash after activation.
+        save_live_config(
+            live_paths.config_path,
+            LiveConfig(trading_budget_usd=float(budget_usd)),
+        )
         registry.save({**existing, account_id: record})
     except Exception:
         # Do not leave a half-added account visible or usable.

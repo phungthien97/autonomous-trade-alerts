@@ -697,10 +697,14 @@ def live_money_snapshot(
     withdrawable_usd = None
     if use_account_cash and spendable_for_shares is not None:
         # Raw unused (budget - invested), for metrics.
-        unused_raw = effective_buy_pool(
-            trading_budget_usd,
-            invested_usd=invested_usd_marks,
-            spendable_usd=float(spendable_for_shares),
+        unused_raw = (
+            effective_buy_pool(
+                float(trading_budget_usd),
+                invested_usd=invested_usd_marks,
+                spendable_usd=float(spendable_for_shares),
+            )
+            if trading_budget_usd is not None
+            else None
         )
         pos_map = {
             str(r.get("symbol") or "").upper(): float(r.get("shares") or 0.0)

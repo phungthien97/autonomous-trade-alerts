@@ -72,19 +72,18 @@ def deployable_budget_usd(
 
 
 def effective_buy_pool(
-    budget_usd: float | None,
+    budget_usd: float,
     *,
     invested_usd: float,
     spendable_usd: float,
 ) -> float:
-    """USD available for new flat BUYs (raw unused, before equal-sleeve reserve).
+    """USD available for new flat BUYs from an explicit hard wallet.
 
-    When ``budget_usd`` is None (legacy), fall back to full spendable (old
-    whole-account behavior). Prefer seeding a budget so this path is unused.
+    Missing budgets must be rejected by the caller before order sizing; this
+    helper deliberately has no whole-account-cash fallback. Explicit zero is
+    a real budget and therefore leaves no buy pool.
     """
     spendable = max(0.0, float(spendable_usd))
-    if budget_usd is None:
-        return spendable
     unused = max(0.0, float(budget_usd) - max(0.0, float(invested_usd)))
     return min(unused, spendable)
 

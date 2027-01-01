@@ -16,6 +16,7 @@ def test_apply_to_live_config_updates_symbols_preserves_mode(tmp_path: Path) -> 
             symbols=["MSFT", "AAPL", "SMH"],
             trading_enabled=True,
             total_cash=1000.0,
+            trading_budget_usd=1000.0,
             assets=[SymbolParams("MSFT"), SymbolParams("AAPL"), SymbolParams("SMH")],
         ),
     )
@@ -30,6 +31,7 @@ def test_apply_to_live_config_updates_symbols_preserves_mode(tmp_path: Path) -> 
     raw = json.loads(config_path.read_text(encoding="utf-8"))
     assert raw["mode"] == "broker_paper"
     assert raw["trading_enabled"] is True
+    assert raw["trading_budget_usd"] == 1000.0
     assert raw["symbols"] == ["NVDA", "AAPL", "MSFT"]
     by_sym = {a["symbol"]: a for a in raw["assets"]}
     assert by_sym["NVDA"]["buy_rise_pct"] == 2.5

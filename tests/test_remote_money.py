@@ -239,6 +239,7 @@ def test_account_mode_ignores_stale_long_sleeve_cash() -> None:
             {"symbol": "P", "buy_rise": 0.01, "sell_drop": 0.05, "awaiting_first_buy": True},
         ],
         use_account_cash=True,
+        trading_budget_usd=1_000_000.0,
         broker_cash=400_000.0,
         broker_equity=1_000_000.0,
         broker_stock_value=600_000.0,
@@ -266,6 +267,23 @@ def test_account_mode_ignores_stale_long_sleeve_cash() -> None:
     assert by_sym["P"]["reason"].startswith("Waiting:")
     assert by_sym["P"]["flag"] == "awaiting buy"
     assert by_sym["P"]["orders_today"] == 1
+
+
+def test_missing_explicit_budget_does_not_display_whole_account_buy_pool() -> None:
+    snap = live_money_snapshot(
+        positions=[{"symbol": "P", "shares": 0.0, "last_price": 120.0}],
+        total_cash=1_000_000.0,
+        symbols=["P"],
+        use_account_cash=True,
+        trading_budget_usd=None,
+        broker_cash=400_000.0,
+        broker_equity=1_000_000.0,
+        broker_stock_value=0.0,
+    )
+
+    row = snap["holdings"][0]
+    assert row["buy_budget"] is None
+    assert row["planned_shares"] is None
 
 
 def test_equal_target_usd_on_holdings() -> None:

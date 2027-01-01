@@ -172,7 +172,7 @@ def test_unused_and_effective_pool() -> None:
     assert effective_buy_pool(150.0, invested_usd=100.0, spendable_usd=500.0) == pytest.approx(50.0)
     assert effective_buy_pool(200.0, invested_usd=0.0, spendable_usd=80.0) == pytest.approx(80.0)
     assert effective_buy_pool(200.0, invested_usd=0.0, spendable_usd=0.0) == 0.0
-    assert effective_buy_pool(None, invested_usd=100.0, spendable_usd=500.0) == pytest.approx(500.0)
+    assert effective_buy_pool(0.0, invested_usd=100.0, spendable_usd=500.0) == 0.0
 
 
 def test_flat_buy_pool_reserves_underweight_long() -> None:

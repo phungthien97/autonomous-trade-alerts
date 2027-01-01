@@ -22,6 +22,7 @@ def _setup(tmp_path, monkeypatch):
             mode=TradingMode.live,
             symbols=["AAA"],
             total_cash=1000.0,
+            trading_budget_usd=1000.0,
             assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=50.0)],
             allow_fractional_default=True,
         ),
@@ -323,6 +324,7 @@ def test_zero_quantity_reason_explains_cash(tmp_path, monkeypatch) -> None:
             mode=TradingMode.live,
             symbols=["AAA"],
             total_cash=500.0,
+            trading_budget_usd=500.0,
             assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=50.0)],
             allow_fractional_default=False,
         ),
@@ -373,6 +375,7 @@ def test_buy_uses_sleeve_cash_not_broker_million(tmp_path, monkeypatch) -> None:
             mode=TradingMode.live,
             symbols=["P", "FICO"],
             total_cash=3000.0,
+            trading_budget_usd=3000.0,
             use_account_cash=False,
             assets=[
                 SymbolParams("P", buy_rise_pct=1.0, sell_drop_pct=50.0),

@@ -85,6 +85,7 @@ def test_per_symbol_order_cap_blocks_only_that_symbol(tmp_path) -> None:
             mode=TradingMode.broker_paper,
             symbols=["AAA", "BBB"],
             total_cash=20_000.0,
+            trading_budget_usd=20_000.0,
             daily_order_cap=2,
             assets=[
                 SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0),

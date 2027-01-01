@@ -19,6 +19,7 @@ def test_memory_buy_sell_idempotent(tmp_path) -> None:
             mode=TradingMode.broker_paper,
             symbols=["AAA"],
             total_cash=1000.0,
+            trading_budget_usd=1000.0,
             assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
         ),
     )
@@ -65,6 +66,7 @@ def test_signal_and_order_audit_record_distinct_hourly_and_allocation_provenance
             mode=TradingMode.broker_paper,
             symbols=["AAA"],
             total_cash=1000.0,
+            trading_budget_usd=1000.0,
             assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
         ),
     )
@@ -115,6 +117,7 @@ def test_zero_quantity_buy_signal_is_audited(tmp_path) -> None:
             mode=TradingMode.broker_paper,
             symbols=["AAA"],
             total_cash=100.0,
+            trading_budget_usd=100.0,
             assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
         ),
     )

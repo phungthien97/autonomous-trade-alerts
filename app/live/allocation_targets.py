@@ -301,13 +301,13 @@ def calculate_allocation_target_set(
 
     missing: list[str] = []
     reference_prices: dict[str, float] = {}
-    if budget > 1e-9:
-        for symbol in active:
-            price = _valid_price((prices or {}).get(symbol))
-            if price is None:
+    for symbol in active:
+        price = _valid_price((prices or {}).get(symbol))
+        if price is None:
+            if budget > 1e-9:
                 missing.append(symbol)
-            else:
-                reference_prices[symbol] = price
+        else:
+            reference_prices[symbol] = price
     if missing:
         raise TargetGenerationError(missing)
 

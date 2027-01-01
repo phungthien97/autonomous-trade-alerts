@@ -60,6 +60,26 @@ def test_target_generation_is_atomic_when_any_active_price_is_missing() -> None:
         assert row["rebalance_signature"] == target_set["allocation_signature"]
 
 
+def test_zero_budget_targets_zero_and_full_exit_even_without_buy_reference_prices() -> None:
+    raw: dict = {"assets": {}}
+
+    target_set, changed = ensure_allocation_target_set(
+        raw,
+        configured_symbols=["AAA"],
+        active_symbols=["AAA"],
+        positions={"AAA": 5.0},
+        prices={},
+        budget_usd=0.0,
+        source="test",
+    )
+
+    assert changed
+    assert target_set["budget_usd"] == 0.0
+    assert target_set["target_shares"]["AAA"] == 0
+    assert raw["assets"]["AAA"]["base_target_shares"] == 0
+    assert raw["assets"]["AAA"]["required_sell_qty"] == 5.0
+
+
 def test_target_set_does_not_retarget_when_prices_move() -> None:
     raw: dict = {"assets": {}}
     first, changed = ensure_allocation_target_set(

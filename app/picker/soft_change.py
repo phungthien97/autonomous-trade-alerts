@@ -70,10 +70,10 @@ def plan_base_shares(
         try:
             price = float(prices.get(symbol, prices.get(symbol.lower(), 0.0)) or 0.0)
         except (TypeError, ValueError):
+            price = 0.0
+        if price <= 0 and slot > 1e-9:
             continue
-        if price <= 0:
-            continue
-        base = int(floor(slot / price + 1e-12))
+        base = int(floor(slot / price + 1e-12)) if price > 0 else 0
         while (
             base > 0
             and base * price + estimate_equity_order_fees("BUY", base, price, fees)["total"]

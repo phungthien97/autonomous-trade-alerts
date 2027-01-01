@@ -1,8 +1,11 @@
 from types import SimpleNamespace
 
+import pytest
+
 from app.account_setup import add_bot_account, discover_accounts
 from app.account_snapshot import AccountSnapshot
 from app.accounts import AccountRegistry
+from app.live.config import load_live_config
 
 
 class FakeBroker:
@@ -69,6 +72,21 @@ def test_add_rejects_budget_and_reports_usd_shortfall(tmp_path):
     assert AccountRegistry(tmp_path / "bot_accounts.json").load() == {}
 
 
+def test_failed_registry_write_removes_budgeted_account_state(tmp_path, monkeypatch):
+    def fail_save(_self, _accounts):
+        raise OSError("simulated registry failure")
+
+    monkeypatch.setattr(AccountRegistry, "save", fail_save)
+    with pytest.raises(OSError, match="simulated registry failure"):
+        add_bot_account(
+            tmp_path, FakeBroker(), account_id="U1", dedicated_confirmed=True,
+            budget_usd=1000, stock_source="automatic",
+        )
+
+    assert not (tmp_path / "accounts/U1").exists()
+    assert AccountRegistry(tmp_path / "bot_accounts.json").load() == {}
+
+
 def test_success_adds_isolated_inactive_account_only_after_checks(tmp_path):
     result = add_bot_account(tmp_path, FakeBroker(), account_id="U1", alias="Bot",
                              dedicated_confirmed=True, budget_usd=1000, stock_source="manual")
@@ -78,4 +96,7 @@ def test_success_adds_isolated_inactive_account_only_after_checks(tmp_path):
     assert record.alias == "Bot"
     assert (tmp_path / "accounts/U1/live").is_dir()
     assert (tmp_path / "accounts/U1/picker").is_dir()
+    live_config = load_live_config(tmp_path / "accounts/U1/live/config.json")
+    assert live_config.trading_budget_usd == 1000.0
+    assert live_config.trading_budget_usd == record.budget_usd
     assert not (tmp_path / "accounts/U2").exists()

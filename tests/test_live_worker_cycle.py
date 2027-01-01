@@ -2,9 +2,11 @@ from datetime import datetime, timezone
 from dataclasses import replace
 import json
 
+import pytest
+
 from app.audit.log import AuditLog
 from app.broker import InMemoryBroker
-from app.live.config import LiveConfig, SymbolParams, save_live_config
+from app.live.config import LiveConfig, SymbolParams, load_live_config, save_live_config
 from app.live.modes import TradingMode
 from app.live.queue import PendingIntent, PendingIntentStore
 from app.live_worker import _early_rth_hourly_warmup, main, run_live_once
@@ -19,6 +21,7 @@ def _ready(tmp_path, mode: TradingMode) -> LivePaths:
         mode=mode,
         symbols=["AAA"],
         total_cash=1000.0,
+        trading_budget_usd=1000.0,
         assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
         allow_fractional_default=True,
     )
@@ -88,6 +91,74 @@ def test_buy_then_sell_memory(tmp_path, monkeypatch) -> None:
     assert broker.get_positions().get("AAA", 0) == 0
 
 
+@pytest.mark.parametrize("use_account_cash", [True, False])
+def test_missing_explicit_budget_fails_closed_in_broker_mode(tmp_path, use_account_cash) -> None:
+    paths = _ready(tmp_path, TradingMode.broker_paper)
+    config = load_live_config(paths.config_path)
+    config.trading_budget_usd = None
+    config.use_account_cash = use_account_cash
+    save_live_config(paths.config_path, config)
+    broker = InMemoryBroker(5000.0, last_prices={"AAA": 100.0})
+
+    result = run_live_once(
+        paths,
+        broker,
+        RiskController(paths.risk_path),
+        AuditLog(paths.audit_log_path),
+        datetime(2026, 9, 23, 15, 0, tzinfo=timezone.utc),
+        {"AAA": 100.0},
+        {"AAA": "2026-09-23T14:00:00+00:00"},
+    )
+
+    assert result["skipped"] == "missing_trading_budget"
+    assert result["trading_enabled"] is False
+    assert broker.get_positions() == {}
+    assert load_live_config(paths.config_path).trading_budget_usd is None
+
+
+def test_explicit_zero_budget_is_not_replaced_by_total_cash_and_full_exits(tmp_path) -> None:
+    paths = _ready(tmp_path, TradingMode.broker_paper)
+    config = load_live_config(paths.config_path)
+    config.total_cash = 1000.0
+    config.trading_budget_usd = 0.0
+    save_live_config(paths.config_path, config)
+    paths.state_path.write_text(
+        json.dumps({
+            "assets": {
+                "AAA": {
+                    "cash": 0.0,
+                    "shares": 10.0,
+                    "peak": 100.0,
+                    "trough": None,
+                    "last_price": 100.0,
+                    "first_entry_filled_at": "2026-09-23T13:30:00+00:00",
+                    "first_entry_order_id": "entry-1",
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    broker = InMemoryBroker(0.0, positions={"AAA": 10.0}, last_prices={"AAA": 100.0})
+
+    result = run_live_once(
+        paths,
+        broker,
+        RiskController(paths.risk_path),
+        AuditLog(paths.audit_log_path),
+        datetime(2026, 9, 23, 16, 0, tzinfo=timezone.utc),
+        {"AAA": 100.0},
+        {"AAA": "2026-09-23T15:00:00+00:00"},
+    )
+
+    assert broker.get_positions().get("AAA", 0.0) == 0.0
+    assert "AAA:filled" in result["actions"]
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    target_set = state["allocation_target_set"]
+    assert target_set["budget_usd"] == 0.0
+    assert target_set["target_shares"]["AAA"] == 0
+    assert state["assets"]["AAA"]["base_target_shares"] == 0
+
+
 def test_stale_queued_buy_expires_without_execution_or_bookkeeping(tmp_path) -> None:
     paths = _ready(tmp_path, TradingMode.broker_paper)
     broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
@@ -125,6 +196,7 @@ def test_stale_queued_removed_symbol_cannot_create_unmanaged_position(tmp_path) 
         mode=TradingMode.broker_paper,
         symbols=["BBB"],
         total_cash=1000.0,
+        trading_budget_usd=1000.0,
         assets=[SymbolParams("BBB", buy_rise_pct=1.0, sell_drop_pct=2.0)],
         allow_fractional_default=True,
     )
@@ -196,6 +268,7 @@ def test_stale_queued_sell_expires_without_reducing_position(tmp_path) -> None:
             mode=TradingMode.broker_paper,
             symbols=["AAA"],
             total_cash=1100.0,
+            trading_budget_usd=1100.0,
             assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
             allow_fractional_default=True,
         ),
