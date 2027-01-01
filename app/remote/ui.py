@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.broker.connection_policy import deployment_from_env
 from app.live.account_nav import load_daily_nav
 from app.live.control import (
     DAILY_ORDER_CAP_MAX,
@@ -2358,7 +2359,11 @@ def _render_trading_budget_section(
                     os.environ.setdefault("IB_CLIENT_ID", str(dashboard_ib_client_id()))
                     from app.broker.ibkr import IbkrBroker
 
-                    broker = IbkrBroker(dry_run=False)
+                    broker = IbkrBroker(
+                        dry_run=False,
+                        account_id=live_paths.account_id,
+                        required_deployment=deployment_from_env(),
+                    )
                     try:
                         result = execute_rebalance_to_equal(
                             broker, symbols=symbols_live, budget_usd=written,
@@ -2488,7 +2493,11 @@ def _render_trading_budget_section(
                     os.environ.setdefault("IB_CLIENT_ID", str(dashboard_ib_client_id()))
                     from app.broker.ibkr import IbkrBroker
 
-                    broker = IbkrBroker(dry_run=False)
+                    broker = IbkrBroker(
+                        dry_run=False,
+                        account_id=live_paths.account_id,
+                        required_deployment=deployment_from_env(),
+                    )
                     try:
                         result = execute_reduce_to_budget(
                             broker,

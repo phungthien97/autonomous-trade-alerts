@@ -84,6 +84,10 @@ class LivePaths:
         return self.state_dir / "last_cycle.json"
 
     @property
+    def ibkr_connection_attestation_path(self) -> Path:
+        return self.state_dir / "ibkr_connection_attestation.json"
+
+    @property
     def outage_path(self) -> Path:
         return self.state_dir / "outage.json"
 

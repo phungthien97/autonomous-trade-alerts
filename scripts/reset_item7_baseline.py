@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.audit.log import AuditLog
+from app.broker.connection_policy import deployment_from_env
 from app.broker.ibkr import IbkrBroker
 from app.live.baseline_reset import (
     archive_live_state,
@@ -125,7 +126,10 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError(f"not regular hours; next open {next_rth_open(datetime.now(timezone.utc)).isoformat()}")
 
         archive = archive_live_state(paths, backup_root, label="item7-baseline-reset")
-        broker = IbkrBroker(account_id=args.account_id)
+        broker = IbkrBroker(
+            account_id=args.account_id,
+            required_deployment=deployment_from_env(),
+        )
         cancelled = cancel_account_open_orders(broker, args.account_id, book, dry_run=False)
         positions = scoped_bot_positions(paths, broker.get_positions(args.account_id) or {})
         flatten_longs(

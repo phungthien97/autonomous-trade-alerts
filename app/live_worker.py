@@ -2499,7 +2499,7 @@ def main(argv: list[str] | None = None) -> int:
         print("DRY RUN — NO ORDERS SENT")
     from app.deployment import prepare_deployment_root
     try:
-        prepare_deployment_root(ROOT, mode.value)
+        broker_deployment = prepare_deployment_root(ROOT, mode.value)
     except (RuntimeError, ValueError) as exc:
         print(f"Refusing deployment configuration: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc
@@ -2538,13 +2538,71 @@ def main(argv: list[str] | None = None) -> int:
             },
         )
         return 1
+    ibkr_connection_public = None
     if args.broker == "ibkr":
+        from app.broker.connection_policy import (
+            ConnectionPolicyError,
+            connection_attestation,
+            expected_api_port,
+        )
         from app.broker.ibkr import IbkrBroker
 
-        port = 4001 if mode is TradingMode.live else int(os.environ.get("IB_PORT", "4002"))
+        host = os.environ.get("IB_HOST", "127.0.0.1")
         try:
-            inner = IbkrBroker(dry_run=mode is TradingMode.live_dry_run, port=port, account_id=account_id)
+            port = int(os.environ.get("IB_PORT", str(expected_api_port(broker_deployment))))
+        except ValueError:
+            message = "invalid IB_PORT; refusing broker-order worker startup"
+            print(message, file=sys.stderr)
+            _write_ibkr_connection_attestation(
+                paths,
+                connection_attestation(
+                    deployment=broker_deployment,
+                    host=host,
+                    port=None,
+                    account_id=account_id,
+                    errors=["invalid_ib_port"],
+                ),
+            )
+            _write_last_cycle(
+                paths,
+                {
+                    "ok": False,
+                    "error": "ibkr_connection_policy_failed",
+                    "reason": "invalid_ib_port",
+                    "at_utc": datetime.now(timezone.utc).isoformat(),
+                    "mode": config.mode.value,
+                },
+            )
+            return 1
+        try:
+            inner = IbkrBroker(
+                dry_run=mode is TradingMode.live_dry_run,
+                host=host,
+                port=port,
+                account_id=account_id,
+                required_deployment=broker_deployment,
+            )
             clear_alert_cooldown("disconnect")
+        except ConnectionPolicyError as exc:
+            message = (
+                "IBKR connection failed deployment identity validation: "
+                + ";".join(exc.errors)
+            )
+            print(message, file=sys.stderr)
+            _write_ibkr_connection_attestation(
+                paths, {**exc.attestation, "mode": config.mode.value}
+            )
+            _write_last_cycle(
+                paths,
+                {
+                    "ok": False,
+                    "error": "ibkr_connection_policy_failed",
+                    "reason": ";".join(exc.errors),
+                    "at_utc": datetime.now(timezone.utc).isoformat(),
+                    "mode": config.mode.value,
+                },
+            )
+            return 1
         except Exception as exc:  # noqa: BLE001
             print(f"ibkr_connect_failed: {exc}", file=sys.stderr)
             from app.live.outage import mark_outage
@@ -2584,6 +2642,18 @@ def main(argv: list[str] | None = None) -> int:
                 },
             )
             return 1
+        attestation = getattr(inner, "connection_attestation", None)
+        if isinstance(attestation, dict):
+            attestation = {**attestation, "mode": config.mode.value}
+            _write_ibkr_connection_attestation(paths, attestation)
+            ibkr_connection_public = {
+                key: attestation.get(key)
+                for key in (
+                    "ok", "deployment", "mode", "host", "port", "expected_port",
+                    "account_id", "account_id_family", "managed_account_count",
+                    "account_type", "paper_flag_source",
+                )
+            }
     else:
         inner = InMemoryBroker(cash_usd=config.total_cash)
     broker = BrokerGateway(inner, mode, account_id=account_id)
@@ -2713,6 +2783,7 @@ def main(argv: list[str] | None = None) -> int:
                 "allocation_price_status": summary.get("allocation_price_status"),
                 "allocation_price_error": summary.get("allocation_price_error"),
                 "allocation_price_data_delay_class": summary.get("allocation_price_data_delay_class"),
+                "ibkr_connection": ibkr_connection_public,
             },
         )
     except Exception as exc:  # noqa: BLE001 - hold account in outage recovery until next healthy cycle
@@ -2729,6 +2800,12 @@ def main(argv: list[str] | None = None) -> int:
         if ib is not None and getattr(ib, "isConnected", lambda: False)():
             ib.disconnect()
     return 0
+
+
+def _write_ibkr_connection_attestation(paths: LivePaths, payload: dict) -> None:
+    from app.accounts import atomic_json_write
+
+    atomic_json_write(paths.ibkr_connection_attestation_path, payload)
 
 
 def _write_last_cycle(paths: LivePaths, payload: dict) -> None:

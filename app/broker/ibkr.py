@@ -12,6 +12,12 @@ from zoneinfo import ZoneInfo
 
 from app.account_snapshot import AccountSnapshot, derive_usd_cad_rate
 from app.broker.base import OrderResult
+from app.broker.connection_policy import (
+    ConnectionPolicyError,
+    connection_attestation,
+    validate_account_policy,
+    validate_endpoint_policy,
+)
 
 # IBKR may advertise sizeIncrement < 1 for US stocks, but the socket API rejects
 # fractional equity orders with Error 10243 ("use desktop version"). Keep empty
@@ -32,23 +38,115 @@ class IbkrBroker:
         ib=None,
         fractional_symbols: set[str] | frozenset[str] | None = None,
         dry_run: bool = False,
+        host: str | None = None,
         port: int | None = None,
         account_id: str | None = None,
+        required_deployment: str | None = None,
     ) -> None:
         self.dry_run = dry_run
         self.fractional_symbols = set(DEFAULT_FRACTIONAL if fractional_symbols is None else fractional_symbols)
+        env_host, default_port, client_id = connection_settings()
+        self.host = host if host is not None else env_host
+        self.port = port if port is not None else default_port
+        self.connection_attestation: dict | None = None
+        if required_deployment is not None:
+            endpoint_errors = validate_endpoint_policy(required_deployment, self.host, self.port)
+            if endpoint_errors:
+                attestation = connection_attestation(
+                    deployment=required_deployment,
+                    host=self.host,
+                    port=self.port,
+                    account_id=account_id,
+                    errors=endpoint_errors,
+                )
+                raise ConnectionPolicyError(endpoint_errors, attestation)
         if ib is None:
             from ib_insync import IB
 
-            host, default_port, client_id = connection_settings()
             self.ib = IB()
-            self.ib.connect(host, port if port is not None else default_port, clientId=client_id)
+            self.ib.connect(self.host, self.port, clientId=client_id)
         else:
             self.ib = ib
         self.account_id = account_id
+        self.required_deployment = required_deployment
+        self._required_account_id = account_id if required_deployment is not None else None
+        if required_deployment is not None:
+            self._validate_required_connection(required_deployment)
+
+    def _validate_required_connection(self, deployment: str) -> None:
+        """Validate post-connect identity before any market-data/order call."""
+        managed: list[str] = []
+        lookup_errors: list[str] = []
+        try:
+            managed = self.managed_accounts()
+        except Exception:  # noqa: BLE001 - identity cannot be proven; fail closed below
+            lookup_errors.append("managed_accounts_unavailable")
+        account_type = self.account_type(self.account_id) if self.account_id else None
+        errors = [
+            *lookup_errors,
+            *validate_account_policy(deployment, self.account_id, managed),
+        ]
+        attestation = connection_attestation(
+            deployment=deployment,
+            host=self.host,
+            port=self.port,
+            account_id=self.account_id,
+            managed_accounts=managed,
+            account_type=account_type,
+            errors=errors,
+        )
+        self.connection_attestation = attestation
+        if errors:
+            disconnect = getattr(self.ib, "disconnect", None)
+            if callable(disconnect):
+                try:
+                    disconnect()
+                except Exception:  # noqa: BLE001 - preserve the policy failure
+                    pass
+            raise ConnectionPolicyError(errors, attestation)
+
+    def managed_accounts(self) -> list[str]:
+        managed_fn = getattr(self.ib, "managedAccounts", None)
+        if not callable(managed_fn):
+            raise ValueError("IBKR managed account list is unavailable")
+        return [str(account) for account in (managed_fn() or []) if str(account)]
+
+    def account_type(self, account_id: str | None = None) -> str | None:
+        """Best-effort legal account-structure attestation (not a paper flag)."""
+        summary_fn = getattr(self.ib, "accountSummary", None)
+        if not callable(summary_fn):
+            return None
+        try:
+            rows = summary_fn(account_id) if account_id else summary_fn()
+        except TypeError:
+            try:
+                rows = summary_fn()
+            except Exception:  # noqa: BLE001
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+        for row in rows or []:
+            if str(getattr(row, "tag", "")) != "AccountType":
+                continue
+            row_account = str(getattr(row, "account", "") or "")
+            if account_id and row_account and row_account != account_id:
+                continue
+            value = str(getattr(row, "value", "") or "").strip()
+            if value:
+                return value
+        return None
 
     def _account(self, account_id: str | None) -> str | None:
         requested = account_id if account_id is not None else self.account_id
+        if (
+            self.required_deployment is not None
+            and self._required_account_id is not None
+            and requested is not None
+            and requested != self._required_account_id
+        ):
+            raise ValueError(
+                f"IBKR account {requested!r} does not match validated account {self._required_account_id!r}"
+            )
         managed_fn = getattr(self.ib, "managedAccounts", None)
         managed = list(managed_fn()) if callable(managed_fn) else []
         if requested is not None and managed and requested not in managed:
