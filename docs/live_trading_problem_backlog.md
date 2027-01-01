@@ -48,7 +48,7 @@ Priority meanings:
 | 16 | P3 | Done | Large picker artifacts/no retention control | Compact/detail artifact split, verified VPS migration, and weekly automated retention are implemented. |
 | 17 | P2 | Open | Baseline benchmark FX/intraday reporting can mislead | Broker ledger USD/CAD appears frozen in valuation snapshots, and same-session benchmark comparisons need explicit preliminary labeling. |
 | 18 | P0 | In progress | Queued outside-RTH orders bypass execution controls | Conservative queue-expiry fix is deployed and the first post-deploy cycle is healthy; natural production expiry evidence is still pending. |
-| 19 | P1 | Open | Control-plane writes race worker saves | A mid-cycle config/control write was reproduced being overwritten by the worker's stale end-of-cycle save. |
+| 19 | P1 | **Complete** | Control-plane writes are serialized/merged | Locking, patch-only config writes, state three-way merge, and consistency fail-closed behavior are deployed. |
 | 20 | P1 | Done | New-account budget can seed to full account cash | Approved setup budgets are written before activation; broker modes fail closed when missing; explicit zero is full-exit. Deployed and smoke-verified. |
 | 21 | P1 | Done | Paper/live account-type validation is incomplete | Endpoint/account identity now fails closed before order-capable paths; production attestation verified. |
 | 22 | P1 | **Complete** | Safety-critical file writes are atomic/recoverable | Central durable writes, backups, corruption incidents, and fault-injection tests are implemented and deployed. |
@@ -1846,13 +1846,67 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
-- [ ] **19. P1 — Control-plane writes can be overwritten by a running worker**
+- [x] **19. P1 — Control-plane writes can be overwritten by a running worker — CLOSED**
 
   **Problem statement.** The item-#2 fix covered allocation writes sharing the worker's in-memory state, but external dashboard/control writes can still race stale whole-object worker saves.
 
   **Evidence.** A controlled probe printed `before True 5`, `midcycle_file False 2`, and `after True 5 clobbered True`: the mid-cycle external change to `trading_enabled=False` and `daily_order_cap=2` was overwritten back to `True` and `5`. The worker loads config/state near cycle start; control helpers independently rewrite them; the worker later writes accumulated state and, when `use_account_cash` is enabled, rewrites config to mirror NAV. Emergency pause is partially mitigated by the separate risk file, but config/risk can diverge and budget/cap/symbol/strategy edits can genuinely be lost.
 
   **Fix direction.** Serialize mutations behind a lock/versioned transaction or make the worker consume explicit control commands. Move volatile NAV mirrors out of user-controlled config. Before final save, reload/merge control fields or fail loudly on version conflict.
+
+  **Implementation update — closed and deployed.**
+
+  Commit `1d4fabf` (`Serialize live control-plane mutations`) implements the
+  control-plane repair on top of item-22 durable writes:
+
+  - `app/atomic.py` now provides a small cross-process `FileLock` using
+    `flock` on Linux and byte-range locking on Windows.
+  - `app/live/control_plane.py` maps config/state/risk mutations for one
+    account onto the same `.control-plane.lock` critical section and provides
+    transactional JSON-object updates.
+  - `update_live_config()` rereads the current config inside that lock before
+    applying a narrow mutation. Worker startup now patches only `mode`, and
+    the routine NAV mirror patches only `total_cash`; neither rewrites the
+    worker's stale whole config object.
+  - Picker apply/remove, dashboard budget/cap edits, maintenance resets, and
+    allocation-change state updates use transactional load/mutate/write paths
+    rather than stale whole-object config/state rewrites.
+  - The worker captures a base copy of `state.json` at cycle load and performs
+    a serialized three-way merge before the final state write. Independent
+    operator and worker changes are merged. True leaf conflicts are resolved
+    explicitly — operator control fields such as the budget echo and target
+    drift approval win; worker safety/runtime fields otherwise win — and are
+    recorded as `control_plane_write_conflict` audit events rather than
+    silently disappearing.
+  - The worker rereads config/risk at the last order-capable point. A disable
+    or lower cap made while the cycle was calculating or waiting therefore
+    blocks a not-yet-submitted order and writes `control_gate_blocked_order`.
+  - Risk enable/disable/auto-stop transitions now update the sibling config
+    inside the same control-plane lock. If legacy state or a crash leaves
+    config and risk disagreeing, the next worker cycle forces both sides off,
+    audits `control_plane_divergence`, and requires explicit operator
+    re-enable; it never resolves a divergence upward into enabled trading.
+
+  Regression coverage proves the original reproducer shape: a mid-cycle
+  `trading_enabled=False`, `daily_order_cap=2`, budget `800`, and added
+  symbol/threshold edit all survive a worker cycle whose NAV mirror still
+  writes; the not-yet-submitted buy is blocked; state keeps the operator
+  budget echo. Additional tests cover cross-process lock exclusion, three-way
+  independent merges/conflict resolution, config/risk divergence fail-closed
+  behavior, and risk auto-disable consistency. The full local suite passed
+  with `618 passed in 20.05s`.
+
+  Deployment evidence: exact commit `1d4fabfdc6d252b27ca782e1c3ea4d45a18bf65f`
+  was deployed at approximately `2027-01-01T03:05Z`. The VPS deployment suite
+  passed `618 passed in 16.40s`; the checkout was clean. Dashboard, Gateway,
+  Xvfb, API firewall, and worker timer were active. The first post-deploy
+  worker cycle at `2027-01-01T03:06:17.514807+00:00` completed with
+  `ok=True`, no actions, no skip/error, no integrity incident, no outage, no
+  pause file, unchanged positions (`CRWD=7`, `FTNT=9`), unchanged order
+  counters (`orders_today=2`), consistent config/risk/last-cycle enablement
+  (`True/True/True`), `.control-plane.lock` present, and zero temporary files.
+  This closes item 19. Broker-order draining around manual rebalance/reduce
+  and maintenance remains separate under item 23.
 
   **Acceptance criteria.** Regression tests prove mid-cycle budget/cap/trading/symbol edits survive or are visibly rejected as conflicts; config and risk cannot diverge silently; routine worker NAV/state writes do not rewrite unrelated controls.
 
