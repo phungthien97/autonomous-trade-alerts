@@ -40,6 +40,7 @@ from app.live.allocation_targets import (
 from app.live.maintenance import (
     maintenance_lock,
     stop_worker_timer_and_wait_idle,
+    systemd_active_state,
     verify_broker_ordering_quiescent,
 )
 from app.live.order_protection import (
@@ -1134,8 +1135,48 @@ def _require_rth(now: datetime | None = None) -> None:
     )
 
 
-def _pause_live_worker(*, dry_run: bool) -> None:
+def _pause_live_worker(paths: LivePaths, *, dry_run: bool) -> dict[str, Any]:
+    """Stop future worker cycles and prevent Gateway health from restarting them.
+
+    The pause file is deliberate coordination metadata: gateway-health must not
+    undo the timer stop while a manual order-capable action is in progress. A
+    pre-existing operator pause is never removed by manual order maintenance.
+    """
+    root = paths.project_root or ROOT
+    pause_path = root / "live-worker.pause"
+    if dry_run:
+        return {
+            "path": pause_path,
+            "created_pause": False,
+            "preexisting_pause": pause_path.exists(),
+            "timer_was_active": False,
+            "dry_run": True,
+        }
+    preexisting = pause_path.exists()
+    try:
+        timer_was_active = systemd_active_state("live-worker.timer") == "active"
+    except Exception:
+        # Prior timer state is evidence for restoration only. Do not let a
+        # status-read problem turn into an unwanted timer start later.
+        timer_was_active = False
+    created = False
+    if not preexisting:
+        write_json_atomic(
+            pause_path,
+            {
+                "reason": "manual order-capable maintenance",
+                "created_at_utc": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        created = True
     stop_worker_timer_and_wait_idle(dry_run=dry_run)
+    return {
+        "path": pause_path,
+        "created_pause": created,
+        "preexisting_pause": preexisting,
+        "timer_was_active": timer_was_active,
+        "dry_run": False,
+    }
 
 
 def _verify_manual_ordering_quiescent(paths: LivePaths, broker: Any) -> dict[str, Any]:
@@ -1156,10 +1197,15 @@ def _verify_manual_ordering_quiescent(paths: LivePaths, broker: Any) -> dict[str
         raise
 
 
-def _resume_live_worker(*, dry_run: bool) -> None:
+def _resume_live_worker(pause_state: dict[str, Any], *, dry_run: bool) -> None:
     from app.live.paper_reset import systemctl
 
-    systemctl(["start", "live-worker.timer"], dry_run=dry_run)
+    if dry_run or pause_state.get("dry_run"):
+        return
+    if pause_state.get("created_pause"):
+        pause_state["path"].unlink(missing_ok=True)
+    if pause_state.get("timer_was_active") and not pause_state.get("preexisting_pause"):
+        systemctl(["start", "live-worker.timer"], dry_run=dry_run)
 
 
 def _sync_state_after_rebalance(
@@ -1300,11 +1346,12 @@ def execute_rebalance_to_equal(
 
     worker_paused = False
     manual_lock = None
+    pause_state: dict[str, Any] | None = None
     try:
         if pause_worker and not dry_run:
             manual_lock = maintenance_lock(chosen.project_root or ROOT)
             manual_lock.acquire()
-            _pause_live_worker(dry_run=False)
+            pause_state = _pause_live_worker(chosen, dry_run=False)
             _verify_manual_ordering_quiescent(chosen, broker)
             worker_paused = True
         counter_state = _state_for_update(chosen, state)
@@ -1761,7 +1808,7 @@ def execute_rebalance_to_equal(
     finally:
         if worker_paused:
             try:
-                _resume_live_worker(dry_run=False)
+                _resume_live_worker(pause_state, dry_run=False)
             except Exception as exc:  # noqa: BLE001
                 print(f"rebalance: failed to restart live-worker.timer: {exc}")
         if manual_lock is not None:
@@ -1962,11 +2009,12 @@ def execute_reduce_to_budget(
 
     worker_paused = False
     manual_lock = None
+    pause_state: dict[str, Any] | None = None
     try:
         if pause_worker and not dry_run:
             manual_lock = maintenance_lock(chosen.project_root or ROOT)
             manual_lock.acquire()
-            _pause_live_worker(dry_run=False)
+            pause_state = _pause_live_worker(chosen, dry_run=False)
             _verify_manual_ordering_quiescent(chosen, broker)
             worker_paused = True
         counter_state = _state_for_update(chosen, state)
@@ -2196,7 +2244,7 @@ def execute_reduce_to_budget(
     finally:
         if worker_paused:
             try:
-                _resume_live_worker(dry_run=False)
+                _resume_live_worker(pause_state, dry_run=False)
             except Exception as exc:  # noqa: BLE001
                 print(f"reduce: failed to restart live-worker.timer: {exc}")
         if manual_lock is not None:

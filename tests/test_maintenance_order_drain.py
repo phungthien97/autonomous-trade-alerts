@@ -8,7 +8,7 @@ import pytest
 
 from app.broker import InMemoryBroker
 from app.live.config import LiveConfig, SymbolParams, save_live_config
-from app.live.control import execute_reduce_to_budget
+from app.live.control import _pause_live_worker, _resume_live_worker, execute_reduce_to_budget
 from app.live.maintenance import (
     cancel_scoped_open_orders_and_verify,
     maintenance_lock,
@@ -154,6 +154,49 @@ def test_manual_reduce_open_broker_order_refuses_and_audits(tmp_path, monkeypatc
     assert len(blocked) == 1
     assert blocked[0]["cause"] == "manual_order_drain_blocked"
     assert blocked[0]["payload"]["worker_timer"] == "left_stopped"
+    assert (tmp_path / "live-worker.pause").exists()
+
+
+def test_manual_worker_pause_writes_pause_file_and_resume_restores(tmp_path, monkeypatch) -> None:
+    paths = _paths(tmp_path)
+    monkeypatch.setattr("app.live.control.stop_worker_timer_and_wait_idle", lambda **kwargs: "inactive")
+    monkeypatch.setattr("app.live.control.systemd_active_state", lambda unit: "active")
+    starts: list[list[str]] = []
+    monkeypatch.setattr(
+        "app.live.paper_reset.systemctl",
+        lambda args, *, dry_run=False: starts.append(list(args)),
+    )
+
+    pause = _pause_live_worker(paths, dry_run=False)
+
+    assert pause["created_pause"] is True
+    assert pause["timer_was_active"] is True
+    assert (tmp_path / "live-worker.pause").exists()
+
+    _resume_live_worker(pause, dry_run=False)
+
+    assert not (tmp_path / "live-worker.pause").exists()
+    assert starts == [["start", "live-worker.timer"]]
+
+
+def test_manual_worker_pause_preserves_preexisting_operator_pause(tmp_path, monkeypatch) -> None:
+    paths = _paths(tmp_path)
+    pause_path = tmp_path / "live-worker.pause"
+    pause_path.write_text('{"reason":"operator"}' + chr(10), encoding="utf-8")
+    monkeypatch.setattr("app.live.control.stop_worker_timer_and_wait_idle", lambda **kwargs: "inactive")
+    monkeypatch.setattr("app.live.control.systemd_active_state", lambda unit: "active")
+    starts: list[list[str]] = []
+    monkeypatch.setattr(
+        "app.live.paper_reset.systemctl",
+        lambda args, *, dry_run=False: starts.append(list(args)),
+    )
+
+    pause = _pause_live_worker(paths, dry_run=False)
+    _resume_live_worker(pause, dry_run=False)
+
+    assert pause["created_pause"] is False
+    assert pause_path.exists()
+    assert starts == []
 
 
 def test_quiescence_rejects_position_change() -> None:

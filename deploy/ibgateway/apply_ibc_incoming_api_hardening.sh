@@ -157,7 +157,11 @@ if [[ "$preexisting_pause" -eq 0 ]]; then
   printf '{"reason":"ibc incoming api hardening","created_at_utc":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$PAUSE_FILE"
   created_pause=1
 fi
-systemctl stop live-worker.timer 2>/dev/null || true
+if ! systemctl stop live-worker.timer 2>/dev/null; then
+  echo "Could not stop live-worker.timer; refusing maintenance while future worker cycles may still start." >&2
+  restore_worker_state
+  exit 1
+fi
 
 if ! wait_for_worker_idle; then
   echo "Refusing maintenance while the worker may still have in-flight broker activity; no configuration or runtime changes were made." >&2

@@ -146,6 +146,10 @@ The script defaults to a dry run without `--execute`. It stops app timers, snaps
 
 This is a one-time host migration. It requires host-level root access and is not a routine operation on the sudo-reduced host; use an approved provider-console/host-admin path if it ever must be repeated. Normal deployments afterwards use only `deploy_paper.sh`.
 
+## Dashboard/manual order-capable maintenance
+
+Dashboard rebalance and reduce-to-budget actions acquire the shared maintenance lock, write `/var/lib/autonomous-trade-alerts/paper/live-worker.pause` when no operator pause already exists, stop `live-worker.timer`, and wait for any already-running worker service to finish naturally before verifying broker quiescence. The pause file is required coordination metadata: it prevents the Gateway health checker from immediately restarting the worker timer while manual order maintenance is in progress. Successful maintenance removes only a pause file it created and restarts the timer only when the timer was active beforehand and there was no pre-existing operator pause. If the natural-drain or open-order preflight fails, the pause file and stopped timer are intentionally left in place for inspection.
+
 ## Item-#7 measured baseline reset
 
 The item-#7 baseline uses a clean virtual $10,000 whole-share Paper wallet. The reset is an explicit operational action, not part of normal deployment, because it flattens current bot positions and rewrites mutable experiment state after archiving it.

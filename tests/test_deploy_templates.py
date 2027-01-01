@@ -129,6 +129,8 @@ def test_ibc_incoming_api_hardening_is_reject_and_requires_confirmation() -> Non
     assert "restart-verify" in apply_script
     assert "--probe-untrusted-host" in apply_script
     assert "live-worker.pause" in apply_script
+    assert "systemctl stop live-worker.timer 2>/dev/null || true" not in apply_script
+    assert "Could not stop live-worker.timer; refusing maintenance" in apply_script
     assert "wait_for_worker_idle" in apply_script
     assert "systemctl show live-worker.service -p ActiveState" in apply_script
     assert "scripts/check_ibkr_open_orders.py" in apply_script
