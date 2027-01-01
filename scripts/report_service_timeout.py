@@ -78,7 +78,7 @@ def report_service_timeout(
     payload = {
         "ts_utc": moment.astimezone(timezone.utc).isoformat(),
         "unit": unit,
-        "result": props.get("Result"),
+        "result": resolved_result,
         "exec_main_status": os.environ.get("EXIT_STATUS") or props.get("ExecMainStatus"),
         "exit_code": os.environ.get("EXIT_CODE") or None,
         "active_state": props.get("ActiveState"),
@@ -88,14 +88,12 @@ def report_service_timeout(
     state_root = Path(state_root)
     state_root.mkdir(parents=True, exist_ok=True)
     log_path = state_root / "service_timeouts.jsonl"
-    with log_path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(payload, sort_keys=True) + "\n")
 
     subject = f"[OPS] {unit} killed by systemd timeout"
     body = (
         f"Systemd killed {unit} because it exceeded its finite service timeout.\n\n"
-        f"Result: {props.get('Result')}\n"
-        f"Exit status: {props.get('ExecMainStatus') or 'unknown'}\n"
+        f"Result: {resolved_result}\n"
+        f"Exit status: {payload.get('exec_main_status') or 'unknown'}\n"
         f"Active/SubState: {props.get('ActiveState') or 'unknown'}/{props.get('SubState') or 'unknown'}\n"
         f"Invocation: {props.get('InvocationID') or 'unknown'}\n\n"
         "The application did not necessarily get a chance to run its normal failure handler. "
@@ -113,6 +111,8 @@ def report_service_timeout(
     payload["email_sent"] = email_sent
     payload["email_error"] = email_error
     payload["reported"] = True
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, sort_keys=True) + "\n")
     return payload
 
 

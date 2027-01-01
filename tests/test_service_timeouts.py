@@ -44,6 +44,9 @@ def test_timeout_report_writes_ops_log_and_sends_distinct_email(tmp_path) -> Non
         "active_state": "failed",
         "sub_state": "failed",
         "invocation_id": "abc123",
+        "email_sent": True,
+        "email_error": None,
+        "reported": True,
     }]
 
 
