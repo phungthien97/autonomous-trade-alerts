@@ -416,9 +416,14 @@ def build_baseline_status_report(
             f"fewer_than_{MINIMUM_CLOSED_ORDINARY_SIGNAL_CYCLES}_closed_ordinary_signal_cycles"
         )
     elif benchmark.get("status") == "ok":
-        stage2["beats_zsp_cad_after_estimated_conversion"] = benchmark.get("beats_zsp_cad")
-        stage2["excess_vs_zsp_cad"] = benchmark.get("excess_vs_zsp_cad")
-        stage2["economic_verdict"] = "pass" if benchmark.get("beats_zsp_cad") else "fail"
+        beats = benchmark.get("beats_zsp_cad")
+        if beats is None:
+            stage2["economic_verdict"] = "benchmark_incomplete_or_preliminary"
+            stage2["benchmark_preliminary_reasons"] = benchmark.get("preliminary_reasons") or []
+        else:
+            stage2["beats_zsp_cad_after_estimated_conversion"] = beats
+            stage2["excess_vs_zsp_cad"] = benchmark.get("excess_vs_zsp_cad")
+            stage2["economic_verdict"] = "pass" if beats else "fail"
     else:
         stage2["economic_verdict"] = "benchmark_unavailable"
 

@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 import pandas as pd
 import pytest
 
@@ -66,7 +68,17 @@ def test_compare_baseline_to_zsp_includes_fx_and_conversion_cost_overlay():
         {"date": pd.Timestamp("2027-01-04").date(), "adj_close": 100},
         {"date": pd.Timestamp("2027-01-08").date(), "adj_close": 101.5},
     ]
-    report = compare_baseline_to_zsp(metadata=metadata, value_rows=values, zsp_rows=zsp)
+    fx = [
+        {"date": pd.Timestamp("2027-01-04").date(), "adj_close": 1.40},
+        {"date": pd.Timestamp("2027-01-08").date(), "adj_close": 1.40},
+    ]
+    report = compare_baseline_to_zsp(
+        metadata=metadata,
+        value_rows=values,
+        zsp_rows=zsp,
+        fx_rows=fx,
+        as_of_utc=datetime(2027, 1, 9, tzinfo=timezone.utc),
+    )
     assert report["status"] == "ok"
     assert report["bot_usd_return"] == pytest.approx(0.03)
     assert report["bot_cad_return"] == pytest.approx(0.03)
@@ -89,7 +101,118 @@ def test_compare_baseline_to_zsp_uses_first_adjusted_open_when_available():
         {"date": pd.Timestamp("2027-01-04").date(), "adj_open": 99.0, "adj_close": 100.0},
         {"date": pd.Timestamp("2027-01-08").date(), "adj_open": 101.0, "adj_close": 101.0},
     ]
-    report = compare_baseline_to_zsp(metadata=metadata, value_rows=values, zsp_rows=zsp)
+    report = compare_baseline_to_zsp(
+        metadata=metadata,
+        value_rows=values,
+        zsp_rows=zsp,
+        as_of_utc=datetime(2027, 1, 9, tzinfo=timezone.utc),
+    )
     assert report["zsp"]["start_price_field"] == "adj_open"
     assert report["zsp"]["start_price"] == pytest.approx(99.0)
     assert report["zsp"]["total_return"] == pytest.approx(101.0 / 99.0 - 1.0)
+
+
+def test_independent_market_fx_is_preferred_over_stale_broker_ledger():
+    metadata = {
+        "start_at_utc": "2027-01-04T14:00:00+00:00",
+        "initial_capital_usd": 10_000,
+    }
+    values = [
+        {"at_utc": "2027-01-04T21:00:00+00:00", "baseline_value_usd": 10_000, "usd_cad_rate": 1.0},
+        {"at_utc": "2027-01-08T21:00:00+00:00", "baseline_value_usd": 10_300, "usd_cad_rate": 1.0},
+    ]
+    zsp = [
+        {"date": pd.Timestamp("2027-01-04").date(), "adj_close": 100.0},
+        {"date": pd.Timestamp("2027-01-08").date(), "adj_close": 100.0},
+    ]
+    fx = [
+        {"date": pd.Timestamp("2027-01-04").date(), "adj_close": 1.40},
+        {"date": pd.Timestamp("2027-01-08").date(), "adj_close": 1.50},
+    ]
+
+    report = compare_baseline_to_zsp(
+        metadata=metadata,
+        value_rows=values,
+        zsp_rows=zsp,
+        fx_rows=fx,
+        as_of_utc=datetime(2027, 1, 9, tzinfo=timezone.utc),
+    )
+
+    assert report["fx"]["source"] == "independent_yfinance_usdcad"
+    assert report["start_usd_cad_rate"] == pytest.approx(1.40)
+    assert report["end_usd_cad_rate"] == pytest.approx(1.50)
+    assert report["fx"]["broker_start_rate"] == pytest.approx(1.0)
+    assert report["fx"]["broker_end_rate"] == pytest.approx(1.0)
+    assert report["bot_cad_return"] == pytest.approx(1.03 * 1.50 / 1.40 - 1.0)
+
+
+def test_missing_independent_fx_falls_back_to_broker_with_preliminary_label():
+    metadata = {
+        "start_at_utc": "2027-01-04T14:00:00+00:00",
+        "initial_capital_usd": 10_000,
+    }
+    values = [
+        {"at_utc": "2027-01-04T21:00:00+00:00", "baseline_value_usd": 10_000, "usd_cad_rate": 1.40},
+        {"at_utc": "2027-01-08T21:00:00+00:00", "baseline_value_usd": 10_300, "usd_cad_rate": 1.40},
+    ]
+    zsp = [
+        {"date": pd.Timestamp("2027-01-04").date(), "adj_close": 100.0},
+        {"date": pd.Timestamp("2027-01-08").date(), "adj_close": 100.0},
+    ]
+
+    report = compare_baseline_to_zsp(
+        metadata=metadata,
+        value_rows=values,
+        zsp_rows=zsp,
+        fx_rows=[],
+        as_of_utc=datetime(2027, 1, 9, tzinfo=timezone.utc),
+    )
+
+    assert report["fx"]["source"] == "broker_ledger_snapshot_fallback"
+    assert report["fx"]["fallback_reason"] == "independent_fx_rows_unavailable"
+    assert report["comparison_preliminary"] is True
+    assert "beats_zsp_cad" not in report
+    assert report["beats_zsp_cad_preliminary"] is True
+    assert any("broker ledger fallback" in row for row in report["preliminary_reasons"])
+
+
+def test_same_session_comparison_is_preliminary_until_regular_close():
+    metadata = {
+        "start_at_utc": "2027-01-04T14:00:00+00:00",
+        "initial_capital_usd": 10_000,
+    }
+    values = [
+        {"at_utc": "2027-01-04T21:00:00+00:00", "baseline_value_usd": 10_000, "usd_cad_rate": 1.40},
+        {"at_utc": "2027-01-08T18:00:00+00:00", "baseline_value_usd": 10_300, "usd_cad_rate": 1.40},
+    ]
+    zsp = [
+        {"date": pd.Timestamp("2027-01-04").date(), "adj_close": 100.0},
+        {"date": pd.Timestamp("2027-01-08").date(), "adj_close": 100.0},
+    ]
+    fx = [
+        {"date": pd.Timestamp("2027-01-04").date(), "adj_close": 1.40},
+        {"date": pd.Timestamp("2027-01-08").date(), "adj_close": 1.40},
+    ]
+
+    preliminary = compare_baseline_to_zsp(
+        metadata=metadata,
+        value_rows=values,
+        zsp_rows=zsp,
+        fx_rows=fx,
+        as_of_utc=datetime(2027, 1, 8, 18, 0, tzinfo=timezone.utc),
+    )
+    assert preliminary["comparison_preliminary"] is True
+    assert "beats_zsp_cad" not in preliminary
+    assert preliminary["beats_zsp_cad_preliminary"] is True
+    assert "benchmark end session is incomplete or unproven" in preliminary["preliminary_reasons"]
+
+    complete = compare_baseline_to_zsp(
+        metadata=metadata,
+        value_rows=values,
+        zsp_rows=zsp,
+        fx_rows=fx,
+        as_of_utc=datetime(2027, 1, 8, 21, 1, tzinfo=timezone.utc),
+    )
+    assert complete["comparison_preliminary"] is False
+    assert complete["beats_zsp_cad"] is True
+    assert "beats_zsp_cad_preliminary" not in complete

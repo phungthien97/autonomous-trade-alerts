@@ -12,7 +12,11 @@ import pandas as pd
 
 from app.atomic import write_text_atomic
 from app.fees import default_ibkr_us_stock_schedule
-from app.live.baseline_validation import load_baseline_metadata, load_baseline_values
+from app.live.baseline_validation import (
+    load_baseline_metadata,
+    load_baseline_values,
+    regular_session_close_utc,
+)
 from app.live.roundtrip_report import parse_ts
 
 ZSP_TICKER = "ZSP.TO"
@@ -154,12 +158,49 @@ def fetch_yfinance_adjusted_close(symbol: str, *, start_day: date, end_day: date
     return adjusted_close_rows(frame, ticker=symbol)
 
 
+def _positive_number(value: object) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _independent_fx_pair(
+    fx_rows: list[Mapping[str, Any]] | None,
+    *,
+    start_day: date,
+    end_day: date,
+) -> dict[str, Any]:
+    if not fx_rows:
+        return {"available": False, "reason": "independent_fx_rows_unavailable"}
+    start = bracketed_prices(fx_rows, start_day=start_day, end_day=start_day)
+    end = bracketed_prices(fx_rows, start_day=start_day, end_day=end_day)
+    start_rate = _positive_number(start.get("start_adj_close")) if start else None
+    end_rate = _positive_number(end.get("end_adj_close")) if end else None
+    if start_rate is None or end_rate is None:
+        return {
+            "available": False,
+            "reason": "independent_fx_pair_incomplete",
+            "start": start,
+            "end": end,
+        }
+    return {
+        "available": True,
+        "start_rate": start_rate,
+        "end_rate": end_rate,
+        "start_as_of_date": start.get("start_date"),
+        "end_as_of_date": end.get("end_date"),
+    }
+
+
 def compare_baseline_to_zsp(
     *,
     metadata: Mapping[str, Any],
     value_rows: list[Mapping[str, Any]],
     zsp_rows: list[Mapping[str, Any]],
     fx_rows: list[Mapping[str, Any]] | None = None,
+    as_of_utc: datetime | None = None,
 ) -> dict[str, Any]:
     start = parse_ts(metadata.get("start_at_utc"))
     initial = float(metadata.get("initial_capital_usd") or 0.0)
@@ -174,20 +215,41 @@ def compare_baseline_to_zsp(
     if end_usd is None or float(end_usd) <= 0:
         return {"status": "insufficient_data", "error": "latest baseline USD value missing"}
 
-    start_fx = first.get("usd_cad_rate")
-    end_fx = latest.get("usd_cad_rate")
-    if (start_fx is None or end_fx is None) and fx_rows:
-        fx_start = bracketed_prices(fx_rows, start_day=start.date(), end_day=start.date())
-        fx_end = bracketed_prices(fx_rows, start_day=start.date(), end_day=parse_ts(latest.get("at_utc")).date())
-        if start_fx is None and fx_start:
-            start_fx = fx_start["start_adj_close"]
-        if end_fx is None and fx_end:
-            end_fx = fx_end["end_adj_close"]
+    latest_stamp = parse_ts(latest.get("at_utc"))
+    if latest_stamp is None:
+        return {"status": "insufficient_data", "error": "latest baseline timestamp invalid"}
+    latest_day = latest_stamp.date()
+    as_of = as_of_utc or datetime.now(timezone.utc)
+    if as_of.tzinfo is None:
+        as_of = as_of.replace(tzinfo=timezone.utc)
+
+    broker_start_fx = _positive_number(first.get("usd_cad_rate"))
+    broker_end_fx = _positive_number(latest.get("usd_cad_rate"))
+    independent = _independent_fx_pair(
+        fx_rows,
+        start_day=start.date(),
+        end_day=latest_day,
+    )
+    fx_fallback_reason = None
+    if independent.get("available"):
+        start_fx = independent["start_rate"]
+        end_fx = independent["end_rate"]
+        fx_source = "independent_yfinance_usdcad"
+    elif broker_start_fx is not None and broker_end_fx is not None:
+        start_fx = broker_start_fx
+        end_fx = broker_end_fx
+        fx_source = "broker_ledger_snapshot_fallback"
+        fx_fallback_reason = independent.get("reason") or "independent_fx_unavailable"
+    else:
+        start_fx = None
+        end_fx = None
+        fx_source = "unavailable"
+        fx_fallback_reason = independent.get("reason") or "independent_fx_unavailable"
 
     usd_return = float(end_usd) / initial - 1.0
     cad_return = None
     cad_return_after_estimated_conversion = None
-    if start_fx is not None and end_fx is not None and float(start_fx) > 0 and float(end_fx) > 0:
+    if start_fx is not None and end_fx is not None:
         cad_ratio = (float(end_usd) * float(end_fx)) / (initial * float(start_fx))
         cad_return = cad_ratio - 1.0
         # If real funding starts in CAD, there is an entry and eventual exit
@@ -197,13 +259,44 @@ def compare_baseline_to_zsp(
         cost_rate = max(0.0, float(schedule.fx_auto_bps) / 10_000.0)
         cad_return_after_estimated_conversion = cad_ratio * (1.0 - cost_rate) * (1.0 - cost_rate) - 1.0
 
-    latest_day = parse_ts(latest.get("at_utc")).date()
     zsp = bracketed_prices(
         zsp_rows,
         start_day=start.date(),
         end_day=latest_day,
         start_price_field="adj_open",
     )
+
+    benchmark_end_complete = None
+    benchmark_end_date = None
+    if zsp is not None:
+        try:
+            benchmark_end_date = date.fromisoformat(str(zsp.get("end_date")))
+            benchmark_end_complete = regular_session_close_utc(benchmark_end_date) <= as_of
+        except (TypeError, ValueError):
+            benchmark_end_complete = False
+
+    fx_end_complete = None
+    fx_end_date = None
+    preliminary_reasons: list[str] = []
+    if fx_source == "independent_yfinance_usdcad":
+        try:
+            fx_end_date = date.fromisoformat(str(independent.get("end_as_of_date")))
+            # The investor-outcome comparison is anchored to the equity
+            # session. Before that close, a same-day FX row is still forming;
+            # after the close it is complete enough for the session comparison.
+            fx_end_complete = regular_session_close_utc(fx_end_date) <= as_of
+        except (TypeError, ValueError):
+            fx_end_complete = False
+    elif fx_source == "broker_ledger_snapshot_fallback":
+        fx_end_complete = False
+        preliminary_reasons.append("independent FX unavailable; broker ledger fallback may be stale")
+
+    if zsp is not None and benchmark_end_complete is not True:
+        preliminary_reasons.append("benchmark end session is incomplete or unproven")
+    if fx_end_complete is not True:
+        preliminary_reasons.append("FX end data is incomplete, stale-suspect, or unavailable")
+    comparison_preliminary = bool(preliminary_reasons) if zsp is not None else False
+
     result: dict[str, Any] = {
         "status": "ok" if zsp is not None else "insufficient_benchmark_data",
         "baseline_start_at_utc": start.isoformat(),
@@ -213,6 +306,23 @@ def compare_baseline_to_zsp(
         "latest_value_usd": float(end_usd),
         "start_usd_cad_rate": start_fx,
         "end_usd_cad_rate": end_fx,
+        "fx": {
+            "source": fx_source,
+            "start_rate": start_fx,
+            "end_rate": end_fx,
+            "start_as_of_date": independent.get("start_as_of_date") if fx_source == "independent_yfinance_usdcad" else first.get("at_utc"),
+            "end_as_of_date": independent.get("end_as_of_date") if fx_source == "independent_yfinance_usdcad" else latest.get("at_utc"),
+            "broker_start_rate": broker_start_fx,
+            "broker_end_rate": broker_end_fx,
+            "broker_start_snapshot_at_utc": first.get("at_utc"),
+            "broker_end_snapshot_at_utc": latest.get("at_utc"),
+            "independent_start_rate": independent.get("start_rate"),
+            "independent_end_rate": independent.get("end_rate"),
+            "independent_start_as_of_date": independent.get("start_as_of_date"),
+            "independent_end_as_of_date": independent.get("end_as_of_date"),
+            "fallback_reason": fx_fallback_reason,
+            "end_data_complete": fx_end_complete,
+        },
         "bot_usd_return": usd_return,
         "bot_cad_return": cad_return,
         "bot_cad_return_after_estimated_conversion": cad_return_after_estimated_conversion,
@@ -220,10 +330,24 @@ def compare_baseline_to_zsp(
         "zsp_total_return_method": "Yahoo adjusted prices; first available adjusted open to last adjusted close, with distributions reinvested in adjusted-price total-return accounting",
         "zsp_timing_note": "The benchmark starts at the first trading day's adjusted open. If the bot baseline starts materially after that open, intraday timing is approximated rather than exact.",
         "zsp": zsp,
+        "benchmark_end_session_complete": benchmark_end_complete,
+        "comparison_preliminary": comparison_preliminary,
+        "preliminary_reasons": preliminary_reasons,
+        "comparison_interpretation_note": (
+            "Raw benchmark comparisons are preliminary until the benchmark end "
+            "session and FX data are complete. The Stage 2 economic_verdict "
+            "field is the authoritative forward-test decision."
+        ),
     }
     if zsp is not None and cad_return_after_estimated_conversion is not None:
-        result["excess_vs_zsp_cad"] = cad_return_after_estimated_conversion - float(zsp["total_return"])
-        result["beats_zsp_cad"] = bool(result["excess_vs_zsp_cad"] > 0)
+        excess = cad_return_after_estimated_conversion - float(zsp["total_return"])
+        beats = bool(excess > 0)
+        if comparison_preliminary:
+            result["excess_vs_zsp_cad_preliminary"] = excess
+            result["beats_zsp_cad_preliminary"] = beats
+        else:
+            result["excess_vs_zsp_cad"] = excess
+            result["beats_zsp_cad"] = beats
     return result
 
 
@@ -255,13 +379,15 @@ def build_benchmark_report(
             fx_rows = fetch_yfinance_adjusted_close(USDCAD_TICKER, start_day=start.date(), end_day=end_day)
         except Exception:
             fx_rows = []
+    generated_at = datetime.now(timezone.utc)
     report = compare_baseline_to_zsp(
         metadata=metadata,
         value_rows=values,
         zsp_rows=list(zsp_rows or []),
         fx_rows=list(fx_rows or []),
+        as_of_utc=generated_at,
     )
-    report["generated_at_utc"] = datetime.now(timezone.utc).isoformat()
+    report["generated_at_utc"] = generated_at.isoformat()
     return report
 
 

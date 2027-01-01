@@ -48,9 +48,15 @@ def main(argv: list[str] | None = None) -> int:
     stage2 = report.get("stage2", {})
     roundtrips = (report.get("roundtrips") or {}).get("all_summary") or {}
     benchmark = report.get("benchmark") or {}
+    excess_label = (
+        "zsp_excess_preliminary" if benchmark.get("comparison_preliminary") else "zsp_excess"
+    )
+    excess_value = benchmark.get("excess_vs_zsp_cad")
+    if excess_value is None:
+        excess_value = benchmark.get("excess_vs_zsp_cad_preliminary")
     print(
         "stage1={s1}({s1d}/{s1t}) stage2={s2}({s2d}/{s2t}) "
-        "ordinary_cycles={cycles} ordinary_net={net:.2f} zsp_excess={excess}".format(
+        "ordinary_cycles={cycles} ordinary_net={net:.2f} {excess_label}={excess}".format(
             s1=stage1.get("status"),
             s1d=stage1.get("completed_sessions"),
             s1t=stage1.get("total_sessions"),
@@ -59,7 +65,8 @@ def main(argv: list[str] | None = None) -> int:
             s2t=stage2.get("total_sessions"),
             cycles=roundtrips.get("ordinary_signal_cycle_count", 0),
             net=float(roundtrips.get("net_pnl_ordinary_signal_cycles") or 0.0),
-            excess=benchmark.get("excess_vs_zsp_cad"),
+            excess_label=excess_label,
+            excess=excess_value,
         )
     )
     print(f"wrote {out_path}")

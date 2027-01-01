@@ -260,3 +260,33 @@ def test_completed_stage2_with_five_cycles_uses_benchmark_verdict(tmp_path, monk
     assert report["stage2"]["sufficient_closed_ordinary_signal_cycles"] is True
     assert report["stage2"]["economic_verdict"] == "pass"
     assert report["stage2"]["beats_zsp_cad_after_estimated_conversion"] is True
+
+
+def test_completed_stage2_does_not_fail_when_benchmark_is_preliminary(tmp_path, monkeypatch):
+    state_dir = _write_state_dir(tmp_path)
+    cycles = [
+        {"symbol": "AAA", "classification": "ordinary_signal", "net_pnl": 1.0}
+        for _ in range(5)
+    ]
+    monkeypatch.setattr("app.live.baseline_report.build_roundtrip_report", _fake_roundtrip_report(cycles))
+    monkeypatch.setattr(
+        "app.live.baseline_report.build_benchmark_report",
+        lambda state_dir, fetch=True: {
+            "status": "ok",
+            "comparison_preliminary": True,
+            "preliminary_reasons": ["benchmark end session is incomplete or unproven"],
+        },
+    )
+
+    report = build_baseline_status_report(
+        state_dir,
+        now=datetime.fromisoformat("2027-03-02T15:00:00+00:00"),
+        fetch_benchmark=True,
+    )
+
+    assert report["stage2"]["sufficient_closed_ordinary_signal_cycles"] is True
+    assert report["stage2"]["economic_verdict"] == "benchmark_incomplete_or_preliminary"
+    assert report["stage2"]["benchmark_preliminary_reasons"] == [
+        "benchmark end session is incomplete or unproven"
+    ]
+    assert "beats_zsp_cad_after_estimated_conversion" not in report["stage2"]
