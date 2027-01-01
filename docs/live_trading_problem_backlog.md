@@ -42,11 +42,11 @@ Priority meanings:
 | 10 | P2 | Done | Bounce gate before zero-quantity completion | Fixed, deployed, verified, and closed. |
 | 11 | P2 | Done | Picker may select negative-edge names | Edge is confirmed diagnostic-only; reporting now labels the policy and cost evidence. |
 | 12 | P2 | Done | Misleading currency/equity labels | Native/USD state semantics, dashboard reconciliation, and legacy equity artifact annotations are deployed. |
-| 13 | P2 | In progress | Audit/event noise and misleading semantics | Read-side grouping, explicit causality, capital-plan transition logging, and outage classification are deployed; forward production evidence is still being collected. |
+| 13 | P2 | Done | Audit/event noise and misleading semantics | Explicit causality, duplicate grouping, transition/heartbeat logging, and outage classification are deployed and production-read-path verified. |
 | 14 | P2 | Done | IBC auto-accepts incoming API dialogs | Corrected wrapper deployed; controlled restart verified `reject`, localhost API access, untrusted rejection, and worker recovery. |
 | 15 | P3 | Done | CRLF deployment scripts | LF is enforced and Linux deployment/status/health tooling is validated. |
 | 16 | P3 | Done | Large picker artifacts/no retention control | Compact/detail artifact split, verified VPS migration, and weekly automated retention are implemented. |
-| 17 | P2 | Open | Baseline benchmark FX/intraday reporting can mislead | Broker ledger USD/CAD appears frozen in valuation snapshots, and same-session benchmark comparisons need explicit preliminary labeling. |
+| 17 | P2 | Done | Baseline benchmark FX/intraday reporting can mislead | Independent FX preference, broker-FX diagnostics, and preliminary same-session benchmark labeling are deployed and production-verified. |
 | 18 | P0 | In progress | Queued outside-RTH orders bypass execution controls | Conservative queue-expiry fix is deployed and the first post-deploy cycle is healthy; natural production expiry evidence is still pending. |
 | 19 | P1 | **Complete** | Control-plane writes are serialized/merged | Locking, patch-only config writes, state three-way merge, and consistency fail-closed behavior are deployed. |
 | 20 | P1 | Done | New-account budget can seed to full account cash | Approved setup budgets are written before activation; broker modes fail closed when missing; explicit zero is full-exit. Deployed and smoke-verified. |
@@ -59,6 +59,7 @@ Priority meanings:
 | 27 | P2 | Done | Hard budget is protected by cost-capped BUY limits | BUYs use cost-aware regular-hours limit orders; adverse movement cancels/retries instead of chasing, with operator-facing limits documented. |
 | 28 | P1 | **Complete** | Capital-plan crash recovery is deployed | Stale `running` plans are quarantined for review; retry requires operator review plus zero open broker orders; production probe verified. |
 | 29 | P3 | Done | Registry budget display is stale/misleading | Registry setup budgets are explicitly labeled as metadata and never presented as the active hard cap. |
+| 30 | P1 | Done | Fee model assumed Tiered while fills are billed Fixed | Conservative Fixed default, billed-fill plan inference, production calibration, and fee double-count correction are deployed and verified. |
 
 Keep this table synchronized whenever a numbered item changes state.
 
@@ -1421,7 +1422,7 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
-- [ ] **13. P2 — Audit/event semantics are noisy or misleading**
+- [x] **13. P2 — Audit/event semantics are noisy or misleading — CLOSED**
 
   **Problem statement.** Some audit events do not accurately describe their
   cause, and high-frequency repeated events make important events harder to
@@ -1504,8 +1505,24 @@ grouping/causality/outage presentation without disrupting the baseline.
   - No strategy, picker-selection, sizing, ordering, or item-#7 pass/fail
     measurement semantics were changed. VPS deployment completed in commit
     `7b599fa`; the deployment suite passed `589` tests and the first
-    post-deploy worker cycle was healthy. Live-dashboard/forward-audit
-    verification remains pending.
+    post-deploy worker cycle was healthy.
+
+  **Production closeout evidence — 2027-01-01.** The exact production
+  Decision History read path (`load_decision_history`) was run read-only over
+  SSH against the live account audit. Post-deployment rows showed explicit,
+  non-inferred causality: the controlled capital-plan recovery result was
+  `Worker / Capital plan crash recovery / initiated by User`; the subsequent
+  cancellation was `User / Capital plan cancelled`; and the overnight outage
+  was `Worker / Broker/data outage` with display class `Expected —
+  overnight/non-trading-hours market data unavailable`. Pre-deployment rows
+  remained visibly labelled as inferred rather than falsely certain. There
+  were no repeated five-minute `capital_plan_result` rows after the controlled
+  recovery result and cancellation. This validates the live dashboard read
+  path and forward metadata. No new active partial capital plan existed, so
+  long-duration heartbeat behavior has not been naturally observed; the
+  source-side transition/heartbeat rule and grouping boundaries are covered
+  by regression tests. On that evidence the operator-facing noise/causality
+  objectives are met without further production mutation.
 
   **Acceptance criteria.**
 
@@ -1867,6 +1884,14 @@ grouping/causality/outage presentation without disrupting the baseline.
   (`CRWD` order `2868`, `FTNT` order `2870`). Because the queue was empty,
   no natural parked production row has expired yet; this item therefore
   remains in progress pending regular-session production evidence.
+
+  **Carry-forward verification — 2027-01-01.** Later deployments, including
+  fee-model commit `77a01372315dfc573922a2e22e5e0b207caa9fad`, still contain
+  the same expiry implementation. A fresh production check after that
+  deployment showed queue `{'intents': []}`, positions unchanged, order
+  counters unchanged, and no worker pause file. The only post-deploy worker
+  failure was the expected New Year holiday/non-RTH `no_prices` data gap. No
+  queue-expiry evidence exists yet because no parked row existed.
 
   **Fix direction.** The implemented conservative direction is to delete direct execution of parked intents and recalculate fresh decisions at the open. Any future attempt to restore executable queued orders must be treated as a new design review: it would need expiry, current-book membership, affordability, target membership, minute-oracle freshness, hard-budget drift, daily-cap enforcement, ordinary post-fill bookkeeping, and crash-safe consumption before submission.
 
@@ -2472,6 +2497,70 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
+- [x] **30. P1 — Fee model assumed Tiered commissions while production fills are billed Fixed — CLOSED**
+
+  **Problem statement.** The shared IBKR fee model defaulted to the Tiered
+  commission schedule because Tiered is often cheaper for small accounts.
+  Production-paper billed fills show the connected account is actually being
+  charged under the Fixed schedule. Underestimating small-order commissions
+  weakens the item-27 cost cap and distorts item-7 forward economics.
+
+  **Evidence.** The Dec-31 CRWD fill for seven shares recorded commission
+  `1.000021`; the Fixed model predicts exactly USD `1.000021` non-slippage
+  cost (USD 1.00 minimum plus CAT), while the Tiered model predicts about
+  USD `0.351678`. The FTNT fill for nine shares recorded `1.000027`, again
+  exactly matching Fixed (`1.00 + 9 × CAT`) rather than Tiered (about
+  `0.352084`). This is a two-fill exact signature, not a rounding artifact.
+
+  **Implementation update — closed and deployed.**
+
+  - `default_ibkr_us_stock_schedule()` now starts from conservative IBKR Pro
+    Fixed rather than desired-plan Tiered. Explicit Tiered remains available
+    through the published-schedule helper.
+  - Weekly fill calibration now compares terminal fill billed cost with both
+    published plans. At least two distinct terminal fills must unambiguously
+    agree before persisting a Tiered classification; missing, mixed, or
+    ambiguous evidence keeps/defaults to Fixed. Partial tranches are excluded
+    because order-level commission minimums cannot be inferred reliably from
+    one partial execution.
+  - Calibration persists `commission_plan`, source, vote counts, and mean
+    absolute model error in `state_picker/slippage_calibration.json`.
+  - Allocation sell accounting no longer double-counts modeled non-slippage
+    fees through the fee breakdown's `total` field. Production IBKR paths use
+    actual billed commission when present; this corrects the fallback/model
+    path and prevents reserve/pool accounting errors.
+  - The weekly report and dashboard cost-protection explanation now expose
+    the active commission model rather than hiding it as a generic assumption.
+
+  **Validation and production evidence.**
+
+  - Local full suite: `685 passed in 22.52s`.
+  - Deployment commit `77a01372315dfc573922a2e22e5e0b207caa9fad`; VPS suite:
+    `685 passed in 18.56s`; checkout clean at the exact commit.
+  - A pre-deployment read-only copy of the production audit inferred `fixed`
+    from exactly two terminal fills with mean absolute error approximately
+    zero. After deployment, production calibration wrote
+    `commission_plan=fixed`, `commission_plan_source=inferred_from_billed_fills`,
+    `commission_inference_fill_count=2`, `commission_fixed_fill_count=2`,
+    `commission_tiered_fill_count=0`, and mean absolute error about zero at
+    `2027-01-01T20:18:05Z`.
+  - Deployed-code smoke evidence with the production state root showed the
+    active default plan as `fixed` before and after calibration and produced
+    a valid cost-capped BUY calculation.
+  - Dashboard HTTP remained 200; Gateway/dashboard and the worker timer were
+    active; the pause file was absent; positions remained `CRWD=7`, `FTNT=9`;
+    order counters remained `orders_today=2`; the queue remained empty.
+  - The first post-deploy worker invocation exited on `no_prices` during the
+    New Year holiday/non-RTH data gap. This is the already-classified expected
+    data-unavailability behavior, not evidence of a fee-model execution
+    regression; no order was submitted.
+
+  **Acceptance criteria.** Production billed commission evidence reconciles
+  with the active model; unknown or conflicting evidence remains conservative;
+  cost protection, picker simulations, and forward measurement use the same
+  evidence-based commission classification; modeled sell fees are not
+  double-counted.
+
 ## Verified non-problems / do not chase these first
 
 - `live-worker.service` showing `inactive` between timer runs is normal; it is
@@ -2490,13 +2579,14 @@ grouping/causality/outage presentation without disrupting the baseline.
 ## Suggested first implementation order
 
 The original repair order below has largely been completed. As of the
-2026-12-31 deep-audit refresh, the practical order is now:
+2027-01-01 fee-model closeout, the practical order is now:
 
 1. Verify the deployed conservative queued-order expiry behavior (item 18) at
    the next regular-session open; treat any queue-originated fill as an
    incident and close the item only after production expiry evidence exists.
-2. Complete host/dashboard hardening (item 26), then address the remaining
-   market-order budget-limit issue (item 27); item 29 is now closed.
-3. Continue the controlled item-7 forward baseline only after the execution
-   integrity issues above are closed; treat benchmark output as preliminary
-   until then (items 7 and 27; item 17 is now closed).
+2. Decide whether to redesign deployment/maintenance root access narrowly
+   enough to reduce the accepted passwordless-sudo residual (item 26). Do not
+   apply a superficial allowlist that remains root-equivalent.
+3. Continue the controlled item-7 forward baseline and collect a real top-up
+   deficit for item 4; these are time/evidence dependent rather than coding
+   tasks.
