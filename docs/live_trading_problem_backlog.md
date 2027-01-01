@@ -54,7 +54,7 @@ Priority meanings:
 | 22 | P1 | **Complete** | Safety-critical file writes are atomic/recoverable | Central durable writes, backups, corruption incidents, and fault-injection tests are implemented and deployed. |
 | 23 | P1 | **Complete** | Manual/maintenance actions can race in-flight orders | Shared maintenance locking, natural worker drain, broker quiescence checks, scoped cancellation drain, and deployment/Gateway coordination are implemented and deployed. |
 | 24 | P2 | **Complete** | Finite service timeouts are deployed | Worker/picker/health oneshots now have finite start timeouts; timeout kills write durable evidence and send distinct email alerts; controlled production probe verified recovery. |
-| 25 | P2 | Open | Alert cooldowns are mis-scoped and written before send success | Failed emails can be suppressed for six hours; the legacy cross-account cooldown path is still active. |
+| 25 | P2 | **Complete** | Alert cooldowns are account/incident-scoped and success-based | Failed sends no longer start suppression; structured scoped cooldown state and controlled production smoke are deployed. |
 | 26 | P1 | Open | Host/dashboard hardening is not live-money ready | SSH password auth, inactive fail2ban, passwordless sudo, and no app-level dashboard authentication remain. |
 | 27 | P2 | Open | Hard budget is an estimate under market orders | Fixed targets plus market orders cannot absolutely guarantee final fill cost during gaps or abnormal slippage. |
 | 28 | P1 | **Complete** | Capital-plan crash recovery is deployed | Stale `running` plans are quarantined for review; retry requires operator review plus zero open broker orders; production probe verified. |
@@ -2208,15 +2208,15 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
-- [ ] **25. P2 — Alert cooldowns are mis-scoped and written before send success**
+- [x] **25. P2 — Alert cooldowns are mis-scoped and written before send success**
 
   **Problem statement.** Alert throttling can suppress critical events even when the first email never reached the operator, and cooldown state is not reliably account-scoped.
 
-  **Evidence.** `_cooldown_blocks()` writes the timestamp before `send_live_event_email()` is attempted. Missing credentials or SMTP/network failure can therefore suppress the event for six hours. The default path is legacy `ROOT/state_live/alert_cooldown.json`, not the account-scoped path. Fresh VPS evidence: the account-scoped file was dated 2026-12-01 while the legacy root-level file was updated 2026-12-31 15:51. Cooldown keys are per kind rather than account/symbol/incident.
+  **Evidence.** `_cooldown_blocks()` wrote the timestamp before `send_live_event_email()` was attempted. Missing credentials or SMTP/network failure could therefore suppress the event for six hours. The default path was legacy `ROOT/state_live/alert_cooldown.json`, not the account-scoped path. Fresh VPS evidence before the fix: the account-scoped file was dated 2026-12-01 while the legacy root-level file was updated 2026-12-31 15:51. Cooldown keys were per kind rather than account/symbol/incident.
 
-  **Fix direction.** Record cooldown only after successful send, or use a short retry backoff after failure. Scope state by deployment/account and incident identity; migrate/remove legacy state deliberately.
+  **Resolution — deployed 2027-01-01 UTC.** Cooldown state is now a versioned structured document keyed by deployment, account, alert kind, and incident identity. A cooldown timestamp is recorded only after the email sender returns success; a false return or SMTP/network exception leaves no suppression timestamp, so the next cycle can retry. Risk incidents use explicit stable identities for daily order caps per symbol, reject storms per symbol, short positions per symbol, position drift, state-integrity failures per corrupted file kind, and interrupted capital plans per allocation ID; the body headline remains a backward-compatible fallback. Worker and dashboard control paths pass the account-scoped `LivePaths.alert_cooldown_path` explicitly, so the legacy root-level cooldown file is not used by production order-capable paths. Legacy flat kind-to-timestamp JSON is deliberately ignored rather than imported because it lacks account/incident identity; it is overwritten only after a future successful scoped send, while the old root-level file is left inert as historical state.
 
-  **Acceptance criteria.** Simulated SMTP failure does not suppress retries for six hours; distinct accounts/incidents cannot hide each other's first critical alert; legacy cooldown state is unused.
+  **Verification.** Local full suite passed 649 tests; VPS deployment suite passed 649 tests. Production is deployed at `b41f3ac7fde9c41583364cbc4245c160f99f120b`. A controlled no-real-email smoke probe on the VPS verified that two failed sends both attempted delivery and wrote no cooldown file; after switching the injected sender to success, repeat disconnect and same-incident risk alerts were suppressed while a distinct incident and a distinct account still sent. The resulting temporary schema had version 2 with entries for `default`, `daily-order-cap-crwd`, and `reject-storm-crwd` across `DUR235447`/`DUOTHER`; the temporary state root was removed. The legacy production root file remained untouched, and the first post-deploy worker cycle at `2027-01-01T04:23:48.653271+00:00` completed successfully with no actions/errors; worker result was success and the timer remained active.
 
 ---
 
@@ -2369,8 +2369,8 @@ The original repair order below has largely been completed. As of the
 1. Verify the deployed conservative queued-order expiry behavior (item 18) at
    the next regular-session open; treat any queue-originated fill as an
    incident and close the item only after production expiry evidence exists.
-2. Fix alert cooldown semantics and complete host/dashboard hardening
-   (items 25–26).
+2. Complete host/dashboard hardening (item 26), then address the remaining
+   market-order budget-limit and registry-display issues (items 27 and 29).
 3. Continue the controlled item-7 forward baseline only after the execution
    integrity issues above are closed; treat benchmark output as preliminary
    until then (items 7, 17, and 27).
