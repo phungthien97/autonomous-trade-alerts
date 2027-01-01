@@ -414,11 +414,27 @@ class IbkrBroker:
             timeout_sec=float(wait_timeout_sec),
             poll_sec=float(poll_sec),
         )
+        def cancel_working_order() -> None:
+            """Send cancel using the original order object whenever possible.
+
+            Open-order visibility can lag immediately after submission. Looking
+            the order up again before cancelling can therefore silently skip the
+            cancel exactly in the race this path is meant to close. Recovery
+            paths still use the lookup-based public ``cancel_order`` because the
+            original order object is unavailable after a process restart.
+            """
+            cancel_direct = getattr(self.ib, "cancelOrder", None)
+            if callable(cancel_direct):
+                cancel_direct(order)
+                return
+            self.cancel_order(order_id, account_id=account_id)
+
         mapped = _map_status(status, filled, remaining)
         if mapped == "submitted":
-            # Still working after timeout — cancel so disconnect cannot leave a
-            # zombie, and surface cancelled so callers do not mark idempotent.
-            self.cancel_order(order_id, account_id=account_id)
+            # Still working after timeout — send a cancel so disconnect cannot
+            # leave a zombie. Do not claim cancellation unless the broker later
+            # confirms it; ``submitted`` is the truthful fail-closed result.
+            cancel_working_order()
             status_obj, status, filled, remaining, avg = _wait_order_terminal(
                 self.ib,
                 trade,
@@ -426,11 +442,15 @@ class IbkrBroker:
                 poll_sec=float(poll_sec),
             )
             mapped = _map_status(status, filled, remaining)
-            if mapped == "submitted":
-                mapped = "cancelled"
         if mapped == "partial" and remaining > 0:
-            self.cancel_order(order_id, account_id=account_id)
-            remaining = 0.0
+            cancel_working_order()
+            status_obj, status, filled, remaining, avg = _wait_order_terminal(
+                self.ib,
+                trade,
+                timeout_sec=min(5.0, float(wait_timeout_sec)),
+                poll_sec=float(poll_sec),
+            )
+            mapped = _map_status(status, filled, remaining)
         if error_handler is not None and hasattr(error_event, "disconnect"):
             error_event.disconnect(error_handler)
         for entry in list(getattr(trade, "log", []) or []):

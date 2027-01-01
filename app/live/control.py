@@ -1125,6 +1125,37 @@ def _require_trading_enabled(paths: LivePaths) -> None:
         raise RuntimeError("Trading is disabled — enable under Safety before rebalance.")
 
 
+def _require_trading_enabled_before_order(
+    paths: LivePaths,
+    *,
+    symbol: str,
+    side: str,
+    quantity: float,
+    actor: str,
+    cause: str,
+    initiated_by: str | None = None,
+) -> None:
+    """Re-read the atomic operator gate at the last order-capable point."""
+    try:
+        _require_trading_enabled(paths)
+    except RuntimeError as exc:
+        if "Trading is disabled" not in str(exc):
+            raise
+        AuditLog(paths.audit_log_path).append(
+            "control_gate_blocked_order",
+            {
+                "symbol": str(symbol).upper(),
+                "side": str(side).upper(),
+                "quantity": float(quantity),
+                "decision": "Order blocked because trading was disabled during manual maintenance",
+            },
+            actor=actor,
+            cause=cause,
+            initiated_by=initiated_by,
+        )
+        raise
+
+
 def _require_rth(now: datetime | None = None) -> None:
     ts = now or datetime.now(timezone.utc)
     if is_us_equity_rth(ts):
@@ -1615,6 +1646,15 @@ def execute_rebalance_to_equal(
                 )
                 print(f"rebalance: SELL {o.symbol} x {o.shares} -> order_cap")
                 continue
+            _require_trading_enabled_before_order(
+                chosen,
+                symbol=o.symbol,
+                side="SELL",
+                quantity=float(o.shares),
+                actor=execution_actor,
+                cause=execution_cause,
+                initiated_by=execution_initiated_by,
+            )
             result = broker.place_market_order(o.symbol, "SELL", o.shares)
             submitted_sells.append(o)
             _record_counted_control_order(
@@ -1728,6 +1768,15 @@ def execute_rebalance_to_equal(
                 )
                 print(f"rebalance: BUY {o.symbol} x {o.shares} -> cost_protection_unavailable")
                 continue
+            _require_trading_enabled_before_order(
+                chosen,
+                symbol=o.symbol,
+                side="BUY",
+                quantity=float(o.shares),
+                actor=execution_actor,
+                cause=execution_cause,
+                initiated_by=execution_initiated_by,
+            )
             result = submit_order_with_cost_protection(
                 broker,
                 o.symbol,
@@ -2110,6 +2159,15 @@ def execute_reduce_to_budget(
         def submit_counted_reduce_order(symbol: str, side: str, quantity: float):
             if str(side).upper() != "SELL":
                 raise ValueError("reduce order submitter only supports SELL")
+            _require_trading_enabled_before_order(
+                chosen,
+                symbol=symbol,
+                side=side,
+                quantity=float(quantity),
+                actor=audit_actor,
+                cause=audit_cause,
+                initiated_by=audit_initiated_by,
+            )
             order_count = orders_today_for_symbol(counter_state, symbol)
             if order_count >= order_cap:
                 raise RuntimeError(f"{symbol} daily order cap reached")

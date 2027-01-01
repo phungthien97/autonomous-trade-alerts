@@ -102,6 +102,66 @@ def test_place_market_order_timeout_cancels_unfilled() -> None:
     assert ib.cancelled  # must cancel before disconnect would
 
 
+def test_cancel_timeout_is_not_reported_cancelled_without_broker_confirmation() -> None:
+    class _UnconfirmedCancelIB(_SlowFillIB):
+        def openTrades(self):
+            # Simulate transient open-order visibility lag after submission.
+            return []
+
+        def cancelOrder(self, order):
+            self.cancelled.append(order)
+            # Leave status Submitted: the broker has not confirmed cancellation.
+
+    ib = _UnconfirmedCancelIB(fill_after_polls=None)
+    broker = IbkrBroker(ib=ib)
+    result = broker.place_market_order(
+        "NCLH",
+        "SELL",
+        3228,
+        wait_timeout_sec=0.2,
+        poll_sec=0.05,
+    )
+
+    assert result.status == "submitted"
+    assert ib.cancelled == [ib.placed[0][1]]
+
+
+def test_partial_cancel_preserves_broker_reported_unfilled_quantity() -> None:
+    class _PartialThenCancelIB(_SlowFillIB):
+        def placeOrder(self, contract, order):
+            self.placed.append((contract, order))
+            self._trade = SimpleNamespace(
+                order=order,
+                orderStatus=SimpleNamespace(
+                    status="Submitted",
+                    filled=2.0,
+                    remaining=3.0,
+                    avgFillPrice=17.5,
+                ),
+            )
+            return self._trade
+
+        def cancelOrder(self, order):
+            self.cancelled.append(order)
+            self._trade.orderStatus.status = "Cancelled"
+            # IBKR can continue to report the unfilled quantity on a canceled
+            # partial; do not rewrite that evidence to zero locally.
+
+    ib = _PartialThenCancelIB(fill_after_polls=None)
+    broker = IbkrBroker(ib=ib)
+    result = broker.place_market_order(
+        "NCLH",
+        "SELL",
+        5,
+        wait_timeout_sec=0.2,
+        poll_sec=0.05,
+    )
+
+    assert result.status == "partial"
+    assert result.filled_qty == 2.0
+    assert result.remaining_qty == 3.0
+
+
 def test_place_market_order_rejects_unqualified_contract() -> None:
     class _NoQualify(_SlowFillIB):
         def qualifyContracts(self, contract):

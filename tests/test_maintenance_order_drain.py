@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.broker import InMemoryBroker
-from app.live.config import LiveConfig, SymbolParams, save_live_config
+from app.live.config import LiveConfig, SymbolParams, load_live_config, save_live_config
 from app.live.control import _pause_live_worker, _resume_live_worker, execute_reduce_to_budget
 from app.live.maintenance import (
     cancel_scoped_open_orders_and_verify,
@@ -197,6 +197,44 @@ def test_manual_worker_pause_preserves_preexisting_operator_pause(tmp_path, monk
     assert pause["created_pause"] is False
     assert pause_path.exists()
     assert starts == []
+
+
+def test_manual_reduce_rechecks_trading_gate_before_each_order(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    config = load_live_config(paths.config_path)
+    config.symbols = ["AAA", "BBB"]
+    config.assets = [SymbolParams("AAA"), SymbolParams("BBB")]
+    save_live_config(paths.config_path, config)
+
+    class DisableAfterFirstOrderBroker(InMemoryBroker):
+        def place_market_order(self, symbol: str, side: str, quantity: float):
+            result = super().place_market_order(symbol, side, quantity)
+            updated = load_live_config(paths.config_path)
+            updated.trading_enabled = False
+            save_live_config(paths.config_path, updated)
+            return result
+
+    broker = DisableAfterFirstOrderBroker(
+        0.0,
+        positions={"AAA": 2.0, "BBB": 3.0},
+        last_prices={"AAA": 100.0, "BBB": 50.0},
+    )
+
+    with pytest.raises(RuntimeError, match="Trading is disabled"):
+        execute_reduce_to_budget(
+            broker,
+            budget_usd=0.0,
+            dry_run=False,
+            paths=paths,
+            pause_worker=False,
+            now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+        )
+
+    assert len(broker.orders) == 1
+    rows = [json.loads(line) for line in paths.audit_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    blocked = [row for row in rows if row.get("event_type") == "control_gate_blocked_order"]
+    assert blocked
+    assert blocked[-1]["payload"]["decision"] == "Order blocked because trading was disabled during manual maintenance"
 
 
 def test_quiescence_rejects_position_change() -> None:
