@@ -8,7 +8,7 @@ import pytest
 
 from app.broker import InMemoryBroker
 from app.live.config import LiveConfig, SymbolParams, load_live_config, save_live_config
-from app.live.control import _pause_live_worker, _resume_live_worker, execute_reduce_to_budget
+from app.live.control import _pause_live_worker, _resume_live_worker, approve_allocation_target_drift, execute_reduce_to_budget
 from app.live.maintenance import (
     cancel_scoped_open_orders_and_verify,
     maintenance_lock,
@@ -235,6 +235,67 @@ def test_manual_reduce_rechecks_trading_gate_before_each_order(tmp_path) -> None
     blocked = [row for row in rows if row.get("event_type") == "control_gate_blocked_order"]
     assert blocked
     assert blocked[-1]["payload"]["decision"] == "Order blocked because trading was disabled during manual maintenance"
+
+
+def test_manual_reduce_preserves_concurrent_allocation_approval(tmp_path) -> None:
+    paths = _paths(tmp_path)
+    config = load_live_config(paths.config_path)
+    config.symbols = ["AAA", "BBB"]
+    config.assets = [SymbolParams("AAA"), SymbolParams("BBB")]
+    save_live_config(paths.config_path, config)
+    paths.state_path.write_text(
+        json.dumps({
+            "assets": {},
+            "allocation_target_set": {
+                "target_set_id": "targets-1",
+                "budget_usd": 1000.0,
+                "latest_budget_drift": {
+                    "over_budget": True,
+                    "estimated_cost_usd": 1100.0,
+                    "difference_usd": 100.0,
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    class ApproveAfterFirstOrderBroker(InMemoryBroker):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.observed_after_first_order = None
+
+        def place_market_order(self, symbol: str, side: str, quantity: float):
+            result = super().place_market_order(symbol, side, quantity)
+            if str(symbol).upper() == "AAA":
+                approve_allocation_target_drift(paths)
+            elif str(symbol).upper() == "BBB":
+                self.observed_after_first_order = json.loads(paths.state_path.read_text(encoding="utf-8"))
+            return result
+
+    broker = ApproveAfterFirstOrderBroker(
+        0.0,
+        positions={"AAA": 2.0, "BBB": 3.0},
+        last_prices={"AAA": 100.0, "BBB": 50.0},
+    )
+
+    result = execute_reduce_to_budget(
+        broker,
+        budget_usd=0.0,
+        dry_run=False,
+        paths=paths,
+        pause_worker=False,
+        now=datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc),
+    )
+
+    assert result["executed"] is True
+    observed = broker.observed_after_first_order
+    assert observed["orders_today"] == 1
+    assert observed["orders_today_by_symbol"] == {"AAA": 1}
+    assert observed["allocation_target_set"]["drift_status"] == "approved_over_budget"
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    target = state["allocation_target_set"]
+    assert target["drift_status"] == "approved_over_budget"
+    assert target["budget_drift_approval"]["approved_estimated_cost_usd"] == 1100.0
 
 
 def test_quiescence_rejects_position_change() -> None:

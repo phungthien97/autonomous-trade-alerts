@@ -8,9 +8,9 @@ from app.atomic import FileLock
 from app.audit.log import AuditLog
 from app.broker import InMemoryBroker
 from app.live.config import LiveConfig, SymbolParams, load_live_config, save_live_config, update_live_config
-from app.live.control import disable_trading, set_daily_order_cap, set_trading_budget_usd
+from app.live.control import _publish_state, disable_trading, set_daily_order_cap, set_trading_budget_usd
 from app.live.modes import TradingMode
-from app.live.state_merge import merge_state_three_way
+from app.live.state_merge import MergedStateWriter, merge_state_three_way
 from app.live_worker import run_live_once
 from app.paths import LivePaths
 from app.risk import RiskController
@@ -149,6 +149,63 @@ def test_state_three_way_merge_preserves_independent_operator_and_worker_changes
     assert merged["allocation_target_set"]["drift_status"] == "approved_over_budget"
     assert conflicts and conflicts[0]["resolution"] == "operator"
 
+
+
+def test_merged_state_writer_preserves_edits_deletes_keys_and_reports_conflicts(tmp_path):
+    paths = _paths(tmp_path)
+    initial = {
+        "assets": {"AAA": {"shares": 1.0, "peak": 100.0}},
+        "allocation_target_error": "stale",
+        "trading_budget_usd": 1000.0,
+    }
+    paths.state_path.write_text(json.dumps(initial), encoding="utf-8")
+    memory = json.loads(json.dumps(initial))
+    writer = MergedStateWriter(paths, memory)
+
+    memory.pop("allocation_target_error")
+    assert writer.write() == []
+    disk = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert "allocation_target_error" not in disk
+
+    # Independent operator/runtime edits merge without either side being lost.
+    disk["allocation_target_set"] = {"drift_status": "approved_over_budget"}
+    paths.state_path.write_text(json.dumps(disk), encoding="utf-8")
+    memory["orders_today"] = 1
+    assert writer.write() == []
+    disk = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert disk["orders_today"] == 1
+    assert disk["allocation_target_set"]["drift_status"] == "approved_over_budget"
+
+    # A true same-leaf non-operator conflict resolves to runtime state and is
+    # visibly returned/audited rather than silently overwriting either input.
+    disk["assets"]["AAA"]["peak"] = 101.0
+    paths.state_path.write_text(json.dumps(disk), encoding="utf-8")
+    memory["assets"]["AAA"]["peak"] = 105.0
+    _publish_state(paths, memory, writer, actor="user", cause="test_conflict")
+    disk = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert disk["assets"]["AAA"]["peak"] == 105.0
+    events = AuditLog(paths.audit_log_path).read_all()
+    conflict = next(row for row in events if row["event_type"] == "control_plane_write_conflict")
+    assert conflict["payload"]["conflicts"] == [
+        {"path": "assets.AAA.peak", "resolution": "worker"}
+    ]
+
+
+def test_merged_state_writer_uses_worker_base_for_preexisting_operator_edits(tmp_path):
+    paths = _paths(tmp_path)
+    base = {"assets": {"AAA": {"shares": 1.0}}}
+    worker_memory = json.loads(json.dumps(base))
+    current = json.loads(json.dumps(base))
+    current["allocation_target_set"] = {"drift_status": "approved_over_budget"}
+    paths.state_path.write_text(json.dumps(current), encoding="utf-8")
+
+    writer = MergedStateWriter(paths, worker_memory, base=base)
+    worker_memory["orders_today"] = 1
+    assert writer.write() == []
+
+    disk = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert disk["orders_today"] == 1
+    assert disk["allocation_target_set"]["drift_status"] == "approved_over_budget"
 
 
 def test_config_risk_divergence_fails_closed_and_is_audited(tmp_path):

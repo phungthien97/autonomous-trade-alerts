@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import time
 from datetime import datetime, timezone
@@ -69,6 +70,7 @@ from app.live.capital_plan import (
     touch_capital_plan_execution,
 )
 from app.live.session import is_us_equity_rth, next_rth_open
+from app.live.state_merge import MergedStateWriter
 from app.paths import LivePaths, PickerPaths, ROOT
 from app.picker.active import clear_entry_pending, load_active, save_active
 from app.picker.trend_gate import seeded_bounce_entry
@@ -99,6 +101,33 @@ def _state_for_update(paths: LivePaths, state: dict[str, Any] | None = None) -> 
 
 def _write_state(paths: LivePaths, state: Mapping[str, Any]) -> None:
     write_json_atomic(paths.state_path, dict(state), backup=True)
+
+
+def _publish_state(
+    paths: LivePaths,
+    state: dict[str, Any],
+    state_writer: MergedStateWriter | None,
+    *,
+    actor: str,
+    cause: str,
+    initiated_by: str | None = None,
+) -> None:
+    """Publish manual-action state without overwriting concurrent controls."""
+    if state_writer is None:
+        raise RuntimeError("merged state writer is required for manual-order state publication")
+    conflicts = state_writer.write()
+    if conflicts:
+        AuditLog(paths.audit_log_path).append(
+            "control_plane_write_conflict",
+            {
+                "conflict_count": len(conflicts),
+                "conflicts": conflicts,
+                "decision": "Concurrent manual/operator state changes were merged; true leaf conflicts were resolved explicitly.",
+            },
+            actor=actor,
+            cause=cause,
+            initiated_by=initiated_by,
+        )
 
 
 def _configured_daily_order_cap(paths: LivePaths) -> int:
@@ -188,10 +217,13 @@ def _record_counted_control_order(
     status: str,
     order_cap: int,
     now: datetime | None,
+    state_writer: MergedStateWriter | None = None,
+    actor: str = "system",
+    cause: str = "manual_order_count",
 ) -> int:
     count = record_order_submission(state, symbol, status, now)
     if str(status) in COUNTED_ORDER_STATUSES:
-        _write_state(paths, state)
+        _publish_state(paths, state, state_writer, actor=actor, cause=cause)
     if count >= order_cap:
         _trigger_order_cap_incident(
             paths,
@@ -634,6 +666,9 @@ def _allocation_gate_map(
     price_metadata: Mapping[str, Mapping[str, Any]] | None = None,
     now: datetime | None = None,
     persist: bool = True,
+    state_writer: MergedStateWriter | None = None,
+    audit_actor: str = "system",
+    audit_cause: str = "allocation_gate_state",
 ) -> tuple[dict[str, bool], dict[str, str], dict[str, dict[str, Any]]]:
     """Hybrid allocation-entry gate.
 
@@ -756,7 +791,7 @@ def _allocation_gate_map(
         }
 
     if persist:
-        _write_state(paths, raw)
+        _publish_state(paths, raw, state_writer, actor=audit_actor, cause=audit_cause)
     return out, reasons, details
 
 
@@ -1249,6 +1284,9 @@ def _sync_state_after_rebalance(
     sold: Sequence[str],
     buy_fills: Mapping[str, Mapping[str, Any]] | None = None,
     state: dict[str, Any] | None = None,
+    state_writer: MergedStateWriter | None = None,
+    audit_actor: str = "system",
+    audit_cause: str = "manual_rebalance_state_sync",
 ) -> None:
     """Align sleeve shares/peak/trough/flags with broker after dashboard rebalance."""
     positions = {str(k).upper(): float(v) for k, v in broker.get_positions().items()}
@@ -1320,7 +1358,7 @@ def _sync_state_after_rebalance(
             if fill_price > 0:
                 row["topup_trough"] = fill_price
 
-    _write_state(paths, raw)
+    _publish_state(paths, raw, state_writer, actor=audit_actor, cause=audit_cause)
 
     picker_paths = PickerPaths(project_root=paths.project_root, account_id=paths.account_id)
     active = load_active(picker_paths.active_selection_path)
@@ -1348,6 +1386,7 @@ def execute_rebalance_to_equal(
     allocation_amount: float | None = None,
     allocation_currency: str | None = None,
     allocation_budget_cause: str | None = None,
+    state_base: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Rebalance toward the authoritative fixed-share allocation target set.
 
@@ -1386,6 +1425,12 @@ def execute_rebalance_to_equal(
             _verify_manual_ordering_quiescent(chosen, broker)
             worker_paused = True
         counter_state = _state_for_update(chosen, state)
+        writer_base = (
+            copy.deepcopy(counter_state)
+            if state is None and state_base is None
+            else state_base
+        )
+        state_writer = MergedStateWriter(chosen, counter_state, base=writer_base) if not dry_run else None
         reset_order_counters_if_new_day(counter_state, now)
         order_cap = _configured_daily_order_cap(chosen)
         cap_skips: list[RebalanceSkip] = []
@@ -1531,7 +1576,14 @@ def execute_rebalance_to_equal(
         if target_id:
             counter_state.pop("allocation_target_error", None)
         if targets_changed:
-            _write_state(chosen, counter_state)
+            _publish_state(
+                chosen,
+                counter_state,
+                state_writer,
+                actor=execution_actor,
+                cause=execution_cause,
+                initiated_by=execution_initiated_by,
+            )
         if not dry_run and target_id and target_id != prior_target_id:
             AuditLog(chosen.audit_log_path).append(
                 "allocation_target_set_created",
@@ -1571,7 +1623,13 @@ def execute_rebalance_to_equal(
             price_metadata=allocation_price_metadata,
             now=now,
             persist=not dry_run,
+            state_writer=state_writer,
+            audit_actor=execution_actor,
+            audit_cause=execution_cause,
         )
+        merged_target = counter_state.get("allocation_target_set")
+        if isinstance(merged_target, dict) and str(merged_target.get("target_set_id") or "") == str(target_set.get("target_set_id") or ""):
+            target_set = copy.deepcopy(merged_target)
         drift_eval = evaluate_target_budget_drift(
             target_set,
             positions=positions,
@@ -1592,7 +1650,14 @@ def execute_rebalance_to_equal(
         if not dry_run and isinstance(counter_state.get("allocation_target_set"), dict):
             if str((counter_state.get("allocation_target_set") or {}).get("target_set_id") or "") == str(target_set.get("target_set_id") or ""):
                 counter_state["allocation_target_set"] = dict(target_set)
-                _write_state(chosen, counter_state)
+                _publish_state(
+                    chosen,
+                    counter_state,
+                    state_writer,
+                    actor=execution_actor,
+                    cause=execution_cause,
+                    initiated_by=execution_initiated_by,
+                )
         if drift_blocks_buys:
             from math import floor
             for sym in syms:
@@ -1664,6 +1729,9 @@ def execute_rebalance_to_equal(
                 status=str(getattr(result, "status", "")),
                 order_cap=order_cap,
                 now=now,
+                state_writer=state_writer,
+                actor=execution_actor,
+                cause=execution_cause,
             )
             record_broker_order(AuditLog(chosen.audit_log_path), result, symbol=o.symbol,
                                 side="SELL", quantity=o.shares, expected_price=o.price,
@@ -1792,6 +1860,9 @@ def execute_rebalance_to_equal(
                 status=str(getattr(result, "status", "")),
                 order_cap=order_cap,
                 now=now,
+                state_writer=state_writer,
+                actor=execution_actor,
+                cause=execution_cause,
             )
             record_broker_order(AuditLog(chosen.audit_log_path), result, symbol=o.symbol,
                                 side="BUY", quantity=o.shares, expected_price=o.price,
@@ -1834,6 +1905,9 @@ def execute_rebalance_to_equal(
             sold=sold_syms,
             buy_fills=buy_fill_state,
             state=counter_state,
+            state_writer=state_writer,
+            audit_actor=execution_actor,
+            audit_cause=execution_cause,
         )
         # Refresh summary with actual order legs submitted.
         final_orders = list(submitted_sells) + list(submitted_buys)
@@ -1870,6 +1944,7 @@ def execute_scheduled_allocation(
     paths: LivePaths | None = None,
     now: datetime | None = None,
     state: dict[str, Any] | None = None,
+    state_base: Mapping[str, Any] | None = None,
     entry_closes: Mapping[str, Sequence[float]] | None = None,
 ) -> dict[str, Any] | None:
     """Execute one queued allocation request from inside the live worker.
@@ -1945,6 +2020,7 @@ def execute_scheduled_allocation(
                 pause_worker=False,
                 now=now,
                 state=state,
+                state_base=state_base,
                 audit_actor="worker",
                 audit_cause=execution_cause,
                 audit_initiated_by="user",
@@ -1959,6 +2035,7 @@ def execute_scheduled_allocation(
                 pause_worker=False,
                 now=now,
                 state=state,
+                state_base=state_base,
                 entry_closes=entry_closes,
                 allocation_id=plan.id,
                 allocation_amount=plan.amount,
@@ -2039,6 +2116,7 @@ def execute_reduce_to_budget(
     audit_actor: str = "user",
     audit_cause: str = "manual_reduce",
     audit_initiated_by: str | None = None,
+    state_base: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Market-sell bot-book longs down to ``budget_usd`` invested.
 
@@ -2067,6 +2145,12 @@ def execute_reduce_to_budget(
             _verify_manual_ordering_quiescent(chosen, broker)
             worker_paused = True
         counter_state = _state_for_update(chosen, state)
+        writer_base = (
+            copy.deepcopy(counter_state)
+            if state is None and state_base is None
+            else state_base
+        )
+        state_writer = MergedStateWriter(chosen, counter_state, base=writer_base) if not dry_run else None
         reset_order_counters_if_new_day(counter_state, now)
         order_cap = _configured_daily_order_cap(chosen)
         raw_positions = {
@@ -2179,6 +2263,9 @@ def execute_reduce_to_budget(
                 status=str(getattr(result, "status", "")),
                 order_cap=order_cap,
                 now=now,
+                state_writer=state_writer,
+                actor=audit_actor,
+                cause=audit_cause,
             )
             return result
 
@@ -2297,7 +2384,14 @@ def execute_reduce_to_budget(
                 for sym in book:
                     if sym in assets:
                         assets[sym]["shares"] = max(0.0, float(live_pos.get(sym, 0.0) or 0.0))
-            _write_state(chosen, raw)
+            _publish_state(
+                chosen,
+                raw,
+                state_writer,
+                actor=audit_actor,
+                cause=audit_cause,
+                initiated_by=audit_initiated_by,
+            )
         return summary
     finally:
         if worker_paused:

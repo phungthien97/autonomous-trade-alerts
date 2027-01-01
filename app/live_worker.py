@@ -921,6 +921,7 @@ def run_live_once(
             paths=paths,
             now=now_utc,
             state=raw,
+            state_base=base_raw,
             entry_closes=closes_by_symbol,
         )
         allocation_status = (allocation or {}).get("status")
