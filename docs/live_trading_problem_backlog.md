@@ -2339,6 +2339,17 @@ grouping/causality/outage presentation without disrupting the baseline.
   zero shares elsewhere), the queue remained empty, and order counters stayed
   at `orders_today=2` with `CRWD=1` and `FTNT=1`.
 
+  Rollback inside the supported post-sudo-reduction boundary was also
+  production-verified after the initial closeout: `5defccd` rolled back to
+  `feec71b` with 689 VPS tests passing, then rolled forward to `5defccd` with
+  689 VPS tests passing. The post-roll-forward worker activation at
+  `2027-01-01T22:32:50Z` again reached the expected holiday/non-RTH
+  `no_prices` path; dashboard HTTP was 200, all app services/timers were
+  active, the pause file was absent, positions remained `CRWD=7` and `FTNT=9`,
+  the queue remained empty, and order counters remained unchanged. Commits
+  before `feec71b` are now an explicit rollback boundary because their
+  recovery/deployment scripts expect the removed sudo model.
+
   The host-control tradeoff is explicit and documented in
   `docs/host_access_hardening.md` and `deploy/ibgateway/README.md`: future
   changes to root-owned host artifacts, host packages, host migrations, or

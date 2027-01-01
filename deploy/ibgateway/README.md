@@ -86,13 +86,18 @@ Do not run manual `--execute` while the weekly retention service is running.
 
 ## Rollback
 
-For normal application rollback, deploy a previous **post-migration** commit explicitly:
+For normal application rollback, deploy a previous commit explicitly:
 
 ```bash
 bash /opt/autonomous-trade-alerts/deploy/ibgateway/deploy_paper.sh <previous-post-migration-sha>
 ```
 
-Commits before the split-layout migration are historical rollback boundaries: their systemd units and dependency assumptions refer to the old mixed layout. Do not use the normal deployment script to roll back across that boundary. If the initial layout migration itself must be reversed, restore the migration backup under `/home/ubuntu/autonomous-trade-backups/` according to the incident procedure.
+There are now two rollback boundaries:
+
+1. Commits before the split-layout migration refer to the old mixed source/state layout. Do not use the normal deployment script to roll back across that boundary. If the initial layout migration itself must be reversed, restore the migration backup under `/home/ubuntu/autonomous-trade-backups/` according to the incident procedure.
+2. `feec71bb20bb15b20877bfeb431259bc2c6d7d27` is the sudo-reduction boundary. Normal rollback is supported only among commits at or after that boundary. Earlier commits contain sudo-dependent recovery/deployment scripts and do not contain the polkit host artifact in their source tree, so rolling back across the boundary can strand recovery automation on a host where sudo has intentionally been removed. Crossing that boundary requires an approved external host-admin path and an explicit incident plan.
+
+Post-boundary rollback was production-verified on 2027-01-01 UTC after sudo removal: `5defccd` rolled back to `feec71b` with 689 VPS tests passing, then rolled forward to `5defccd` with 689 VPS tests passing. Services, dashboard HTTP, timers, positions, queue, and order counters were verified unchanged after roll-forward.
 
 ## Manual shell operations
 

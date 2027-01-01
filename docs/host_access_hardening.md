@@ -94,6 +94,7 @@ Post-change verification on 2027-01-01 UTC:
 - a full application deployment at commit `feec71bb20bb15b20877bfeb431259bc2c6d7d27` completed after sudo removal, including 689 VPS tests, service restarts, dashboard validation, and deployment-record validation;
 - the follow-on operational-documentation deployment at commit `5defccd238f34d93773e2fdbb67f9c950fcaec98` also completed after sudo removal with 689 VPS tests;
 - unprivileged `systemctl restart streamlit-dashboard.service` succeeded through the scoped restart verb and the dashboard returned HTTP 200.
+- post-boundary rollback from `5defccd` to `feec71b` and roll-forward to `5defccd` both completed after sudo removal with 689 VPS tests each; this verifies normal rollback inside the supported post-sudo-reduction boundary.
 
 ### Delegated service operations
 
