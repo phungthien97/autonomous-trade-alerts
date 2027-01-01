@@ -82,6 +82,8 @@ The transition marker is:
 /var/lib/autonomous-trade-alerts/paper/sudo-reduction.json
 ```
 
+Because `ubuntu` is not a member of the `sudo` or `admin` groups, removing that cloud-init rule means there is no intended in-SSH sudo path for the application operator account. This is deliberate: host-root recovery must happen outside the application attack surface through the provider console/recovery process, not through the `ubuntu` runtime account.
+
 Post-change verification on 2027-01-01 UTC:
 
 - `sudo -n true` fails noninteractively;
