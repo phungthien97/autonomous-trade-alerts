@@ -1727,7 +1727,7 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
-- [ ] **17. P2 — Baseline benchmark FX/intraday reporting can mislead**
+- [x] **17. P2 — Baseline benchmark FX/intraday reporting can mislead — CLOSED**
 
   **Problem statement.** The item-#7 report chain successfully generates, but
   two measurement-reporting issues can mislead the operator before the forward
@@ -1789,6 +1789,34 @@ grouping/causality/outage presentation without disrupting the baseline.
     preliminary and cannot be confused with a completed forward-test verdict.
   - Regression tests cover stale broker FX with independent FX fallback and
     incomplete-session labelling.
+
+  **Implementation update — closed and deployed.** Raw
+  `baseline_value.csv` rows remain append-only and unchanged. The report
+  interpretation layer now prefers an independently fetched Yahoo `USDCAD=X`
+  pair whenever both ends are available, even when broker-ledger FX fields are
+  present. Broker-ledger rates remain visible as diagnostics with their
+  snapshot timestamps rather than silently determining investor-outcome CAD.
+  The report records FX source, as-of dates, independent rates, broker rates,
+  fallback reason, and end-data completeness. If independent FX is incomplete
+  or unavailable, broker fallback is explicitly labelled stale-suspect.
+
+  Raw same-session comparisons are also separated from completed verdicts.
+  Before the relevant regular-session close, the report emits only
+  `excess_vs_zsp_cad_preliminary` / `beats_zsp_cad_preliminary` plus explicit
+  reasons; unqualified `beats_zsp_cad` appears only when benchmark and FX end
+  data are complete. The consolidated Stage 2 decision treats a missing
+  unqualified comparison as `benchmark_incomplete_or_preliminary` rather than
+  an incorrect fail, and the operator report prints a preliminary excess label.
+
+  Regression coverage includes independent-FX preference over frozen broker
+  rates, broker fallback labelling, same-session preliminary/complete
+  transitions, and Stage 2 behavior when the raw comparison is preliminary.
+  Local and VPS full suites passed 662 tests. Production is deployed at
+  `7697b93a186b4b0546db8bd554f793dbe749e9f6`. A fresh production report at
+  `2027-01-01T18:55:34Z` used source `independent_yfinance_usdcad`, showed
+  independent start/end rates separately from broker rates, printed
+  `zsp_excess_preliminary`, and contained no unqualified `beats_zsp_cad`
+  while the FX end row was still forming. Stage 2 remained `not_due`.
 
 ---
 
@@ -2418,4 +2446,4 @@ The original repair order below has largely been completed. As of the
    market-order budget-limit issue (item 27); item 29 is now closed.
 3. Continue the controlled item-7 forward baseline only after the execution
    integrity issues above are closed; treat benchmark output as preliminary
-   until then (items 7, 17, and 27).
+   until then (items 7 and 27; item 17 is now closed).
