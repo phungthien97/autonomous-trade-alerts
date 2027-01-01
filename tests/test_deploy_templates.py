@@ -66,9 +66,31 @@ def test_paper_deployment_waits_for_worker_and_uses_maintenance_lock() -> None:
     assert "acquire_maintenance_lock" in deploy
     assert "flock -w 10 8" in deploy
     assert "wait_for_live_worker_idle" in deploy
-    assert "systemctl show live-worker.service -p ActiveState" in deploy
+    assert "systemctl show \"$unit\" -p ActiveState" in deploy
+    assert "wait_for_unit_idle live-worker.service 600" in deploy
     stop_section = deploy.split('log "stopping app timers', 1)[1].split('git checkout --detach', 1)[0]
     assert "live-worker.service" not in stop_section.split("wait_for_live_worker_idle", 1)[0]
+
+
+def test_deployment_stops_controlled_units_fail_closed_and_drains_gateway_health() -> None:
+    deploy = (DEPLOY / "deploy_paper.sh").read_text(encoding="utf-8")
+    assert "wait_for_gateway_health_idle" in deploy
+    assert "wait_for_unit_idle gateway-health.service 360" in deploy
+    assert 'systemctl stop gateway-health.timer ||' not in deploy
+    assert "could not stop gateway-health.timer" in deploy
+    assert "could not stop app timers" in deploy
+    assert "could not stop app services" in deploy
+    stop_timers = deploy.split('log "stopping app timers', 1)[1].split("if ! wait_for_live_worker_idle", 1)[0]
+    assert "|| true" not in stop_timers
+    stop_services = deploy.split('log "stopping app services', 1)[1].split("git checkout --detach", 1)[0]
+    assert "|| true" not in stop_services
+
+
+def test_deployment_enforces_the_sudo_reduction_boundary() -> None:
+    deploy = (DEPLOY / "deploy_paper.sh").read_text(encoding="utf-8")
+    assert "SUDO_REDUCTION_BOUNDARY=feec71bb20bb15b20877bfeb431259bc2c6d7d27" in deploy
+    assert 'git merge-base --is-ancestor "$SUDO_REDUCTION_BOUNDARY" "$TARGET_SHA"' in deploy
+    assert "predates the sudo-reduction boundary" in deploy
 
 
 def test_deployment_record_writer(tmp_path) -> None:
@@ -170,7 +192,12 @@ def test_recurring_service_control_paths_do_not_use_sudo() -> None:
         "apply_ibc_incoming_api_hardening.sh",
     ):
         text = (DEPLOY / name).read_text(encoding="utf-8")
-        assert "sudo" not in text, name
+        command_lines = [
+            line.strip() for line in text.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        import re
+        assert not any(re.search(r"(?<![A-Za-z0-9_-])sudo(?![A-Za-z0-9_-])", line) for line in command_lines), name
     reset = (ROOT / "app" / "live" / "paper_reset.py").read_text(encoding="utf-8")
     assert '"sudo"' not in reset
     assert 'cmd = ["systemctl", *args]' in reset

@@ -9,6 +9,9 @@ STATE_ROOT=/var/lib/autonomous-trade-alerts/paper
 ENV_FILE=/etc/autonomous-trade-alerts/paper.env
 PIP_VERSION=26.2.1
 REF=${1:-origin/main}
+# Commits before this boundary expect the removed passwordless-sudo/host-write
+# operating model. Never roll back across it from routine unprivileged deployment.
+SUDO_REDUCTION_BOUNDARY=feec71bb20bb15b20877bfeb431259bc2c6d7d27
 
 SYSTEMD_UNITS=(
   xvfb.service
@@ -56,24 +59,33 @@ acquire_maintenance_lock() {
   log "acquired maintenance lock $MAINTENANCE_LOCK"
 }
 
-live_worker_idle() {
-  local state
-  state=$(systemctl show live-worker.service -p ActiveState --value 2>/dev/null || printf 'unknown')
+unit_idle() {
+  local unit=$1 state
+  state=$(systemctl show "$unit" -p ActiveState --value 2>/dev/null || printf 'unknown')
   [[ "$state" == "inactive" || "$state" == "failed" ]]
 }
 
-wait_for_live_worker_idle() {
-  local deadline=$((SECONDS + 600))
-  if live_worker_idle; then
+wait_for_unit_idle() {
+  local unit=$1 timeout_seconds=$2
+  local deadline=$((SECONDS + timeout_seconds))
+  if unit_idle "$unit"; then
     return 0
   fi
-  log "waiting for live-worker.service to finish naturally"
-  while ! live_worker_idle; do
+  log "waiting for $unit to finish naturally"
+  while ! unit_idle "$unit"; do
     if (( SECONDS >= deadline )); then
       return 1
     fi
     sleep 5
   done
+}
+
+wait_for_live_worker_idle() {
+  wait_for_unit_idle live-worker.service 600
+}
+
+wait_for_gateway_health_idle() {
+  wait_for_unit_idle gateway-health.service 360
 }
 
 # Never execute the copy inside the checkout while git is replacing it: bash can
@@ -201,21 +213,37 @@ else
   fi
   log "target commit $TARGET_SHA"
 
+  if ! git merge-base --is-ancestor "$SUDO_REDUCTION_BOUNDARY" "$TARGET_SHA"; then
+    fail "target commit predates the sudo-reduction boundary; cross-boundary rollback requires the documented external host-admin incident path"
+  fi
+
   acquire_maintenance_lock
 
-  log "stopping app timers (Gateway and Xvfb stay running)"
-  systemctl stop \
-    live-worker.timer picker-rank.timer picker-summary.timer picker-artifact-retention.timer gateway-health.timer \
-    2>/dev/null || true
+  log "stopping Gateway health timer (Gateway and Xvfb stay running)"
+  if ! systemctl stop gateway-health.timer 2>/dev/null; then
+    fail "could not stop gateway-health.timer; refusing deployment while service control is unproven"
+  fi
+  if ! wait_for_gateway_health_idle; then
+    fail "gateway-health.service did not become idle; refusing deployment because it can restart the worker timer"
+  fi
+
+  log "stopping app timers"
+  if ! systemctl stop \
+    live-worker.timer picker-rank.timer picker-summary.timer picker-artifact-retention.timer \
+    2>/dev/null; then
+    fail "could not stop app timers; refusing deployment while future worker activation is unproven"
+  fi
 
   if ! wait_for_live_worker_idle; then
     fail "live-worker.service did not become idle; refusing deployment while broker order state may be in flight"
   fi
 
   log "stopping app services after worker became idle"
-  systemctl stop \
+  if ! systemctl stop \
     picker-rank.service picker-summary.service picker-artifact-retention.service streamlit-dashboard.service \
-    2>/dev/null || true
+    2>/dev/null; then
+    fail "could not stop app services; refusing deployment while old application code may still be running"
+  fi
 
   git checkout --detach "$TARGET_SHA"
   require_clean_checkout

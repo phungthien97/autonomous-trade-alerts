@@ -1782,14 +1782,18 @@ def execute_scheduled_allocation(
     worker itself, so it must not stop/restart the worker timer.
     """
     chosen = _paths(paths)
-    plan = load_capital_plan(chosen.capital_plan_path)
-    if plan is None or plan.status not in {"scheduled", PARTIAL}:
-        return None
-    previous_status = str(plan.status)
-    plan.status = RUNNING
-    plan.note = None
-    mark_capital_plan_execution_started(plan, now=now)
-    save_capital_plan(chosen.capital_plan_path, plan)
+    # Serialize the read/check/mark-running transition with user cancellation
+    # and picker rebinding. Otherwise a stale in-memory scheduled/partial row
+    # can overwrite a cancel that committed concurrently but before execution.
+    with control_plane_lock(chosen.capital_plan_path):
+        plan = load_capital_plan(chosen.capital_plan_path)
+        if plan is None or plan.status not in {"scheduled", PARTIAL}:
+            return None
+        previous_status = str(plan.status)
+        plan.status = RUNNING
+        plan.note = None
+        mark_capital_plan_execution_started(plan, now=now)
+        save_capital_plan(chosen.capital_plan_path, plan)
     try:
         snapshot = broker.get_account_snapshot()
         converted_now = plan.budget_usd is None

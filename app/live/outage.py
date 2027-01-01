@@ -13,8 +13,23 @@ from app.live.queue import PendingIntentStore
 from app.paths import LivePaths
 
 
+def _parse_utc(value) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
 def mark_outage(paths: LivePaths, *, reason: str, now: datetime | None = None) -> None:
-    """Persist one outage marker and log only the start of each outage window."""
+    """Persist one outage marker and log only the start of each outage window.
+
+    Repeated failure cycles refresh ``last_seen_at_utc`` but must not move the
+    original start forward; recovery classification depends on the true outage
+    duration, especially when a non-RTH data gap extends into regular hours.
+    """
     already_marked = paths.outage_path.exists()
     if now is None:
         moment = datetime.now(timezone.utc)
@@ -22,9 +37,22 @@ def mark_outage(paths: LivePaths, *, reason: str, now: datetime | None = None) -
         moment = now.replace(tzinfo=timezone.utc)
     else:
         moment = now.astimezone(timezone.utc)
-    classification = classify_worker_outage(str(reason), moment)
+    started_moment = moment
+    started_at_text = moment.isoformat()
+    if already_marked:
+        try:
+            existing = json.loads(paths.outage_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            existing = {}
+        if isinstance(existing, dict):
+            existing_started = _parse_utc(existing.get("started_at_utc"))
+            if existing_started is not None:
+                started_moment = existing_started
+                started_at_text = str(existing.get("started_at_utc"))
+    classification = classify_worker_outage(str(reason), started_moment)
     payload = {
-        "started_at_utc": moment.isoformat(),
+        "started_at_utc": started_at_text,
+        "last_seen_at_utc": moment.isoformat(),
         "reason": str(reason),
         **classification,
     }
@@ -41,16 +69,6 @@ def mark_outage(paths: LivePaths, *, reason: str, now: datetime | None = None) -
             actor="worker",
             cause="broker_data_outage",
         )
-
-
-def _parse_utc(value) -> datetime | None:
-    try:
-        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return None
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
 
 
 def _open_order_id(row) -> str | None:
@@ -79,6 +97,13 @@ def recover_from_outage(paths: LivePaths, broker, *, audit: AuditLog | None = No
             return {"recovered": False, "needed": True, "reason": "cannot verify open orders", "cancelled": []}
         open_rows = list(getter() or [])
         ids = list(dict.fromkeys(value for row in open_rows if (value := _open_order_id(row))))
+        if any(_open_order_id(row) is None for row in open_rows):
+            return {
+                "recovered": False,
+                "needed": True,
+                "reason": "unidentifiable broker open-order row; refusing to treat unverifiable orders as closed",
+                "cancelled": [],
+            }
         for order_id in ids:
             broker.cancel_order(order_id)
             log.append(
@@ -93,6 +118,13 @@ def recover_from_outage(paths: LivePaths, broker, *, audit: AuditLog | None = No
             ib.sleep(1)
         remaining_rows = list(getter() or [])
         remaining = [value for row in remaining_rows if (value := _open_order_id(row))]
+        if any(_open_order_id(row) is None for row in remaining_rows):
+            return {
+                "recovered": False,
+                "needed": True,
+                "reason": "unidentifiable broker open-order row after cancellation; refusing recovery",
+                "cancelled": ids,
+            }
         if remaining:
             return {"recovered": False, "needed": True, "reason": "orders still open", "cancelled": ids}
         positions = broker.get_positions()

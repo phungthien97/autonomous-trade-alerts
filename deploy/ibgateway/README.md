@@ -33,16 +33,20 @@ If omitted, `git-ref` defaults to `origin/main`. The script resolves the ref to 
 
 1. verifies the split state/config layout;
 2. refuses to run if the checkout is dirty;
-3. stops the app timers and dashboard while leaving IB Gateway and Xvfb running;
-4. fetches and checks out the exact commit;
-5. installs `requirements.lock` into `/opt/autonomous-trade-alerts-venv`;
-6. validates that the root-owned systemd units, Gateway firewall helper, and scoped polkit rule exactly match the reviewed source artifacts;
-7. installs the ubuntu-owned Gateway health helper;
-8. rejects CR bytes in deployment shell/unit files;
-9. runs the VPS test suite and import smoke check;
-10. starts the dashboard and timers;
-11. validates systemd, Gateway port 4002, dashboard HTTP, and a clean git checkout;
-12. records the deployment under `/var/lib/autonomous-trade-alerts/paper/deployments/`.
+3. fetches and resolves the exact target commit;
+4. refuses targets before the sudo-reduction rollback boundary;
+5. acquires the shared maintenance lock;
+6. stops `gateway-health.timer` and waits for any in-flight health check to finish, because that helper can restart the worker timer;
+7. stops the app timers and dashboard while leaving IB Gateway and Xvfb running; failure to stop a controlled unit refuses deployment rather than continuing with unproven service control;
+8. waits for any already-running worker service to finish naturally, then checks out the exact commit;
+9. installs `requirements.lock` into `/opt/autonomous-trade-alerts-venv`;
+10. validates that the root-owned systemd units, Gateway firewall helper, and scoped polkit rule exactly match the reviewed source artifacts;
+11. installs the ubuntu-owned Gateway health helper;
+12. rejects CR bytes in deployment shell/unit files;
+13. runs the VPS test suite and import smoke check;
+14. starts the dashboard and timers;
+15. validates systemd, Gateway port 4002, dashboard HTTP, and a clean git checkout;
+16. records the deployment under `/var/lib/autonomous-trade-alerts/paper/deployments/`.
 
 The script intentionally does **not** reinstall IB Gateway/IBC, edit IBC credentials, or restart the Gateway. Those are host-level operations.
 
@@ -95,9 +99,16 @@ bash /opt/autonomous-trade-alerts/deploy/ibgateway/deploy_paper.sh <previous-pos
 There are now two rollback boundaries:
 
 1. Commits before the split-layout migration refer to the old mixed source/state layout. Do not use the normal deployment script to roll back across that boundary. If the initial layout migration itself must be reversed, restore the migration backup under `/home/ubuntu/autonomous-trade-backups/` according to the incident procedure.
-2. `feec71bb20bb15b20877bfeb431259bc2c6d7d27` is the sudo-reduction boundary. Normal rollback is supported only among commits at or after that boundary. Earlier commits contain sudo-dependent recovery/deployment scripts and do not contain the polkit host artifact in their source tree, so rolling back across the boundary can strand recovery automation on a host where sudo has intentionally been removed. Crossing that boundary requires an approved external host-admin path and an explicit incident plan.
+2. `feec71bb20bb15b20877bfeb431259bc2c6d7d27` is the sudo-reduction boundary. Normal rollback is supported only among commits at or after that boundary, and current deployment automation enforces that boundary with `git merge-base --is-ancestor`. Earlier commits contain sudo-dependent recovery/deployment scripts and do not contain the polkit host artifact in their source tree, so rolling back across the boundary can strand recovery automation on a host where sudo has intentionally been removed. Crossing that boundary requires an approved external host-admin path and an explicit incident plan.
 
 Post-boundary rollback was production-verified on 2027-01-01 UTC after sudo removal: `5defccd` rolled back to `feec71b` with 689 VPS tests passing, then rolled forward to `5defccd` with 689 VPS tests passing. Services, dashboard HTTP, timers, positions, queue, and order counters were verified unchanged after roll-forward.
+
+
+## Worker outage and open-order recovery
+
+Order-capable worker cycles are not allowed to calculate fresh decisions beside unknown broker order state. If broker open orders are already present at worker startup, or the broker/open-order rows cannot be verified, the worker writes the outage marker and skips that cycle before any new order-capable path. On the next price-healthy startup, outage recovery verifies and cancels the account-scoped open orders, clears stale queued decisions, rereads broker positions/cash, and only then allows normal decisions. Unidentifiable open-order rows are treated as unverifiable rather than as absent.
+
+Repeated outage cycles preserve the original `started_at_utc` and update `last_seen_at_utc`. This keeps recovery classification tied to the true outage duration instead of resetting the clock every five minutes.
 
 ## Manual shell operations
 

@@ -144,14 +144,19 @@ def _broker_open_order_ids(broker) -> set[str] | None:
     except Exception:
         return None
     found: set[str] = set()
+    unidentifiable = False
     for row in rows or []:
         if isinstance(row, dict):
             order_id = row.get("order_id", row.get("orderId", row.get("id")))
         else:
             order = getattr(row, "order", None)
             order_id = getattr(row, "order_id", None) or getattr(order, "orderId", None)
-        if order_id is not None:
+        if order_id is None:
+            unidentifiable = True
+        else:
             found.add(str(order_id))
+    if unidentifiable:
+        return None
     return found
 
 
@@ -589,6 +594,39 @@ def run_live_once(
     queue = PendingIntentStore(paths.queue_path)
     active_dirty = False
     open_order_ids = _broker_open_order_ids(broker)
+
+    if config.mode in (TradingMode.broker_paper, TradingMode.live) and (
+        open_order_ids is None or open_order_ids != set()
+    ):
+        # A crashed/killed worker can leave a broker order working even though
+        # no Python exception had a chance to write the outage marker. Never
+        # calculate or submit fresh decisions beside that unknown order. The
+        # next price-healthy startup goes through outage recovery, which cancels
+        # scoped legacy orders before fresh state is trusted.
+        from app.live.outage import mark_outage
+
+        reason = (
+            "Could not verify broker open orders before trading"
+            if open_order_ids is None
+            else "Broker orders were already open before the worker cycle: "
+                 + ", ".join(sorted(open_order_ids))
+        )
+        mark_outage(paths, reason=reason, now=now_utc)
+        actions.append("preexisting_open_orders")
+        return {
+            "actions": actions,
+            "mode": config.mode.value,
+            "decisions": decisions,
+            "rth_ok": rth_ok,
+            "skipped": "preexisting_open_orders",
+            "open_order_ids": sorted(open_order_ids) if open_order_ids is not None else None,
+            "trading_enabled": bool(config.trading_enabled) and bool(risk.trading_enabled),
+            "cash_usd": raw.get("cash_usd"),
+            "trading_budget_usd": raw.get("trading_budget_usd"),
+            "orders_today": int(raw.get("orders_today") or 0),
+            "orders_today_by_symbol": raw.get("orders_today_by_symbol") or {},
+            "daily_order_cap": _daily_order_cap(config),
+        }
 
     # Stale entry marker: already long at broker → treat as entered.
     # Skip during hard-rotate flatten — kept names are still long until sold.

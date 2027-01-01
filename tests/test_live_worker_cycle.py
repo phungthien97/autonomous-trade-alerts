@@ -381,6 +381,50 @@ def test_open_order_keeps_saved_shares_and_checkpoint_together(tmp_path):
     assert paths.outage_path.exists()
 
 
+def test_preexisting_open_order_blocks_new_worker_decisions_before_trading(tmp_path):
+    class BrokerWithOpenOrders(InMemoryBroker):
+        def __init__(self):
+            super().__init__(1000.0, last_prices={"AAA": 100.0})
+            self.open_orders = [{"order_id": "stale-1"}]
+
+        def get_open_orders(self):
+            return list(self.open_orders)
+
+    paths = _ready(tmp_path, TradingMode.broker_paper)
+    broker = BrokerWithOpenOrders()
+    risk = RiskController(paths.risk_path)
+    audit = AuditLog(paths.audit_log_path)
+    now = datetime.now(timezone.utc)
+
+    result = run_live_once(paths, broker, risk, audit, now, {"AAA": 100.0}, {"AAA": "bar-1"})
+
+    assert result["skipped"] == "preexisting_open_orders"
+    assert result["open_order_ids"] == ["stale-1"]
+    assert broker.orders == []
+    assert paths.outage_path.exists()
+    assert "stale-1" in paths.outage_path.read_text(encoding="utf-8")
+
+
+def test_unidentifiable_open_order_row_is_treated_as_unverified(tmp_path):
+    class BrokerWithMalformedOpenOrders(InMemoryBroker):
+        def get_open_orders(self):
+            return [{"unexpected": "row"}]
+
+    paths = _ready(tmp_path, TradingMode.broker_paper)
+    broker = BrokerWithMalformedOpenOrders(1000.0, last_prices={"AAA": 100.0})
+    risk = RiskController(paths.risk_path)
+    audit = AuditLog(paths.audit_log_path)
+    now = datetime.now(timezone.utc)
+
+    result = run_live_once(paths, broker, risk, audit, now, {"AAA": 100.0}, {"AAA": "bar-1"})
+
+    assert result["skipped"] == "preexisting_open_orders"
+    assert result["open_order_ids"] is None
+    assert broker.orders == []
+    assert paths.outage_path.exists()
+    assert "Could not verify broker open orders" in paths.outage_path.read_text(encoding="utf-8")
+
+
 def test_live_cli_requires_confirm(monkeypatch) -> None:
     monkeypatch.delenv("LIVE_TRADING_CONFIRM", raising=False)
     try:

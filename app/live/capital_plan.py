@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from app.account_snapshot import convert_amount
 from app.atomic import write_json_atomic
+from app.live.control_plane import control_plane_lock
 
 
 PENDING = "scheduled"
@@ -92,9 +93,10 @@ def save_capital_plan(path: Path, plan: CapitalPlan) -> None:
 
 
 def schedule_capital_plan(path: Path, *, amount: float, currency: str) -> CapitalPlan:
-    plan = CapitalPlan(amount=amount, currency=currency, status=PENDING)
-    save_capital_plan(path, plan)
-    return plan
+    with control_plane_lock(path):
+        plan = CapitalPlan(amount=amount, currency=currency, status=PENDING)
+        save_capital_plan(path, plan)
+        return plan
 
 
 def reconcile_capital_plan_symbols(path: Path, symbols: list[str]) -> tuple[CapitalPlan | None, CapitalPlan | None]:
@@ -102,31 +104,34 @@ def reconcile_capital_plan_symbols(path: Path, symbols: list[str]) -> tuple[Capi
 
     Returns (superseded plan snapshot, replacement plan). Completed/cancelled
     plans and plans already bound to the same ordered list are left untouched.
+    The read/check/rebind sequence shares the account control-plane lock so it
+    cannot overwrite a concurrent cancel or execution transition.
     """
-    current = load_capital_plan(path)
-    target = list(dict.fromkeys(str(symbol).upper() for symbol in symbols))
-    if current is None or current.status not in {PENDING, PARTIAL, DEFERRED}:
-        return None, current
-    old_symbols = list(current.symbols or [])
-    if old_symbols and [str(s).upper() for s in old_symbols] == target:
-        return None, current
+    with control_plane_lock(path):
+        current = load_capital_plan(path)
+        target = list(dict.fromkeys(str(symbol).upper() for symbol in symbols))
+        if current is None or current.status not in {PENDING, PARTIAL, DEFERRED}:
+            return None, current
+        old_symbols = list(current.symbols or [])
+        if old_symbols and [str(s).upper() for s in old_symbols] == target:
+            return None, current
 
-    old_id = current.id
-    current.status = SUPERSEDED
-    current.note = f"Superseded after picker apply; prior symbols={old_symbols}; target symbols={target}"
-    save_capital_plan(path, current)
+        old_id = current.id
+        current.status = SUPERSEDED
+        current.note = f"Superseded after picker apply; prior symbols={old_symbols}; target symbols={target}"
+        save_capital_plan(path, current)
 
-    replacement = CapitalPlan(
-        amount=current.amount,
-        currency=current.currency,
-        status=PENDING,
-        symbols=target,
-        supersedes=old_id,
-        superseded_symbols=old_symbols,
-        note=f"Rebound from capital plan {old_id} after picker apply",
-    )
-    save_capital_plan(path, replacement)
-    return current, replacement
+        replacement = CapitalPlan(
+            amount=current.amount,
+            currency=current.currency,
+            status=PENDING,
+            symbols=target,
+            supersedes=old_id,
+            superseded_symbols=old_symbols,
+            note=f"Rebound from capital plan {old_id} after picker apply",
+        )
+        save_capital_plan(path, replacement)
+        return current, replacement
 
 
 def _parse_utc(value: object) -> datetime | None:
@@ -274,19 +279,20 @@ def recover_interrupted_capital_plan(
 
 
 def cancel_capital_plan(path: Path) -> CapitalPlan | None:
-    plan = load_capital_plan(path)
-    if plan is None or plan.status not in {PENDING, PARTIAL, DEFERRED}:
+    with control_plane_lock(path):
+        plan = load_capital_plan(path)
+        if plan is None or plan.status not in {PENDING, PARTIAL, DEFERRED}:
+            return plan
+        prior_status = str(plan.status)
+        plan.status = CANCELLED
+        if prior_status == DEFERRED:
+            plan.note = "Cancelled by user after deferred review; allocation will not retry."
+        elif prior_status == PARTIAL:
+            plan.note = "Cancelled by user while allocation completion was waiting; no further allocation retry will occur."
+        else:
+            plan.note = "Cancelled by user before execution"
+        save_capital_plan(path, plan)
         return plan
-    prior_status = str(plan.status)
-    plan.status = CANCELLED
-    if prior_status == DEFERRED:
-        plan.note = "Cancelled by user after deferred review; allocation will not retry."
-    elif prior_status == PARTIAL:
-        plan.note = "Cancelled by user while allocation completion was waiting; no further allocation retry will occur."
-    else:
-        plan.note = "Cancelled by user before execution"
-    save_capital_plan(path, plan)
-    return plan
 
 
 def plan_budget_usd(plan: CapitalPlan, *, fx_rates: Mapping[str, float] | None, account_currency: str) -> float:

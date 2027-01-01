@@ -78,6 +78,42 @@ def test_recovery_keeps_trading_blocked_when_ibkr_does_not_cancel_order(tmp_path
     assert len(queue.list_pending()) == 1
 
 
+def test_repeated_outage_marks_preserve_original_start_and_audit_once(tmp_path):
+    from datetime import datetime, timezone
+
+    paths = LivePaths(tmp_path, "U1")
+    paths.state_dir.mkdir(parents=True)
+    audit = AuditLog(paths.audit_log_path)
+    first = datetime(2027, 1, 1, 20, 0, tzinfo=timezone.utc)
+    second = datetime(2027, 1, 1, 20, 5, tzinfo=timezone.utc)
+
+    mark_outage(paths, reason="Market prices unavailable (ibkr_unavailable)", now=first)
+    mark_outage(paths, reason="Market prices unavailable (ibkr_unavailable)", now=second)
+
+    import json
+    payload = json.loads(paths.outage_path.read_text(encoding="utf-8"))
+    assert payload["started_at_utc"] == first.isoformat()
+    assert payload["last_seen_at_utc"] == second.isoformat()
+    rows = audit.read_all()
+    assert [row["event_type"] for row in rows].count("worker_outage") == 1
+
+
+def test_outage_recovery_fails_closed_on_unidentifiable_open_order_rows(tmp_path):
+    paths = LivePaths(tmp_path, "U1")
+    paths.state_dir.mkdir(parents=True)
+    mark_outage(paths, reason="Gateway went away")
+
+    class MalformedRows(_Broker):
+        def get_open_orders(self):
+            return [{"unexpected": "row"}]
+
+    result = recover_from_outage(paths, MalformedRows())
+
+    assert result["recovered"] is False
+    assert "unidentifiable" in result["reason"]
+    assert paths.outage_path.exists()
+
+
 def test_outage_recovery_only_clears_the_selected_account_queue(tmp_path):
     first, second = LivePaths(tmp_path, "U1"), LivePaths(tmp_path, "U2")
     first.state_dir.mkdir(parents=True)

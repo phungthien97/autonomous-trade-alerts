@@ -39,6 +39,9 @@ class InMemoryBroker:
     def get_positions(self) -> dict[str, float]:
         return dict(self.positions)
 
+    def get_open_orders(self, account_id: str | None = None) -> list[object]:
+        return []
+
     def supports_fractional(self, symbol: str) -> bool:
         return self.fractional
 
