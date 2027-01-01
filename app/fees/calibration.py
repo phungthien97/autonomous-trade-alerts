@@ -6,6 +6,8 @@ import json
 import statistics
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from app.atomic import write_json_atomic
 from app.accounts import AccountRegistry
 
 DEFAULT_SLIPPAGE_BPS = 5.0
@@ -122,7 +124,5 @@ def calibrate_weekly_slippage(project_root: Path, *, now: datetime) -> dict:
         "status": "updated" if measured_buy is not None or measured_sell is not None else "kept_previous",
     }
     calibration_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = calibration_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    tmp.replace(calibration_path)
+    write_json_atomic(calibration_path, result, backup=True)
     return result

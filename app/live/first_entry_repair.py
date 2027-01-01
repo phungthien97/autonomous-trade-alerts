@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
+
+from app.atomic import write_json_atomic
 from typing import Any, Mapping, Sequence
 
 from app.paths import LivePaths
@@ -93,10 +95,7 @@ def reconstruct_first_entries(
 
 
 def _write_state_atomic(paths: LivePaths, state: Mapping[str, Any]) -> None:
-    paths.state_path.parent.mkdir(parents=True, exist_ok=True)
-    temp = paths.state_path.with_suffix(paths.state_path.suffix + ".tmp")
-    temp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    temp.replace(paths.state_path)
+    write_json_atomic(paths.state_path, dict(state), backup=True)
 
 
 def repair_first_entry_state(

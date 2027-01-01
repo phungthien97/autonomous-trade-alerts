@@ -5,6 +5,8 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from app.atomic import write_json_atomic
+
 import numpy as np
 import pandas as pd
 
@@ -246,4 +248,4 @@ def run_meta_if_due(
 
 
 def write_config(path: Path, config: dict) -> None:
-    path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    write_json_atomic(path, config)

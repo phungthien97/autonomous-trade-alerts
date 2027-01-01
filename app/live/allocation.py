@@ -8,7 +8,7 @@ from math import floor
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from app.atomic import replace_with_retry
+from app.atomic import replace_with_retry, write_json_atomic
 from app.fees import FeeSchedule, default_ibkr_us_stock_schedule, estimate_equity_order_fees
 
 
@@ -227,6 +227,4 @@ class AllocationStore:
 
     def save(self, state: AllocationState) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        temp = self.path.with_suffix(self.path.suffix + ".tmp")
-        temp.write_text(json.dumps(state.to_dict(), indent=2), encoding="utf-8")
-        replace_with_retry(temp, self.path)
+        write_json_atomic(self.path, state.to_dict(), backup=True)

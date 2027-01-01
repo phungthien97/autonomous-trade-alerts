@@ -7,6 +7,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from app.atomic import write_json_atomic
+
 PendingStatus = Literal["pending", "applied", "aborted"]
 
 
@@ -77,10 +79,7 @@ class PendingSelection:
 
 
 def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    write_json_atomic(path, payload, backup=True)
 
 
 def save_pending(path: Path, data: PendingSelection) -> None:

@@ -6,6 +6,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from app.atomic import write_json_atomic
 from app.audit import AuditLog
 from app.audit.outages import classify_worker_outage
 from app.live.queue import PendingIntentStore
@@ -28,9 +29,7 @@ def mark_outage(paths: LivePaths, *, reason: str, now: datetime | None = None) -
         **classification,
     }
     paths.state_dir.mkdir(parents=True, exist_ok=True)
-    temp = paths.outage_path.with_suffix(".tmp")
-    temp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    temp.replace(paths.outage_path)
+    write_json_atomic(paths.outage_path, payload, backup=True)
     if not already_marked:
         AuditLog(paths.audit_log_path).append(
             "worker_outage",

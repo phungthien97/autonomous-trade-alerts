@@ -9,6 +9,8 @@ from email.message import EmailMessage
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from app.atomic import write_json_atomic
+
 EASTERN = ZoneInfo("America/Toronto")
 
 # Seconds between repeat emails for noisy kinds (disconnect every 5m cycle).
@@ -123,7 +125,7 @@ def clear_alert_cooldown(kind: str, path: Path | None = None) -> None:
     if kind not in data:
         return
     data.pop(kind, None)
-    store.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    write_json_atomic(store, data)
 
 
 def _cooldown_blocks(kind: str, path: Path | None = None) -> bool:
@@ -141,7 +143,7 @@ def _cooldown_blocks(kind: str, path: Path | None = None) -> bool:
         return True
     data[kind] = now
     store.parent.mkdir(parents=True, exist_ok=True)
-    store.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    write_json_atomic(store, data)
     return False
 
 

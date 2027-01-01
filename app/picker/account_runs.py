@@ -8,6 +8,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Callable, Mapping
 
+from app.atomic import write_json_atomic
 from app.accounts import AccountRegistry, BotAccount
 from app.audit import AuditLog
 from app.live.config import load_live_config
@@ -39,9 +40,7 @@ def _read_status(path: Path) -> dict:
 
 def _write_status(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    temp.replace(path)
+    write_json_atomic(path, payload, backup=True)
 
 
 def notify_manual_settings_required(

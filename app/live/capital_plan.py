@@ -15,6 +15,7 @@ from typing import Any, Mapping
 from uuid import uuid4
 
 from app.account_snapshot import convert_amount
+from app.atomic import write_json_atomic
 
 
 PENDING = "scheduled"
@@ -79,9 +80,7 @@ def load_capital_plan(path: Path) -> CapitalPlan | None:
 def save_capital_plan(path: Path, plan: CapitalPlan) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(asdict(plan), indent=2), encoding="utf-8")
-    tmp.replace(path)
+    write_json_atomic(path, asdict(plan), backup=True)
 
 
 def schedule_capital_plan(path: Path, *, amount: float, currency: str) -> CapitalPlan:

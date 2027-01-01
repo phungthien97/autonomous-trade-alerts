@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from app.atomic import write_json_atomic
+
 
 def _iso(dt: datetime) -> str:
     if dt.tzinfo is None:
@@ -63,7 +65,7 @@ class RiskController:
                 "stopped": incident.stopped,
             },
         }
-        self.path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        write_json_atomic(self.path, payload, backup=True)
 
     @property
     def trading_enabled(self) -> bool:

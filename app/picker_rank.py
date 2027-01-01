@@ -14,6 +14,8 @@ import sys
 import time
 from datetime import date, datetime, timezone
 from pathlib import Path
+
+from app.atomic import write_json_atomic
 from zoneinfo import ZoneInfo
 from urllib.request import urlopen
 
@@ -309,9 +311,7 @@ def _connect_picker_broker():
 def _write_rank_status(picker_paths: PickerPaths, status: dict) -> None:
     try:
         picker_paths.state_dir.mkdir(parents=True, exist_ok=True)
-        picker_paths.last_rank_status_path.write_text(
-            json.dumps(status, indent=2) + "\n", encoding="utf-8"
-        )
+        write_json_atomic(picker_paths.last_rank_status_path, status)
     except OSError as exc:
         print(f"warn: could not write last_rank_status: {exc}", file=sys.stderr)
 

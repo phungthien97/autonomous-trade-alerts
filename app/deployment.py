@@ -7,6 +7,8 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
+from app.atomic import write_json_atomic
+
 
 def deployment_for_mode(mode: str) -> str:
     value = str(getattr(mode, "value", mode)).lower()
@@ -48,12 +50,10 @@ def prepare_deployment_root(root: Path, mode: str, *, env: dict[str, str] | None
             raise RuntimeError("Live state root is not empty; use a clean root and add the live IBKR account there.")
 
     path.mkdir(parents=True, exist_ok=True)
-    temp = marker.with_suffix(".tmp")
-    temp.write_text(json.dumps({
+    write_json_atomic(marker, {
         "deployment": target,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
-    }, indent=2) + "\n", encoding="utf-8")
-    temp.replace(marker)
+    })
     return target
 
 

@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from app.atomic import replace_with_retry
+from app.atomic import replace_with_retry, write_json_atomic
 REGISTRY_VERSION = 1
 _ACCOUNT_ID = re.compile(r"^[A-Za-z0-9]+$")
 
@@ -41,19 +41,9 @@ def display_account_name(alias: str | None, account_id: str) -> str:
     return f"{clean_alias} ({account_id})"
 
 
-def atomic_json_write(path: Path, payload: dict[str, Any]) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2)
-            handle.flush()
-            os.fsync(handle.fileno())
-        Path(temp_name).replace(path)
-    except Exception:
-        Path(temp_name).unlink(missing_ok=True)
-        raise
+def atomic_json_write(path: Path, payload: dict[str, Any], *, backup: bool = False) -> None:
+    """Compatibility wrapper for the shared durable JSON write protocol."""
+    write_json_atomic(path, payload, backup=backup)
 
 
 class AccountRegistry:

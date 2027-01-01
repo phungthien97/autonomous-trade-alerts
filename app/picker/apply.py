@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+from app.atomic import write_json_atomic
 from datetime import datetime, timedelta, timezone
 import json
 
@@ -132,9 +134,7 @@ def apply_pending_selection(
         state_path = live_paths.state_path
         state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
         state["allocation_change_pending"] = True
-        temp_path = state_path.with_suffix(state_path.suffix + ".tmp")
-        temp_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-        temp_path.replace(state_path)
+        write_json_atomic(state_path, state, backup=True)
     active_rows: list[ActiveSymbol] = []
     pending_by_symbol = {s.symbol: s for s in pending.symbols}
     for symbol in pending_symbols:

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
+from app.atomic import write_json_atomic
 from app.live.roundtrip_report import fill_from_event, load_audit_events, parse_ts
 from app.live.session import is_nyse_holiday
 
@@ -52,8 +53,7 @@ def write_baseline_metadata(
         "benchmark": "ZSP CAD total return including distributions",
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    write_json_atomic(path, payload, backup=True)
     return payload
 
 

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Mapping
 from zoneinfo import ZoneInfo
 
-from app.atomic import replace_with_retry
+from app.atomic import write_json_atomic
 from app.accounts import AccountRegistry
 from app.live.session import is_us_equity_rth, next_rth_open
 from app.paths import LivePaths, PickerPaths
@@ -31,9 +31,7 @@ def _read(path: Path) -> dict:
 
 def _write(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    replace_with_retry(temp, path)
+    write_json_atomic(path, payload, backup=True)
 
 
 def _fingerprint(symbols: list[dict]) -> str:

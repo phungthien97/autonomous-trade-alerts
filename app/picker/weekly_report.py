@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
 
+from app.atomic import write_json_atomic
 from app.accounts import AccountRegistry
 from app.live.allocation import AllocationStore
 from app.live.config import load_live_config
@@ -419,6 +420,4 @@ def send_monday_summary_if_due(
 
 def _write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    temp.replace(path)
+    write_json_atomic(path, payload)

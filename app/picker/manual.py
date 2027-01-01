@@ -8,6 +8,7 @@ from datetime import timezone
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
+from app.atomic import write_json_atomic
 from app.accounts import AccountRegistry, BotAccount
 from app.audit import AuditLog
 from app.fees import FeeSchedule
@@ -159,9 +160,7 @@ def save_confirmed_manual_list(
         "effective_budget_usd": float(budget_usd),
         "simulation_status": "preserved" if membership_unchanged else "pending",
     }
-    temp = manual_path.with_suffix(".json.tmp")
-    temp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    temp.replace(manual_path)
+    write_json_atomic(manual_path, payload, backup=True)
 
     pending = load_pending(paths.pending_selection_path)
     if pending is not None and pending.status == "pending":

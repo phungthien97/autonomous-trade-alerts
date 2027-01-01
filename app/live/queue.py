@@ -6,6 +6,8 @@ import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from app.atomic import write_json_atomic
+
 
 @dataclass
 class PendingIntent:
@@ -99,9 +101,7 @@ class PendingIntentStore:
     def _save(self, intents: list[PendingIntent]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"intents": [asdict(item) for item in intents]}
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        write_json_atomic(self.path, payload, backup=True)
 
     def enqueue(self, intent: PendingIntent) -> bool:
         intents = self._load()

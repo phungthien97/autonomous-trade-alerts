@@ -15,6 +15,8 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
+
+from app.atomic import write_bytes_atomic
 from typing import Any, Iterable, Mapping
 
 COMPACT_FORMAT = "picker-ranking-compact-v1"
@@ -67,10 +69,7 @@ def _json_bytes(payload: Mapping[str, Any]) -> bytes:
 
 
 def _write_bytes_atomic(path: Path, payload: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(payload)
-    tmp.replace(path)
+    write_bytes_atomic(path, payload)
 
 
 def _gzip_bytes(payload: bytes) -> bytes:

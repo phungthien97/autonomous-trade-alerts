@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
+from app.atomic import write_text_atomic
 from app.live.session import is_nyse_holiday
 
 EPS = 1e-9
@@ -456,7 +457,7 @@ def reconstruct_cycles(
 
 def write_report(report: dict[str, Any], *, json_path: Path, csv_path: Path | None = None) -> None:
     json_path.parent.mkdir(parents=True, exist_ok=True)
-    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    write_text_atomic(json_path, json.dumps(report, indent=2))
     if csv_path is None:
         return
     csv_path.parent.mkdir(parents=True, exist_ok=True)

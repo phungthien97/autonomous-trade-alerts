@@ -4,6 +4,7 @@ import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from app.atomic import write_json_atomic
 from app.live.modes import TradingMode, parse_mode
 
 # Bootstrap only: empty until picker apply (or last active_selection).
@@ -129,7 +130,7 @@ def save_live_config(path: Path, config: LiveConfig | None = None) -> None:
         "fee_schedule_name": cfg.fee_schedule_name,
         "alerts": dict(cfg.alerts),
     }
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    write_json_atomic(path, payload, backup=True)
 
 
 def load_live_config(path: Path) -> LiveConfig:
@@ -159,12 +160,9 @@ def bootstrap_live_state(state_dir: Path) -> None:
     state_dir.mkdir(parents=True, exist_ok=True)
     config_path = state_dir / "config.json"
     if not config_path.exists():
-        config_path.write_text(
-            json.dumps(_default_payload(state_dir.parent), indent=2),
-            encoding="utf-8",
-        )
+        write_json_atomic(config_path, _default_payload(state_dir.parent))
     state_path = state_dir / "state.json"
     if not state_path.exists():
-        state_path.write_text(json.dumps({"assets": {}, "cash_usd": 1000.0}, indent=2), encoding="utf-8")
+        write_json_atomic(state_path, {"assets": {}, "cash_usd": 1000.0})
     audit_dir = state_dir / "audit"
     audit_dir.mkdir(parents=True, exist_ok=True)

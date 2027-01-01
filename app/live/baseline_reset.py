@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+from app.atomic import write_json_atomic, write_text_atomic
 from app.audit.log import AuditLog
 from app.live.baseline_validation import write_baseline_metadata
 from app.live.config import load_live_config, save_live_config
@@ -110,12 +111,11 @@ def write_clean_baseline_state(
             "archive_dir": str(archive_dir),
         },
     }
-    paths.state_path.parent.mkdir(parents=True, exist_ok=True)
-    paths.state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    write_json_atomic(paths.state_path, state, backup=True)
     PendingIntentStore(paths.queue_path).clear()
 
     paths.audit_dir.mkdir(parents=True, exist_ok=True)
-    paths.audit_log_path.write_text("", encoding="utf-8")
+    write_text_atomic(paths.audit_log_path, "", backup=True)
     metadata = write_baseline_metadata(
         paths.baseline_validation_path,
         start_at_utc=started_at,

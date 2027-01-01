@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from app.atomic import write_json_atomic
 from app.audit.log import AuditLog
 from app.broker.connection_policy import deployment_from_env
 from app.broker.ibkr import IbkrBroker
@@ -110,11 +111,11 @@ def main(argv: list[str] | None = None) -> int:
     worker_pause_path = args.state_root / "live-worker.pause"
     if not args.no_worker_control:
         args.state_root.mkdir(parents=True, exist_ok=True)
-        worker_pause_path.write_text(json.dumps({
+        write_json_atomic(worker_pause_path, {
             "reason": "item7 baseline reset in progress",
             "account_id": args.account_id,
             "created_at_utc": datetime.now(timezone.utc).isoformat(),
-        }) + "\n", encoding="utf-8")
+        })
         systemctl(["stop", "live-worker.timer"], dry_run=False)
         systemctl(["stop", "live-worker.service"], dry_run=False)
         worker_stopped = True

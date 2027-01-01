@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
+
+from app.atomic import write_text_atomic
 
 
 class AuditLog:
@@ -35,6 +38,8 @@ class AuditLog:
             row["initiated_by"] = str(initiated_by)
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
 
     def read_all(self) -> list[dict]:
         if not self.path.exists():
@@ -87,5 +92,9 @@ class AuditLog:
             else:
                 kept.append(row)
         if removed:
-            self.path.write_text("".join(json.dumps(row) + "\n" for row in kept), encoding="utf-8")
+            write_text_atomic(
+                self.path,
+                "".join(json.dumps(row) + "\n" for row in kept),
+                backup=True,
+            )
         return removed

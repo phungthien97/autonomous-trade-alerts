@@ -14,6 +14,8 @@ import json
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
+
+from app.atomic import write_text_atomic
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
@@ -453,7 +455,7 @@ def flatten_matrix_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 def write_matrix_report(report: Mapping[str, Any], *, json_path: Path, csv_path: Path | None = None) -> None:
     json_path.parent.mkdir(parents=True, exist_ok=True)
-    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    write_text_atomic(json_path, json.dumps(report, indent=2))
     if csv_path is None:
         return
     rows = flatten_matrix_rows(report)

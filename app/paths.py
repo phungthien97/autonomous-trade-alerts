@@ -76,6 +76,10 @@ class LivePaths:
         return self.state_dir / "risk.json"
 
     @property
+    def integrity_incident_path(self) -> Path:
+        return self.state_dir / "integrity_incident.json"
+
+    @property
     def alert_cooldown_path(self) -> Path:
         return self.state_dir / "alert_cooldown.json"
 

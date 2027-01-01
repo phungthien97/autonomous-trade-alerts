@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Sequence
 
+from app.atomic import write_json_atomic
 from app.live.config import LiveConfig, SymbolParams, load_live_config, save_live_config
 from app.picker.pending import PendingSymbol
 
@@ -105,9 +106,7 @@ def remove_symbol_from_live_book(config_path: Path, state_path: Path, symbol: st
         wrote = True
     if wrote:
         raw["assets"] = assets
-        tmp = st_path.with_suffix(st_path.suffix + ".tmp")
-        tmp.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(st_path)
+        write_json_atomic(st_path, raw, backup=True)
     return bool(changed or wrote)
 
 
@@ -166,6 +165,4 @@ def apply_allocated_cash_to_live_state(
             entry["cash"] = float(equal)
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    write_json_atomic(path, raw, backup=True)

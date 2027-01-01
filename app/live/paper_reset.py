@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from app.atomic import write_json_atomic
 from app.live.config import LiveConfig, load_live_config, save_live_config
 from app.live.queue import PendingIntentStore
 from app.live.session import is_us_equity_rth, next_rth_open
@@ -109,8 +110,7 @@ def apply_state_reset(
     assets = build_flat_assets(config.symbols, sleeve_cash, existing=raw.get("assets") or {})
     raw["assets"] = assets
     raw["cash_usd"] = float(total_cash)
-    paths.state_path.parent.mkdir(parents=True, exist_ok=True)
-    paths.state_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    write_json_atomic(paths.state_path, raw, backup=True)
 
     PendingIntentStore(paths.queue_path).clear()
     return config

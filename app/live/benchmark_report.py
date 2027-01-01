@@ -10,6 +10,7 @@ from typing import Any, Iterable, Mapping
 
 import pandas as pd
 
+from app.atomic import write_text_atomic
 from app.fees import default_ibkr_us_stock_schedule
 from app.live.baseline_validation import load_baseline_metadata, load_baseline_values
 from app.live.roundtrip_report import parse_ts
@@ -274,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
     payload = json.dumps(report, indent=2)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(payload, encoding="utf-8")
+        write_text_atomic(args.out, payload)
     print(payload)
     return 0
 

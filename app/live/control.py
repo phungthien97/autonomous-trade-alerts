@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
+from app.atomic import write_json_atomic
 from app.live.budget import (
     RebalanceOrder,
     RebalancePlanResult,
@@ -83,17 +84,7 @@ def _state_for_update(paths: LivePaths, state: dict[str, Any] | None = None) -> 
 
 
 def _write_state(paths: LivePaths, state: Mapping[str, Any]) -> None:
-    paths.state_path.parent.mkdir(parents=True, exist_ok=True)
-    temp = paths.state_path.with_suffix(paths.state_path.suffix + ".tmp")
-    temp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    for attempt in range(5):
-        try:
-            temp.replace(paths.state_path)
-            return
-        except PermissionError:
-            if attempt == 4:
-                raise
-            time.sleep(0.05)
+    write_json_atomic(paths.state_path, dict(state), backup=True)
 
 
 def _configured_daily_order_cap(paths: LivePaths) -> int:

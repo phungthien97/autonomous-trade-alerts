@@ -13,6 +13,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from app.atomic import write_text_atomic
 from app.picker.artifact_retention import compact_gzip_path_for, detail_path_for, read_json_or_gzip
 from app.live.baseline_validation import (
     baseline_stage_schedule,
@@ -457,7 +458,7 @@ def main(argv: list[str] | None = None) -> int:
     payload = json.dumps(report, indent=2)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(payload, encoding="utf-8")
+        write_text_atomic(args.out, payload)
     stage1 = report.get("stage1", {})
     stage2 = report.get("stage2", {})
     print(

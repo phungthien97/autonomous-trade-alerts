@@ -18,6 +18,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from app.account_snapshot import currency_field_semantics
+from app.atomic import backup_path_for, write_json_atomic
 from app.audit.log import AuditLog
 from app.broker.base import order_fill_timestamp
 from app.broker.memory import InMemoryBroker
@@ -44,6 +45,7 @@ from app.live.order_counters import (
 from app.live.executor import execute_intent, expire_pending_queue
 from app.notifier import clear_alert_cooldown, notify_live_event
 from app.live.idempotency import IdempotencyStore
+from app.live.integrity import StateIntegrityError, validate_critical_json_files
 from app.live.modes import TradingMode, parse_mode
 from app.live.planner import plan_from_signal
 from app.live.queue import PendingIntentStore
@@ -252,7 +254,7 @@ def _load_state(path: Path) -> dict:
 
 
 def _save_state(path: Path, state: dict) -> None:
-    path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    write_json_atomic(path, state, backup=True)
 
 
 def _position_sync_checkpoint(raw: dict, state_path: Path, now_utc: datetime) -> datetime:
@@ -355,6 +357,7 @@ def run_live_once(
     price_meta_by_symbol: dict[str, dict] | None = None,
 ) -> dict:
     bootstrap_live_state(paths.state_dir)
+    validate_critical_json_files(paths)
     audit.prune()
     config = load_live_config(paths.config_path)
     previous_symbols = list(config.symbols)
@@ -2485,6 +2488,89 @@ def _early_rth_hourly_warmup(now_utc: datetime, *, minutes: float = 75.0) -> boo
     return 0.0 <= elapsed < float(minutes)
 
 
+def _integrity_failure_kind(exc: Exception) -> str:
+    return str(getattr(exc, "kind", "config"))
+
+
+def _integrity_failure_path(paths: LivePaths, exc: Exception) -> Path:
+    value = getattr(exc, "path", None)
+    if value is not None:
+        return Path(value)
+    kind = _integrity_failure_kind(exc)
+    if kind == "state":
+        return paths.state_path
+    if kind == "risk":
+        return paths.risk_path
+    return paths.config_path
+
+
+def _fail_closed_integrity(paths: LivePaths, exc: Exception, *, mode_value: str) -> int:
+    """Record corruption as an operator-visible fail-closed incident."""
+    now = datetime.now(timezone.utc)
+    kind = _integrity_failure_kind(exc)
+    path = _integrity_failure_path(paths, exc)
+    reason = str(exc)
+    incident = {
+        "at_utc": now.isoformat(),
+        "kind": kind,
+        "path": str(path),
+        "backup_path": str(backup_path_for(path)),
+        "error": reason,
+        "decision": "Trading remains fail-closed until the corrupt file is repaired or deliberately restored.",
+    }
+    try:
+        write_json_atomic(paths.integrity_incident_path, incident, backup=True)
+    except Exception as write_exc:  # noqa: BLE001 - continue best-effort reporting
+        print(f"integrity_incident_write_failed: {write_exc}", file=sys.stderr)
+    try:
+        AuditLog(paths.audit_log_path).append(
+            "state_integrity_failure",
+            incident,
+            actor="worker",
+            cause="corrupt_control_plane_file",
+        )
+    except Exception as audit_exc:  # noqa: BLE001
+        print(f"integrity_audit_write_failed: {audit_exc}", file=sys.stderr)
+    try:
+        from app.live.outage import mark_outage
+        mark_outage(paths, reason=f"Safety-critical {kind} file is corrupt: {reason}", now=now)
+    except Exception as outage_exc:  # noqa: BLE001
+        print(f"integrity_outage_write_failed: {outage_exc}", file=sys.stderr)
+    _safe_notify(
+        "risk_alert",
+        "\n".join(
+            [
+                "Trading paused because a safety-critical state file is corrupt",
+                "",
+                "What happened",
+                f"  File: {path}",
+                f"  Error: {reason}",
+                "",
+                "What to do",
+                "  Do not delete state blindly. Inspect the file and its .bak sibling, repair or deliberately restore it,",
+                "  then remove integrity_incident.json/outage.json only after reviewing positions and orders.",
+            ]
+        ),
+        None,
+    )
+    try:
+        _write_last_cycle(
+            paths,
+            {
+                "ok": False,
+                "error": "state_integrity_failure",
+                "reason": reason,
+                "integrity": incident,
+                "at_utc": now.isoformat(),
+                "mode": mode_value,
+            },
+        )
+    except Exception as cycle_exc:  # noqa: BLE001
+        print(f"integrity_last_cycle_write_failed: {cycle_exc}", file=sys.stderr)
+    print(f"state_integrity_failure: {reason}", file=sys.stderr)
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run one live-variant cycle")
     parser.add_argument("--mode", required=True, choices=[m.value for m in TradingMode if m != TradingMode.sim])
@@ -2519,7 +2605,11 @@ def main(argv: list[str] | None = None) -> int:
     paths = LivePaths(account_id=account_id)
     bootstrap_live_state(paths.state_dir)
     audit = AuditLog(paths.audit_log_path)
-    config = load_live_config(paths.config_path)
+    try:
+        validate_critical_json_files(paths)
+        config = load_live_config(paths.config_path)
+    except (StateIntegrityError, OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError, KeyError) as exc:
+        return _fail_closed_integrity(paths, exc, mode_value=mode.value)
     config.mode = mode
     from app.live.config import save_live_config
 
@@ -2810,7 +2900,7 @@ def _write_ibkr_connection_attestation(paths: LivePaths, payload: dict) -> None:
 
 def _write_last_cycle(paths: LivePaths, payload: dict) -> None:
     paths.state_dir.mkdir(parents=True, exist_ok=True)
-    paths.last_cycle_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    write_json_atomic(paths.last_cycle_path, payload)
 
 
 if __name__ == "__main__":

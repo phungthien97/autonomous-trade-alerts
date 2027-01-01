@@ -9,6 +9,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable, Mapping
 
+from app.atomic import write_json_atomic
 from app.picker.tickers import normalize_list, normalize_wikipedia_ticker
 
 
@@ -155,9 +156,7 @@ def _write_cache(cache_path: Path, constituents: list[Sp500Constituent]) -> None
         "constituents": [asdict(c) for c in constituents],
         "fetched_at": datetime.now(timezone.utc).isoformat(),
     }
-    tmp = cache_path.with_suffix(cache_path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    tmp.replace(cache_path)
+    write_json_atomic(cache_path, payload)
 
 
 def load_sp500_constituents(

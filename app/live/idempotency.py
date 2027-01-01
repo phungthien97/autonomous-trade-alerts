@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from app.atomic import write_json_atomic
+
 
 def intent_key(symbol: str, bar_ts_iso: str, side: str) -> str:
     return f"{symbol}|{bar_ts_iso}|{side}"
@@ -22,10 +24,7 @@ class IdempotencyStore:
 
     def _write(self, keys: dict[str, dict]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps({"keys": keys}, indent=2)
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(payload, encoding="utf-8")
-        tmp.replace(self.path)
+        write_json_atomic(self.path, {"keys": keys}, backup=True)
 
     def already_done(self, key: str) -> bool:
         return key in self._read()

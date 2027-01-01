@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from app.fees import FeeSchedule, default_ibkr_us_stock_schedule, estimate_equity_order_fees
+from app.atomic import write_json_atomic
 from app.picker.bars import HourlyBarProvider, SkipSymbol, fetch_symbol_with_retries
 from app.picker.rank_symbol import rank_one_symbol
 from app.picker.simulator import SEED_BAR_COUNT, _buy_quantity, _commission_fees
@@ -404,9 +405,7 @@ def persist_manual_simulation(
     report_payload = report.as_dict()
     if report.ready:
         report_payload["previous_settings"] = previous_settings
-    temp_report = report_path.with_suffix(".json.tmp")
-    temp_report.write_text(json.dumps(report_payload, indent=2) + "\n", encoding="utf-8")
-    temp_report.replace(report_path)
+    write_json_atomic(report_path, report_payload)
     if report.ready:
         settings_by_symbol = {row["symbol"]: row for row in report.per_symbol}
         for row in payload.get("symbols", []):
@@ -421,9 +420,7 @@ def persist_manual_simulation(
         payload["simulation_status"] = report.reason
         payload["simulation_error"] = list(report.unresolved_symbols)
     payload["simulation_run"] = report_path.name
-    temp_manual = manual_path.with_suffix(".json.tmp")
-    temp_manual.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    temp_manual.replace(manual_path)
+    write_json_atomic(manual_path, payload, backup=True)
     if report.ready and queue_pending:
         from datetime import time
         from zoneinfo import ZoneInfo
