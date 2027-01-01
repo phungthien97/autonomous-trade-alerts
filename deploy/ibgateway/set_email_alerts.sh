@@ -5,6 +5,12 @@ APP=/opt/autonomous-trade-alerts
 VENV=/opt/autonomous-trade-alerts-venv
 ENV_FILE=/etc/autonomous-trade-alerts/paper.env
 
+if [ ! -w "$ENV_FILE" ] && ! sudo -n true 2>/dev/null; then
+  echo "Updating $ENV_FILE requires root or explicit write permission."
+  echo "This host has intentionally removed passwordless sudo; use the provider recovery console or another approved host-admin path before rotating alert secrets."
+  exit 1
+fi
+
 echo
 echo "Set Gmail alerts for the Paper bot (values stay on the VPS only)."
 echo "You need a Google App Password (not your normal Gmail password):"
@@ -49,7 +55,15 @@ for key, value in needed.items():
 target.write_text("\n".join(out) + "\n", encoding="utf-8")
 target.chmod(0o600)
 PY
-sudo install -o root -g ubuntu -m 0640 "$ENV_TMP" "$ENV_FILE"
+if [ -w "$ENV_FILE" ]; then
+  cat "$ENV_TMP" >"$ENV_FILE"
+elif sudo -n true 2>/dev/null; then
+  sudo install -o root -g ubuntu -m 0640 "$ENV_TMP" "$ENV_FILE"
+else
+  rm -f "$ENV_TMP"
+  echo "Lost write permission to $ENV_FILE; nothing saved." >&2
+  exit 1
+fi
 rm -f "$ENV_TMP"
 echo "Saved to $ENV_FILE"
 

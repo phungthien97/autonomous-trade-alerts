@@ -259,12 +259,19 @@ log "installing locked Python dependencies"
 log "checking host-level systemd, firewall, and polkit artifacts"
 require_unprivileged_host_artifacts
 
-log "installing ubuntu-owned Gateway health helper"
+log "installing ubuntu-owned Gateway and operator helper scripts"
 if ! cmp -s "$APP_ROOT/deploy/ibgateway/gateway-health.sh" /home/ubuntu/ibc/gateway-health.sh; then
   install -m 0755 \
     "$APP_ROOT/deploy/ibgateway/gateway-health.sh" \
     /home/ubuntu/ibc/gateway-health.sh
 fi
+for operator_helper in set_ib_paper_login.sh set_email_alerts.sh; do
+  if ! cmp -s "$APP_ROOT/deploy/ibgateway/$operator_helper" "/home/ubuntu/$operator_helper"; then
+    install -m 0755 \
+      "$APP_ROOT/deploy/ibgateway/$operator_helper" \
+      "/home/ubuntu/$operator_helper"
+  fi
+done
 
 log "checking LF line endings in deployment shell/unit files"
 if grep -q $'\r' "$APP_ROOT"/deploy/ibgateway/*.sh "$APP_ROOT"/deploy/ibgateway/*.service "$APP_ROOT"/deploy/ibgateway/*.timer; then

@@ -58,12 +58,55 @@ bash deploy/ibgateway/harden_host_access.sh report
 CONFIRM_HOST_ACCESS_HARDENING=YES bash deploy/ibgateway/harden_host_access.sh apply
 ```
 
-Do not run `apply` until at least two key-based SSH logins have been independently verified. The helper creates a timestamped sshd configuration backup and rolls back its drop-in if `sshd -t` fails.
+Do not run `apply` until at least two key-based SSH logins have been independently verified. The helper creates a timestamped sshd configuration backup and rolls back its drop-in if `sshd -t` fails. Because the later sudo-minimization phase intentionally removed noninteractive host-root access, reapplying this host helper now requires an approved external host-admin path; it is primarily a record of how the already-applied SSH/fail2ban posture was created.
 
-## Residual access risk
+## sudo and service minimization
 
-`ubuntu` still has broad passwordless sudo. This is deliberately unchanged in the first hardening phase because current deployment, Gateway recovery, migration, and operational automation depend on noninteractive root actions. Simply replacing `ALL` with broad `systemctl`/`install` permissions would not meaningfully reduce risk because service control and file installation are still root-equivalent.
+The second hardening phase removed the broad cloud-init passwordless-sudo rule after replacing the recurring runtime use cases with narrowly scoped service delegation.
 
-A future minimization phase should first redesign which components genuinely need root, move recurring recovery into narrowly scoped root-owned systemd units or helpers, and only then reduce operator sudo. Do not disable passwordless sudo before that design is tested; doing so would mainly break recovery automation without removing the root-equivalent service paths.
+Removed rule:
 
-A kernel update was also pending after package installation. Rebooting the trading host is a separate operational decision and was not part of this hardening step.
+```text
+ubuntu ALL=(ALL) NOPASSWD:ALL
+```
+
+The pre-change sudoers fragment backup is stored on the VPS at:
+
+```text
+/var/backups/autonomous-trade-alerts-sudo-reduction/90-cloud-init-users.20270101T212659Z
+```
+
+The transition marker is:
+
+```text
+/var/lib/autonomous-trade-alerts/paper/sudo-reduction.json
+```
+
+Post-change verification on 2027-01-01 UTC:
+
+- `sudo -n true` fails noninteractively;
+- the original operator SSH key still works;
+- the backup operator SSH key still works;
+- exact unprivileged stop/start of `picker-summary.timer` succeeds;
+- unprivileged `systemctl daemon-reload` remains denied;
+- a full application deployment at commit `feec71bb20bb15b20877bfeb431259bc2c6d7d27` completed after sudo removal, including 689 VPS tests, service restarts, dashboard validation, and deployment-record validation.
+
+### Delegated service operations
+
+The only routine service control available to `ubuntu` is polkit-mediated `start`, `stop`, and `restart` for the exact application units listed in:
+
+```text
+/etc/polkit-1/rules.d/51-autonomous-trade-alerts.rules
+```
+
+The source copy is `deploy/ibgateway/51-autonomous-trade-alerts.rules`. The rule deliberately excludes unit-file enable/disable, daemon reload, property changes, `xvfb.service`, `ibgateway-api-firewall.service`, `live-worker.service`, and unrelated system units.
+
+### Root-owned host contract
+
+Root-owned systemd units, the API firewall helper, and the polkit rule are now treated as a reviewed host contract. Normal deployment validates their content, ownership, and mode but intentionally does not rewrite them. This prevents a compromised `ubuntu` runtime account from turning application deployment into arbitrary root execution.
+
+The tradeoff is deliberate: changing those root-owned artifacts, rotating root-owned environment files, repeating host migrations, or installing host packages now requires an approved external host-admin path such as the provider console/recovery process. Routine application deployment, rollback, Gateway recovery, dashboard operation, picker timers, and worker timers do not require that path.
+
+`deploy/ibgateway/install_sudo_reduction.sh` records the one-time transition procedure. It is not a routine operational script and cannot be reused now that passwordless sudo has been removed.
+
+A kernel update was also pending after the earlier package installation. Rebooting the trading host is a separate operational decision and was not part of this hardening step.

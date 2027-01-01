@@ -36,14 +36,36 @@ If omitted, `git-ref` defaults to `origin/main`. The script resolves the ref to 
 3. stops the app timers and dashboard while leaving IB Gateway and Xvfb running;
 4. fetches and checks out the exact commit;
 5. installs `requirements.lock` into `/opt/autonomous-trade-alerts-venv`;
-6. installs the systemd units and Gateway helper scripts;
-7. rejects CR bytes in deployment shell/unit files;
-8. runs the VPS test suite and import smoke check;
-9. starts the dashboard and timers;
-10. validates systemd, Gateway port 4002, dashboard HTTP, and a clean git checkout;
-11. records the deployment under `/var/lib/autonomous-trade-alerts/paper/deployments/`.
+6. validates that the root-owned systemd units, Gateway firewall helper, and scoped polkit rule exactly match the reviewed source artifacts;
+7. installs the ubuntu-owned Gateway health helper;
+8. rejects CR bytes in deployment shell/unit files;
+9. runs the VPS test suite and import smoke check;
+10. starts the dashboard and timers;
+11. validates systemd, Gateway port 4002, dashboard HTTP, and a clean git checkout;
+12. records the deployment under `/var/lib/autonomous-trade-alerts/paper/deployments/`.
 
 The script intentionally does **not** reinstall IB Gateway/IBC, edit IBC credentials, or restart the Gateway. Those are host-level operations.
+
+## Service privilege model
+
+Routine application automation does not use sudo. The broad cloud-init `ubuntu ALL=(ALL) NOPASSWD:ALL` rule was removed after scoped service control was verified. Noninteractive sudo is expected to fail on the current host.
+
+The only delegated service operations are polkit-mediated `start`, `stop`, and `restart` for these exact application units:
+
+- `ibgateway.service`
+- `streamlit-dashboard.service`
+- `picker-rank.service`
+- `picker-summary.service`
+- `picker-artifact-retention.service`
+- `gateway-health.timer`
+- `live-worker.timer`
+- `picker-rank.timer`
+- `picker-summary.timer`
+- `picker-artifact-retention.timer`
+
+The polkit rule is installed at `/etc/polkit-1/rules.d/51-autonomous-trade-alerts.rules`. It deliberately does not allow `daemon-reload`, unit-file enable/disable, property changes, `xvfb.service`, the firewall service, `live-worker.service`, or unrelated system units. Those operations remain host-level operations.
+
+Root-owned unit files, `/usr/local/sbin/ibgateway-api-firewall`, and the polkit rule are a reviewed host contract. Normal deployment compares content, ownership, and mode but does not rewrite them. If one of those artifacts intentionally changes, routine deployment fails closed; apply the reviewed host-artifact change through an approved provider-console/host-admin path and then rerun deployment. The one-time `install_sudo_reduction.sh` transition script is historical evidence of the migration, not a routine operational path.
 
 ## Picker artifact retention
 
@@ -106,7 +128,7 @@ bash /tmp/autonomous-migration-bootstrap/deploy/ibgateway/migrate_paper_layout.s
 
 The script defaults to a dry run without `--execute`. It stops app timers, snapshots state, moves active state to `/var/lib/autonomous-trade-alerts/paper`, writes `/etc/autonomous-trade-alerts/paper.env`, moves the old checkout intact into a restricted backup, replaces it with a fresh full clone, and prints the deployment command to run next. It deliberately does not reactivate legacy root `state_live/` as active state.
 
-This is a one-time host migration. Normal deployments afterwards use only `deploy_paper.sh`.
+This is a one-time host migration. It requires host-level root access and is not a routine operation on the sudo-reduced host; use an approved provider-console/host-admin path if it ever must be repeated. Normal deployments afterwards use only `deploy_paper.sh`.
 
 ## Item-#7 measured baseline reset
 
@@ -119,15 +141,20 @@ set -a
 . /etc/autonomous-trade-alerts/paper.env
 set +a
 cd /opt/autonomous-trade-alerts
-sudo systemd-run --unit=item7-baseline-reset --collect   --uid=ubuntu --gid=ubuntu   --working-directory=/opt/autonomous-trade-alerts   --setenv=HOME=/home/ubuntu   --setenv=BOT_DEPLOYMENT=paper   --setenv=BOT_STATE_ROOT=/var/lib/autonomous-trade-alerts/paper   /opt/autonomous-trade-alerts-venv/bin/python   scripts/reset_item7_baseline.py   --state-root /var/lib/autonomous-trade-alerts/paper   --account-id DUR235447   --capital-usd 10000   --wait-for-rth   --execute
+/opt/autonomous-trade-alerts-venv/bin/python \
+  scripts/reset_item7_baseline.py \
+  --state-root /var/lib/autonomous-trade-alerts/paper \
+  --account-id DUR235447 \
+  --capital-usd 10000 \
+  --wait-for-rth \
+  --execute
 ```
 
 The script acquires the shared deployment maintenance lock at `/var/lib/autonomous-trade-alerts/paper/.maintenance.lock`, writes `/var/lib/autonomous-trade-alerts/paper/live-worker.pause`, stops `live-worker.timer`, and waits for any already-running worker service to finish naturally before waiting for regular hours. Gateway health checks honor that pause file instead of automatically resuming the worker. The reset cancels only scoped bot-book orders, waits for those cancellations to disappear from open-order state, verifies stable positions, flattens only scoped bot-book positions, archives the pre-reset state and post-flatten audit under `/var/lib/autonomous-trade-alerts/paper/backups/`, writes clean baseline metadata/state, removes the pause file, and restarts the worker timer only after a successful reset. If it fails, it intentionally leaves the pause file and worker timer stopped for manual inspection.
 
-Monitor with:
+Monitor the foreground output and, from another shell, run:
 
 ```bash
-journalctl -u item7-baseline-reset.service -f
 bash /opt/autonomous-trade-alerts/deploy/ibgateway/status.sh
 ```
 
@@ -135,10 +162,9 @@ bash /opt/autonomous-trade-alerts/deploy/ibgateway/status.sh
 
 The Gateway API listener can bind all interfaces even though workers normally connect through localhost. Use [`ibgateway-api-firewall.sh`](ibgateway-api-firewall.sh) and [`ibgateway-api-firewall.service`](ibgateway-api-firewall.service) to block TCP access to the Paper API port on the public interface. The rule is intentionally scoped to the public interface only; localhost and `tailscale0` remain available.
 
-The deployment script installs the firewall script as `/usr/local/sbin/ibgateway-api-firewall` and the matching systemd unit. Verify with:
+The firewall script and matching systemd unit are root-owned host artifacts. Normal deployment validates that they exactly match the reviewed source but does not rewrite them. Verify the running posture with:
 
 ```bash
-sudo /usr/local/sbin/ibgateway-api-firewall status
 systemctl is-active ibgateway-api-firewall.service
 ```
 

@@ -167,6 +167,8 @@ def test_unprivileged_deployment_validates_host_artifacts_without_changing_them(
     assert "require_unprivileged_host_artifacts" in deploy
     assert "/etc/polkit-1/rules.d/51-autonomous-trade-alerts.rules" in deploy
     assert "/usr/local/sbin/ibgateway-api-firewall" in deploy
+    assert "set_ib_paper_login.sh" in deploy
+    assert "set_email_alerts.sh" in deploy
     assert "systemd-analyze verify" in deploy
     assert "systemctl is-enabled --quiet" in deploy
     assert "systemctl daemon-reload" not in deploy
