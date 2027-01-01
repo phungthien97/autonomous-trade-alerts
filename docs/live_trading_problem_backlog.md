@@ -55,10 +55,10 @@ Priority meanings:
 | 23 | P1 | **Complete** | Manual/maintenance actions can race in-flight orders | Shared maintenance locking, natural worker drain, broker quiescence checks, scoped cancellation drain, and deployment/Gateway coordination are implemented and deployed. |
 | 24 | P2 | **Complete** | Finite service timeouts are deployed | Worker/picker/health oneshots now have finite start timeouts; timeout kills write durable evidence and send distinct email alerts; controlled production probe verified recovery. |
 | 25 | P2 | **Complete** | Alert cooldowns are account/incident-scoped and success-based | Failed sends no longer start suppression; structured scoped cooldown state and controlled production smoke are deployed. |
-| 26 | P1 | Open | Host/dashboard hardening is not live-money ready | SSH password auth, inactive fail2ban, passwordless sudo, and no app-level dashboard authentication remain. |
-| 27 | P2 | Open | Hard budget is an estimate under market orders | Fixed targets plus market orders cannot absolutely guarantee final fill cost during gaps or abnormal slippage. |
+| 26 | P1 | Open | Host/dashboard hardening is partially deployed | SSH password auth is disabled, fail2ban and Tailscale operator identity are deployed; broad passwordless sudo remains the accepted residual. |
+| 27 | P2 | Done | Hard budget is protected by cost-capped BUY limits | BUYs use cost-aware regular-hours limit orders; adverse movement cancels/retries instead of chasing, with operator-facing limits documented. |
 | 28 | P1 | **Complete** | Capital-plan crash recovery is deployed | Stale `running` plans are quarantined for review; retry requires operator review plus zero open broker orders; production probe verified. |
-| 29 | P3 | Open | Registry budget display is stale/misleading | Registry still shows the original large budget while the controlled live budget is $10k. |
+| 29 | P3 | Done | Registry budget display is stale/misleading | Registry setup budgets are explicitly labeled as metadata and never presented as the active hard cap. |
 
 Keep this table synchronized whenever a numbered item changes state.
 
@@ -2284,7 +2284,7 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
-- [ ] **27. P2 — Hard budget is an estimate under market orders, not an absolute fill-cost guarantee**
+- [x] **27. P2 — Hard budget is an estimate under market orders, not an absolute fill-cost guarantee — CLOSED**
 
   **Problem statement.** Fixed-share targets and hard-budget drift checks are ex-ante controls. Market orders cannot guarantee final fill cost under gaps, halts, or abnormal slippage.
 
@@ -2293,6 +2293,59 @@ grouping/causality/outage presentation without disrupting the baseline.
   **Fix direction.** Document the distinction clearly or strengthen execution with budget headroom, maximum acceptable cost, or limit-price protection. Record estimated versus actual slippage and feed it into future budget decisions.
 
   **Acceptance criteria.** Operator-facing language matches the real guarantee; if an absolute cap is intended, adverse-fill simulations prove orders cannot exceed approved cost or are rejected/cancelled instead.
+
+  **Resolution — deployed and verified 2027-01-01 UTC.** BUY execution no
+  longer uses uncapped market orders in the normal worker or rebalance/
+  capital-allocation paths. BUY sizing now reserves modeled commission-like
+  fees and the configured slippage budget before selecting quantity. The
+  approved per-order modeled cost is converted into a cent-denominated
+  regular-hours DAY limit price. If market movement exceeds that modeled cost
+  cap, the order is allowed to cancel instead of chasing the fill. A missing,
+  invalid, or unsupported BUY limit fails closed as rejected before broker
+  submission; SELL risk-reducing orders remain market orders.
+
+  The IBKR adapter constructs real `LimitOrder` objects with `DAY` TIF and
+  `outsideRth=False`, while preserving the existing terminal-status wait,
+  timeout cancellation, partial-fill cancellation, commission capture, and
+  account pinning behavior. The broker gateway applies the same mode and
+  live-confirmation restrictions to limit orders as it already did to market
+  orders. Rebalance cash clamping now uses modeled all-in cost rather than raw
+  notional, so modeled fees/slippage are not silently outside the cash clamp.
+  Incomplete allocation orders are visible: adverse cost-cap cancellations and
+  partials remain retryable (`cost_cap_unfilled` / `order_incomplete`), while
+  broker rejections become review-blocking `order_rejected` rows instead of
+  allowing a capital plan to report completion falsely.
+
+  Audit rows now carry `order_type`, `limit_price`, and
+  `approved_cost_cap_usd` alongside reference-price provenance. Expected versus
+  actual fill prices remain available to the weekly slippage calibration loop.
+  The dashboard allocation section explains the exact guarantee: the limit
+  strictly caps gross share cost, but fee-inclusive cost remains model-based
+  because venue fees/rebates and billed commissions can differ from estimates.
+  No literal absolute fee-inclusive guarantee is claimed.
+
+  Regression coverage includes cost-aware fractional/whole-share sizing,
+  strict modeled cost at the calculated limit, planner provenance, fail-closed
+  missing limits, adverse-price cancellation, favorable fills within limit,
+  SELL market behavior, IBKR limit-order construction and terminal handling,
+  gateway mode restrictions, audit provenance, rebalance all-in cash clamping,
+  capital-plan retry after cost-cap cancellation, and review blocking after
+  broker rejection. Local full suite passed `677 passed in 22.36s`; the VPS
+  deployment suite passed `677 passed in 19.43s`.
+
+  Production verification at exact deployed commit
+  `d5fe86795ab4cbbb684cd738c4ce226853cc3f39` found a clean checkout, active
+  dashboard/Gateway/worker timer, dashboard HTTP 200, no worker pause file,
+  unchanged positions (`CRWD=7`, `FTNT=9`), unchanged order counters
+  (`orders_today=2`), an empty queue, and zero open broker orders through a
+  read-only all-clients probe. A non-invasive deployed-code smoke test planned
+  a protected BUY (`qty=4`, `limit=100.05`,
+  `approved_cost_cap_usd=400.55106925`), proved an adverse in-memory move
+  cancelled without a position, and constructed an IBKR `LimitOrder` with
+  `tif=DAY` and `outsideRth=False`. The post-deploy worker's `no_prices`
+  failure occurred on the New Year's Day holiday with no regular-session
+  prices and is the documented expected non-RTH data-unavailability class,
+  not evidence of an execution regression. This closes item 27.
 
 ---
 
