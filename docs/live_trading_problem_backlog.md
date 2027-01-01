@@ -49,7 +49,7 @@ Priority meanings:
 | 17 | P2 | Open | Baseline benchmark FX/intraday reporting can mislead | Broker ledger USD/CAD appears frozen in valuation snapshots, and same-session benchmark comparisons need explicit preliminary labeling. |
 | 18 | P0 | In progress | Queued outside-RTH orders bypass execution controls | Conservative queue-expiry fix is deployed and the first post-deploy cycle is healthy; natural production expiry evidence is still pending. |
 | 19 | P1 | Open | Control-plane writes race worker saves | A mid-cycle config/control write was reproduced being overwritten by the worker's stale end-of-cycle save. |
-| 20 | P1 | Open | New-account budget can seed to full account cash | Registry budget is not written to live config; a missing live budget auto-seeds from full spendable cash. |
+| 20 | P1 | Done | New-account budget can seed to full account cash | Approved setup budgets are written before activation; broker modes fail closed when missing; explicit zero is full-exit. Deployed and smoke-verified. |
 | 21 | P1 | Open | Paper/live account-type validation is incomplete | Mode/port/env separation exists, but the connected account type is not validated before order submission. |
 | 22 | P1 | Open | Safety-critical file writes are not uniformly atomic | Worker state, config, risk, cooldown, and audit-prune writes still have direct-write/truncation risk. |
 | 23 | P1 | Open | Manual/maintenance actions can race in-flight orders | Item-14 wrapper preflight hardening is deployed and verified read-only; broader manual-control drain/locking remains open. |
@@ -1858,13 +1858,55 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
-- [ ] **20. P1 — New-account budget can seed to full account cash instead of the approved budget**
+- [x] **20. P1 — New-account budget can seed to full account cash instead of the approved budget**
 
   **Problem statement.** Account setup validates and stores `budget_usd` in the registry but does not write that approved budget into live config. If live `trading_budget_usd` is missing/null, the worker seeds it from full account `spendable_usd`.
 
   **Evidence.** `add_bot_account()` creates registry/account directories but no budgeted live config. Worker first-run logic sets `config.trading_budget_usd = snapshot.spendable_usd` when the field is `None`. Narrow production-code probe: `before_budget None`, then `seeded trading_budget_usd=5000.00 from spendable_usd`, then `after_budget 5000.0`. The current controlled account is mitigated by explicit `trading_budget_usd=10000.0`; this is a future-account/config-loss hazard. Related accounting expressions still sometimes use `trading_budget_usd or total_cash`, conflating explicit zero with missing and potentially treating native-currency NAV as USD.
 
   **Fix direction.** Write the approved registry budget before activation; treat a missing live budget as a setup error in broker modes; remove or strictly migration-gate auto-seeding; define one contract for `None`, explicit zero, native cash, and USD budget.
+
+  **Implementation and deployment evidence — closed 2027-01-01.**
+  Commit `600f736` (`Bind approved account budgets before activation`) is deployed
+  on the Paper VPS. `add_bot_account()` now writes the operator-approved registry
+  `budget_usd` into the new account's live config before the registry save, and
+  removes partially created account state if a later setup step fails. The
+  worker no longer seeds `trading_budget_usd` from whole-account
+  `spendable_usd`: order-enabled `broker_paper`/`live` configurations fail closed
+  both at worker startup and before any broker-order cycle when the explicit
+  budget is `None`. Legacy `total_cash` fallback is confined to non-ordering
+  simulation paths through a helper that preserves explicit zero as zero.
+
+  Explicit-zero semantics were corrected through allocation targeting and buy
+  sizing: zero is not replaced by `total_cash`, zero-budget target sets target
+  zero shares, and held active positions receive required full-exit quantities
+  even when buy reference prices are unavailable. The residual
+  `effective_buy_pool(None, ...)` whole-account-cash fallback was removed; the
+  helper now requires an explicit numeric budget, and the remote money view no
+  longer presents whole-account cash as deployable when the explicit budget is
+  missing. The broader registry-versus-live display relabeling remains item 29.
+
+  Regression coverage includes new-account registry/live equality, rollback
+  after a failed registry write, picker-apply budget preservation, missing
+  budget fail-closed behavior in both account-cash and fixed-book broker
+  configurations, worker startup refusal before broker connection, explicit-zero
+  full exit, zero-budget target generation without buy prices, and numeric-zero
+  buy-pool behavior. The full suite passed locally with `598 passed in 13.78s`
+  and again in the deployed VPS checkout with `598 passed in 13.64s`.
+
+  Production verification: the VPS checkout is clean at exact commit
+  `600f7360526c51eb12cdaf6b083ca66f69fa4b49`; dashboard, Gateway, Xvfb, API
+  firewall, and worker timer are active; the worker service is inactive only
+  between normal oneshot cycles. The first post-deploy worker cycle at
+  `2027-01-01T01:15:13.649060+00:00` completed with `ok=True`, no actions, no
+  skip, no pause file, and unchanged positions (`CRWD=7`, `FTNT=9`), order
+  counters (`orders_today=2`; `CRWD=1`, `FTNT=1`), queue length zero, and live
+  budget `10000.0`. Static inspection of the deployed worker/budget/config code
+  found zero remaining full-spendable auto-seed references. A non-invasive VPS
+  smoke test in a temporary state root created a test account with approved
+  budget `1234.0` and printed `registry_budget=1234.0 live_budget=1234.0
+  broker_modes_fail_closed=True`; it did not touch the real registry, account
+  state, broker, or orders.
 
   **Acceptance criteria.** New-account integration tests prove registry/live budgets match before activation; missing/null budget fails closed; explicit zero means zero/full-exit everywhere.
 
@@ -2032,16 +2074,14 @@ The original repair order below has largely been completed. As of the
 1. Verify the deployed conservative queued-order expiry behavior (item 18) at
    the next regular-session open; treat any queue-originated fill as an
    incident and close the item only after production expiry evidence exists.
-2. Bind new-account setup budget to live hard budget and remove unsafe
-   full-account auto-seeding (item 20).
-3. Add hard paper/live account-type and endpoint validation before any real
+2. Add hard paper/live account-type and endpoint validation before any real
    money is enabled (item 21).
-4. Serialize control-plane mutations and make safety-critical writes atomic
+3. Serialize control-plane mutations and make safety-critical writes atomic
    (items 19 and 22).
-5. Add crash recovery for running capital plans and drain/verify in-flight
+4. Add crash recovery for running capital plans and drain/verify in-flight
    orders around manual/maintenance operations (items 23 and 28).
-6. Add finite service timeouts, fix alert cooldown semantics, and complete
+5. Add finite service timeouts, fix alert cooldown semantics, and complete
    host/dashboard hardening (items 24–26).
-7. Continue the controlled item-7 forward baseline only after the execution
+6. Continue the controlled item-7 forward baseline only after the execution
    integrity issues above are closed; treat benchmark output as preliminary
    until then (items 7, 17, and 27).
