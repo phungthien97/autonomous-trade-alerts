@@ -6,6 +6,8 @@ Lab / Streamlit-Cloud config UI was removed from this entrypoint.
 
 from __future__ import annotations
 
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -24,6 +26,32 @@ from app.remote.ui import (  # noqa: E402
     render_picker_tab,
     render_decision_history_tab,
 )
+
+
+def operator_backup_key_display_path(environ: dict[str, str] | None = None) -> str | None:
+    """Return the operator's backup-key path hint, normalized for Windows display."""
+    env = os.environ if environ is None else environ
+    raw = str(env.get("OPERATOR_BACKUP_SSH_KEY_PATH") or "").strip()
+    if not raw:
+        return None
+    if re.match(r"^[A-Za-z]:/", raw):
+        return raw.replace("/", "\\")
+    return raw
+
+
+def _render_operator_access_notes() -> None:
+    """Show a non-secret recovery hint without storing the private key on the VPS."""
+    backup_path = operator_backup_key_display_path()
+    if not backup_path:
+        return
+    with st.expander("Operator access recovery", expanded=False):
+        st.caption("Non-secret path hint only. The private key itself is not stored on this server.")
+        st.write("Backup SSH private key on the operator laptop:")
+        st.code(backup_path, language=None)
+        st.caption(
+            "Treat the private key like a password: do not paste it into the dashboard, email, or chat. "
+            "If using a copied backup, store it in a password manager or other secure location."
+        )
 
 
 def _inject_styles() -> None:
@@ -59,6 +87,7 @@ def main() -> None:
     deployment = configured_deployment(ROOT)
     label = f"{deployment.title()} deployment" if deployment else "Deployment environment not marked"
     st.caption(f"{label} · OVH · Tailscale only · no IBKR login needed")
+    _render_operator_access_notes()
 
     accounts = AccountRegistry(ROOT / "bot_accounts.json").load()
     account_ids = sorted(accounts)
