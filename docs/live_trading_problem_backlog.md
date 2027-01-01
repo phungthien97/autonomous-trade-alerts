@@ -55,7 +55,7 @@ Priority meanings:
 | 23 | P1 | **Complete** | Manual/maintenance actions can race in-flight orders | Shared maintenance locking, natural worker drain, broker quiescence checks, scoped cancellation drain, and deployment/Gateway coordination are implemented and deployed. |
 | 24 | P2 | **Complete** | Finite service timeouts are deployed | Worker/picker/health oneshots now have finite start timeouts; timeout kills write durable evidence and send distinct email alerts; controlled production probe verified recovery. |
 | 25 | P2 | **Complete** | Alert cooldowns are account/incident-scoped and success-based | Failed sends no longer start suppression; structured scoped cooldown state and controlled production smoke are deployed. |
-| 26 | P1 | Open | Host/dashboard hardening is partially deployed | SSH password auth is disabled, fail2ban and Tailscale operator identity are deployed; broad passwordless sudo remains the accepted residual. |
+| 26 | P1 | Done | Host/dashboard hardening is deployed | SSH password auth is disabled, fail2ban and Tailscale operator identity are deployed; passwordless sudo is removed and service control is narrowly polkit-scoped. |
 | 27 | P2 | Done | Hard budget is protected by cost-capped BUY limits | BUYs use cost-aware regular-hours limit orders; adverse movement cancels/retries instead of chasing, with operator-facing limits documented. |
 | 28 | P1 | **Complete** | Capital-plan crash recovery is deployed | Stale `running` plans are quarantined for review; retry requires operator review plus zero open broker orders; production probe verified. |
 | 29 | P3 | Done | Registry budget display is stale/misleading | Registry setup budgets are explicitly labeled as metadata and never presented as the active hard cap. |
@@ -2273,7 +2273,7 @@ grouping/causality/outage presentation without disrupting the baseline.
 
 ---
 
-- [ ] **26. P1 — Host and dashboard hardening are not live-money ready**
+- [x] **26. P1 — Host and dashboard hardening are not live-money ready — CLOSED**
 
   **Problem statement.** The API firewall fix is real, but surrounding host/control-plane security still has unnecessary exposure for a machine that can control trading.
 
@@ -2300,12 +2300,53 @@ grouping/causality/outage presentation without disrupting the baseline.
   context is bound. Deployment commit `a6c8b20c91ac477cd0142fc0c86f1a33d2944b3d`
   passed 656 VPS tests.
 
-  This item remains open because broad passwordless sudo is deliberately
-  unchanged. The operator explicitly deferred sudo restriction after reviewing
-  the lockout/automation tradeoff. Current recovery and deployment automation
-  depends on noninteractive root actions, and a superficial `systemctl`/`install`
-  allowlist would remain root-equivalent. `docs/host_access_hardening.md`
-  records this residual and the required redesign-before-restriction approach.
+  **Resolution — sudo/service minimization deployed and verified 2027-01-01
+  UTC.** The remaining broad passwordless-sudo residual is closed. Recurring
+  application service control now uses `/etc/polkit-1/rules.d/51-autonomous-trade-alerts.rules`,
+  which permits only `start`/`stop`/`restart` for exact application units:
+  `ibgateway.service`, `streamlit-dashboard.service`, the three picker
+  services, and the Gateway/worker/picker timers. The rule intentionally does
+  not delegate unit-file enable/disable, daemon reload, property changes,
+  `xvfb.service`, `ibgateway-api-firewall.service`, `live-worker.service`, or
+  unrelated system units. Root-owned systemd units, the polkit rule, and
+  `/usr/local/sbin/ibgateway-api-firewall` are now a reviewed host contract:
+  normal deployment verifies content/owner/mode and fails closed rather than
+  rewriting them. ubuntu-owned Gateway/operator helper scripts are refreshed
+  by normal deployment without root.
+
+  The transition removed only the exact cloud-init rule
+  `ubuntu ALL=(ALL) NOPASSWD:ALL` after validating the replacement path. The
+  sudoers backup is `/var/backups/autonomous-trade-alerts-sudo-reduction/90-cloud-init-users.20270101T212659Z`,
+  and the host marker is `/var/lib/autonomous-trade-alerts/paper/sudo-reduction.json`.
+  Post-change verification showed `sudo -n true` denied, original-key SSH
+  still working, backup-key SSH still working, a password-only client probe
+  failing with only `publickey`, exact picker-timer stop/start succeeding,
+  and unprivileged `systemctl daemon-reload` still denied. A full deployment
+  of `feec71bb20bb15b20877bfeb431259bc2c6d7d27` completed after sudo removal
+  with 689 VPS tests. The follow-on operational-helper/documentation
+  deployment of `5defccd238f34d93773e2fdbb67f9c950fcaec98` also completed
+  after sudo removal with 689 VPS tests and updated the ubuntu-owned operator
+  helper copies.
+
+  Normal operations were then verified: unprivileged
+  `systemctl restart streamlit-dashboard.service` succeeded through the exact
+  restart delegation and the dashboard returned HTTP 200; Gateway health was
+  `status=OK`; fail2ban and sshd remained active; all app services/timers
+  were active; the worker timer remained active with no pause file. The first
+  post-deployment worker activation at `2027-01-01T21:39:59Z` executed and
+  reached the expected New Year/non-RTH `no_prices` fail-closed path rather
+  than a permission error. Positions remained unchanged (`CRWD=7`, `FTNT=9`,
+  zero shares elsewhere), the queue remained empty, and order counters stayed
+  at `orders_today=2` with `CRWD=1` and `FTNT=1`.
+
+  The host-control tradeoff is explicit and documented in
+  `docs/host_access_hardening.md` and `deploy/ibgateway/README.md`: future
+  changes to root-owned host artifacts, host packages, host migrations, or
+  root-owned environment files require an approved external host-admin path
+  such as the provider console/recovery process. The email-secret rotation
+  helper now fails before prompting for secrets when that path is unavailable.
+  Routine application deployment, rollback, Gateway recovery, dashboard
+  operation, picker timers, and worker timers no longer require sudo.
 
 ---
 

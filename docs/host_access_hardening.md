@@ -89,7 +89,9 @@ Post-change verification on 2027-01-01 UTC:
 - the backup operator SSH key still works;
 - exact unprivileged stop/start of `picker-summary.timer` succeeds;
 - unprivileged `systemctl daemon-reload` remains denied;
-- a full application deployment at commit `feec71bb20bb15b20877bfeb431259bc2c6d7d27` completed after sudo removal, including 689 VPS tests, service restarts, dashboard validation, and deployment-record validation.
+- a full application deployment at commit `feec71bb20bb15b20877bfeb431259bc2c6d7d27` completed after sudo removal, including 689 VPS tests, service restarts, dashboard validation, and deployment-record validation;
+- the follow-on operational-documentation deployment at commit `5defccd238f34d93773e2fdbb67f9c950fcaec98` also completed after sudo removal with 689 VPS tests;
+- unprivileged `systemctl restart streamlit-dashboard.service` succeeded through the scoped restart verb and the dashboard returned HTTP 200.
 
 ### Delegated service operations
 
