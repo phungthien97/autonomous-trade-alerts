@@ -161,7 +161,7 @@ def wait_until_rth(*, now_fn: Callable[[], datetime] | None = None, sleep_fn=tim
 
 
 def systemctl(args: Sequence[str], *, dry_run: bool) -> None:
-    cmd = ["sudo", "systemctl", *args]
+    cmd = ["systemctl", *args]
     print("systemctl:", " ".join(cmd), "(dry_run)" if dry_run else "")
     if dry_run:
         return

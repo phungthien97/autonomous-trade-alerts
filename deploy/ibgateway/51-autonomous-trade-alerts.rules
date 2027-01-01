@@ -1,0 +1,28 @@
+// Scoped service-control delegation for the Paper trading host.
+// This intentionally covers only start/stop/restart of application units.
+// It does not allow unit-file or daemon mutations, property changes,
+// or management of unrelated system units.
+polkit.addRule(function(action, subject) {
+    if (action.id != "org.freedesktop.systemd1.manage-units" || subject.user != "ubuntu") {
+        return undefined;
+    }
+    var unit = action.lookup("unit");
+    var verb = action.lookup("verb");
+    var allowedUnits = [
+        "ibgateway.service",
+        "streamlit-dashboard.service",
+        "picker-rank.service",
+        "picker-summary.service",
+        "picker-artifact-retention.service",
+        "gateway-health.timer",
+        "live-worker.timer",
+        "picker-rank.timer",
+        "picker-summary.timer",
+        "picker-artifact-retention.timer"
+    ];
+    var allowedVerbs = ["start", "stop", "restart"];
+    if (allowedUnits.indexOf(unit) >= 0 && allowedVerbs.indexOf(verb) >= 0) {
+        return polkit.Result.YES;
+    }
+    return undefined;
+});

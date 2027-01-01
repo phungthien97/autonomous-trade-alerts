@@ -92,8 +92,8 @@ if [ "$api_ok" -eq 0 ] && [ "$unit_ok" -eq 1 ]; then
       reason="zombie_gateway"
     fi
     echo "$STAMP $reason detected; restarting ibgateway (password-path login)" | tee -a "$LOG"
-    sudo systemctl stop live-worker.timer || true
-    sudo systemctl restart ibgateway.service || true
+    systemctl stop live-worker.timer || true
+    systemctl restart ibgateway.service || true
     date +%s >"$RESTART_STAMP"
     echo 0 >"$RESTART_RESULT"
     restarted=1
@@ -108,7 +108,7 @@ if [ "$api_ok" -eq 0 ] && [ "$unit_ok" -eq 1 ]; then
         api_ok=1
         echo 1 >"$RESTART_RESULT"
         if [ ! -f "$WORKER_PAUSE_FILE" ]; then
-          sudo systemctl start live-worker.timer || true
+          systemctl start live-worker.timer || true
         else
           echo "$STAMP worker pause file present; not starting live-worker.timer after gateway restart" | tee -a "$LOG"
         fi
@@ -144,19 +144,19 @@ fi
 # Pause worker when Gateway is unhealthy; resume when healthy again.
 # Covers recovery outside this run (IB Key approve, later AutoRestart, manual fix).
 if [ -f "$WORKER_PAUSE_FILE" ] && systemctl is-active --quiet live-worker.timer 2>/dev/null; then
-  sudo systemctl stop live-worker.timer || true
+  systemctl stop live-worker.timer || true
   echo "$STAMP stopped live-worker.timer (explicit worker pause file present)" | tee -a "$LOG"
 fi
 if [ "$status" != "OK" ]; then
   if systemctl is-active --quiet live-worker.timer 2>/dev/null; then
-    sudo systemctl stop live-worker.timer || true
+    systemctl stop live-worker.timer || true
     echo "$STAMP stopped live-worker.timer (status=$status api_ok=$api_ok bad_login=$bad_login)" | tee -a "$LOG"
   fi
 elif ! systemctl is-active --quiet live-worker.timer 2>/dev/null; then
   if [ -f "$WORKER_PAUSE_FILE" ]; then
     echo "$STAMP worker pause file present; not starting live-worker.timer" | tee -a "$LOG"
   else
-    sudo systemctl start live-worker.timer || true
+    systemctl start live-worker.timer || true
     echo "$STAMP started live-worker.timer (gateway healthy)" | tee -a "$LOG"
   fi
 fi
@@ -202,9 +202,9 @@ elif status != "OK" and bad_login:
     body += (
         "Update credentials, then restart Gateway:\n"
         + "  ~/set_ib_paper_login.sh\n"
-        + "  sudo systemctl restart ibgateway.service\n"
+        + "  systemctl restart ibgateway.service\n"
         + "  ss -ltn | grep 4002\n"
-        + "  sudo systemctl start live-worker.timer\n"
+        + "  systemctl start live-worker.timer\n"
     )
     print("bad_login_email_sent" if notify_live_event("disconnect", body) else "bad_login_email_skipped")
 elif twofa:
@@ -218,7 +218,7 @@ elif status != "OK":
     body = line + "\n\nGateway API unhealthy.\n"
     if restarted:
         body += "Attempted automatic ibgateway restart (password-path login).\n"
-    body += "If still down: sudo systemctl restart ibgateway.service\n"
+    body += "If still down: systemctl restart ibgateway.service\n"
     print("email_sent" if notify_live_event("disconnect", body) else "email_skipped")
 elif status == "OK" and not twofa and not bad_login:
     # Quiet OK checks — no daily spam; log line already written.

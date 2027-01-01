@@ -100,7 +100,7 @@ def report_service_timeout(
         "Inspect the unit journal before assuming broker or picker state. Later timer activations "
         "should resume automatically after the timeout kill.\n\n"
         f"Evidence log: {log_path}\n"
-        f"Suggested check: sudo journalctl -u {unit} -n 160 --no-pager"
+        f"Suggested check: journalctl -u {unit} -n 160 --no-pager"
     )
     email_error = None
     try:

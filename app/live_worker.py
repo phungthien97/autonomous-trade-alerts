@@ -2850,7 +2850,7 @@ def main(argv: list[str] | None = None) -> int:
                         "",
                         "If AutoRestart failed",
                         "  1. Update paper login: ~/set_ib_paper_login.sh",
-                        "  2. Restart gateway: sudo systemctl restart ibgateway.service",
+                        "  2. Restart gateway: systemctl restart ibgateway.service",
                     ]
                 ),
                 config.alerts,

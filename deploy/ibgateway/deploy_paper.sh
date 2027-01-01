@@ -10,6 +10,34 @@ ENV_FILE=/etc/autonomous-trade-alerts/paper.env
 PIP_VERSION=26.2.1
 REF=${1:-origin/main}
 
+SYSTEMD_UNITS=(
+  xvfb.service
+  ibgateway.service
+  ibgateway-api-firewall.service
+  gateway-health.service
+  gateway-health.timer
+  live-worker.service
+  live-worker.timer
+  picker-rank.service
+  picker-rank.timer
+  picker-summary.service
+  picker-summary.timer
+  picker-artifact-retention.service
+  picker-artifact-retention.timer
+  streamlit-dashboard.service
+)
+ENABLED_UNITS=(
+  xvfb.service
+  ibgateway.service
+  ibgateway-api-firewall.service
+  streamlit-dashboard.service
+  gateway-health.timer
+  live-worker.timer
+  picker-rank.timer
+  picker-summary.timer
+  picker-artifact-retention.timer
+)
+
 log() { printf '[deploy] %s\n' "$*"; }
 fail() { printf '[deploy] ERROR: %s\n' "$*" >&2; exit 1; }
 
@@ -100,6 +128,58 @@ require_clean_checkout() {
   fi
 }
 
+artifact_problems=()
+
+check_root_file() {
+  local src=$1 dst=$2 wanted_meta=$3 label=$4
+  if [ ! -f "$dst" ]; then
+    artifact_problems+=("$label is missing at $dst")
+    return
+  fi
+  if ! cmp -s "$src" "$dst"; then
+    artifact_problems+=("$label content differs at $dst")
+  fi
+  local meta
+  meta=$(stat -c '%a:%U:%G' "$dst" 2>/dev/null || printf 'unknown')
+  if [ "$meta" != "$wanted_meta" ]; then
+    artifact_problems+=("$label has mode/owner $meta at $dst; expected $wanted_meta")
+  fi
+}
+
+require_unprivileged_host_artifacts() {
+  artifact_problems=()
+  local unit src dst
+  for unit in "${SYSTEMD_UNITS[@]}"; do
+    src="$APP_ROOT/deploy/ibgateway/$unit"
+    dst="/etc/systemd/system/$unit"
+    if ! systemd-analyze verify "$src" >/dev/null 2>&1; then
+      artifact_problems+=("source unit $unit fails systemd-analyze verify")
+    fi
+    check_root_file "$src" "$dst" '644:root:root' "systemd unit $unit"
+  done
+  check_root_file \
+    "$APP_ROOT/deploy/ibgateway/ibgateway-api-firewall.sh" \
+    /usr/local/sbin/ibgateway-api-firewall \
+    '755:root:root' \
+    'Gateway API firewall helper'
+  check_root_file \
+    "$APP_ROOT/deploy/ibgateway/51-autonomous-trade-alerts.rules" \
+    /etc/polkit-1/rules.d/51-autonomous-trade-alerts.rules \
+    '644:root:root' \
+    'scoped polkit service-control rule'
+
+  if ((${#artifact_problems[@]})); then
+    printf '%s\n' "${artifact_problems[@]}" >&2
+    fail "host-level artifacts differ. Routine deployment is intentionally unprivileged; review and apply the host-level change as a root administrator, then rerun deployment"
+  fi
+
+  local enabled
+  for enabled in "${ENABLED_UNITS[@]}"; do
+    systemctl is-enabled --quiet "$enabled" 2>/dev/null || \
+      fail "$enabled is not enabled; enabling unit files is a host-level operation outside unprivileged deployment"
+  done
+}
+
 require_source_free_of_runtime
 
 if [ "${DEPLOY_PHASE:-pre}" = "post" ]; then
@@ -124,7 +204,7 @@ else
   acquire_maintenance_lock
 
   log "stopping app timers (Gateway and Xvfb stay running)"
-  sudo systemctl stop \
+  systemctl stop \
     live-worker.timer picker-rank.timer picker-summary.timer picker-artifact-retention.timer gateway-health.timer \
     2>/dev/null || true
 
@@ -133,7 +213,7 @@ else
   fi
 
   log "stopping app services after worker became idle"
-  sudo systemctl stop \
+  systemctl stop \
     picker-rank.service picker-summary.service picker-artifact-retention.service streamlit-dashboard.service \
     2>/dev/null || true
 
@@ -163,9 +243,9 @@ if sys.version_info[:2] != (3, 12):
 PY
 
 if [ ! -d "$VENV_ROOT" ]; then
-  log "creating virtualenv parent $VENV_ROOT"
-  sudo install -d -o ubuntu -g ubuntu -m 0755 "$VENV_ROOT"
+  fail "missing virtualenv parent $VENV_ROOT; creating root-level directories is a host bootstrap operation"
 fi
+[ -w "$VENV_ROOT" ] || fail "virtualenv parent $VENV_ROOT is not writable by the ubuntu deploy user"
 if [ ! -x "$VENV_ROOT/bin/python" ]; then
   log "creating Python virtualenv"
   "$PYTHON_BIN" -m venv "$VENV_ROOT"
@@ -176,37 +256,15 @@ log "installing locked Python dependencies"
 "$VENV_ROOT/bin/python" -m pip install --disable-pip-version-check --no-cache-dir -r "$APP_ROOT/requirements.lock"
 "$VENV_ROOT/bin/python" -m pip check >/dev/null
 
-log "installing systemd units and Gateway helper scripts"
-units=(
-  xvfb.service
-  ibgateway.service
-  ibgateway-api-firewall.service
-  gateway-health.service
-  gateway-health.timer
-  live-worker.service
-  live-worker.timer
-  picker-rank.service
-  picker-rank.timer
-  picker-summary.service
-  picker-summary.timer
-  picker-artifact-retention.service
-  picker-artifact-retention.timer
-  streamlit-dashboard.service
-)
-for unit in "${units[@]}"; do
-  sudo install -m 0644 "$APP_ROOT/deploy/ibgateway/$unit" "/etc/systemd/system/$unit"
-  systemd-analyze verify "/etc/systemd/system/$unit" >/dev/null
-done
-sudo install -o ubuntu -g ubuntu -m 0755 \
-  "$APP_ROOT/deploy/ibgateway/gateway-health.sh" \
-  /home/ubuntu/ibc/gateway-health.sh
-sudo install -m 0755 \
-  "$APP_ROOT/deploy/ibgateway/ibgateway-api-firewall.sh" \
-  /usr/local/sbin/ibgateway-api-firewall
-sudo systemctl daemon-reload
-sudo systemctl enable \
-  xvfb.service ibgateway.service ibgateway-api-firewall.service streamlit-dashboard.service \
-  gateway-health.timer live-worker.timer picker-rank.timer picker-summary.timer picker-artifact-retention.timer >/dev/null
+log "checking host-level systemd, firewall, and polkit artifacts"
+require_unprivileged_host_artifacts
+
+log "installing ubuntu-owned Gateway health helper"
+if ! cmp -s "$APP_ROOT/deploy/ibgateway/gateway-health.sh" /home/ubuntu/ibc/gateway-health.sh; then
+  install -m 0755 \
+    "$APP_ROOT/deploy/ibgateway/gateway-health.sh" \
+    /home/ubuntu/ibc/gateway-health.sh
+fi
 
 log "checking LF line endings in deployment shell/unit files"
 if grep -q $'\r' "$APP_ROOT"/deploy/ibgateway/*.sh "$APP_ROOT"/deploy/ibgateway/*.service "$APP_ROOT"/deploy/ibgateway/*.timer; then
@@ -221,8 +279,8 @@ export BOT_STATE_ROOT=$STATE_ROOT
 "$VENV_ROOT/bin/python" scripts/check_live_imports.py >/dev/null
 
 log "starting dashboard and timers"
-sudo systemctl start streamlit-dashboard.service
-sudo systemctl start live-worker.timer picker-rank.timer picker-summary.timer picker-artifact-retention.timer gateway-health.timer
+systemctl start streamlit-dashboard.service
+systemctl start live-worker.timer picker-rank.timer picker-summary.timer picker-artifact-retention.timer gateway-health.timer
 
 log "validating services"
 systemctl is-active --quiet xvfb.service || fail "xvfb.service is not active"

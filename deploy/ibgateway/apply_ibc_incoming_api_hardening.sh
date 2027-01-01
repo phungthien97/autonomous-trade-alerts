@@ -100,7 +100,7 @@ restore_worker_state() {
     rm -f "$PAUSE_FILE"
   fi
   if [[ "$worker_was_active" -eq 1 && "$preexisting_pause" -eq 0 ]]; then
-    sudo systemctl start live-worker.timer || true
+    systemctl start live-worker.timer || true
   fi
 }
 
@@ -157,7 +157,7 @@ if [[ "$preexisting_pause" -eq 0 ]]; then
   printf '{"reason":"ibc incoming api hardening","created_at_utc":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$PAUSE_FILE"
   created_pause=1
 fi
-sudo systemctl stop live-worker.timer 2>/dev/null || true
+systemctl stop live-worker.timer 2>/dev/null || true
 
 if ! wait_for_worker_idle; then
   echo "Refusing maintenance while the worker may still have in-flight broker activity; no configuration or runtime changes were made." >&2
@@ -187,7 +187,7 @@ if ! run_python --execute --require-hardened; then
 fi
 
 echo "Restarting ibgateway.service for the approved maintenance window..."
-if ! sudo systemctl restart ibgateway.service; then
+if ! systemctl restart ibgateway.service; then
   echo "Gateway restart command failed; worker remains paused for inspection." >&2
   echo "Backup before mutation: $CONFIG_BACKUP_DIR" >&2
   exit 1
@@ -227,7 +227,7 @@ if [[ "$verified" -eq 1 ]]; then
     rm -f "$PAUSE_FILE"
   fi
   if [[ "$worker_was_active" -eq 1 && "$preexisting_pause" -eq 0 ]]; then
-    sudo systemctl start live-worker.timer
+    systemctl start live-worker.timer
   fi
   echo "IBC_INCOMING_API_HARDENING_OK"
   exit 0

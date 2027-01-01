@@ -121,3 +121,67 @@ def test_ibc_incoming_api_hardening_is_reject_and_requires_confirmation() -> Non
     status = (DEPLOY / "status.sh").read_text(encoding="utf-8")
     assert "IBC dialog action:" in status
     assert "Gateway TrustedIPs:" in status
+
+
+def test_scoped_polkit_service_control_is_exact() -> None:
+    rule = (DEPLOY / "51-autonomous-trade-alerts.rules").read_text(encoding="utf-8")
+    assert 'action.id != "org.freedesktop.systemd1.manage-units"' in rule
+    assert 'subject.user != "ubuntu"' in rule
+    for unit in (
+        "ibgateway.service",
+        "streamlit-dashboard.service",
+        "picker-rank.service",
+        "picker-summary.service",
+        "picker-artifact-retention.service",
+        "gateway-health.timer",
+        "live-worker.timer",
+        "picker-rank.timer",
+        "picker-summary.timer",
+        "picker-artifact-retention.timer",
+    ):
+        assert f'"{unit}"' in rule
+    assert 'var allowedVerbs = ["start", "stop", "restart"]' in rule
+    assert "manage-unit-files" not in rule
+    assert "reload-daemon" not in rule
+    assert "set-property" not in rule
+    assert "xvfb.service" not in rule
+    assert "ibgateway-api-firewall.service" not in rule
+    assert "live-worker.service" not in rule
+
+
+def test_recurring_service_control_paths_do_not_use_sudo() -> None:
+    for name in (
+        "deploy_paper.sh",
+        "gateway-health.sh",
+        "apply_ibc_incoming_api_hardening.sh",
+    ):
+        text = (DEPLOY / name).read_text(encoding="utf-8")
+        assert "sudo" not in text, name
+    reset = (ROOT / "app" / "live" / "paper_reset.py").read_text(encoding="utf-8")
+    assert '"sudo"' not in reset
+    assert 'cmd = ["systemctl", *args]' in reset
+
+
+def test_unprivileged_deployment_validates_host_artifacts_without_changing_them() -> None:
+    deploy = (DEPLOY / "deploy_paper.sh").read_text(encoding="utf-8")
+    assert "require_unprivileged_host_artifacts" in deploy
+    assert "/etc/polkit-1/rules.d/51-autonomous-trade-alerts.rules" in deploy
+    assert "/usr/local/sbin/ibgateway-api-firewall" in deploy
+    assert "systemd-analyze verify" in deploy
+    assert "systemctl is-enabled --quiet" in deploy
+    assert "systemctl daemon-reload" not in deploy
+    assert "systemctl enable" not in deploy
+    assert "sudo install" not in deploy
+    assert "install -m 0644" not in deploy
+
+
+def test_sudo_reduction_transition_is_confirmed_exact_and_fail_closed() -> None:
+    script = (DEPLOY / "install_sudo_reduction.sh").read_text(encoding="utf-8")
+    assert "CONFIRM_SUDO_REDUCTION" in script
+    assert "visudo -cf" in script
+    assert "picker-summary.timer" in script
+    assert "systemctl daemon-reload" in script
+    assert "refusing sudo reduction" in script
+    assert r"ubuntu[[:space:]]+ALL=\(ALL\)[[:space:]]+NOPASSWD" in script
+    assert "systemctl enable" not in script
+    assert "manage-unit-files" not in script
