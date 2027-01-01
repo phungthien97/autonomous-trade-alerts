@@ -14,8 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from app.atomic import write_json_atomic
-from app.live.config import LiveConfig, load_live_config, save_live_config
+from app.live.config import LiveConfig, load_live_config, update_live_config
+from app.live.control_plane import update_json_object
 from app.live.queue import PendingIntentStore
 from app.live.session import is_us_equity_rth, next_rth_open
 from app.paths import LivePaths
@@ -102,15 +102,25 @@ def apply_state_reset(
     from app.live.config import SymbolParams
 
     config.assets = [by_sym.get(s) or SymbolParams(symbol=s) for s in config.symbols]
-    save_live_config(paths.config_path, config)
+    desired_symbols = list(config.symbols)
+    desired_assets = list(config.assets)
 
-    raw: dict[str, Any] = {}
-    if paths.state_path.is_file():
-        raw = json.loads(paths.state_path.read_text(encoding="utf-8"))
-    assets = build_flat_assets(config.symbols, sleeve_cash, existing=raw.get("assets") or {})
-    raw["assets"] = assets
-    raw["cash_usd"] = float(total_cash)
-    write_json_atomic(paths.state_path, raw, backup=True)
+    def mutate_config(current):
+        current.symbols = list(desired_symbols)
+        current.total_cash = float(total_cash)
+        current.use_account_cash = bool(use_account_cash)
+        if trading_budget_usd is not None:
+            current.trading_budget_usd = float(trading_budget_usd)
+        current.assets = list(desired_assets)
+
+    config = update_live_config(paths.config_path, mutate_config)
+
+    def mutate_state(raw: dict[str, Any]) -> None:
+        assets = build_flat_assets(config.symbols, sleeve_cash, existing=raw.get("assets") or {})
+        raw["assets"] = assets
+        raw["cash_usd"] = float(total_cash)
+
+    update_json_object(paths.state_path, mutate_state, default={})
 
     PendingIntentStore(paths.queue_path).clear()
     return config

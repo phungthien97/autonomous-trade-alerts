@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Callable, TypeVar
 
 from app.atomic import write_json_atomic
+from app.live.control_plane import control_plane_lock
 from app.live.modes import TradingMode, parse_mode
 
 # Bootstrap only: empty until picker apply (or last active_selection).
@@ -131,6 +133,25 @@ def save_live_config(path: Path, config: LiveConfig | None = None) -> None:
         "alerts": dict(cfg.alerts),
     }
     write_json_atomic(path, payload, backup=True)
+
+
+T = TypeVar("T")
+
+
+def update_live_config(path: Path, update: Callable[[LiveConfig], T]) -> LiveConfig | T:
+    """Load, mutate, validate, and durably write config under the account lock.
+
+    Unlike whole-object callers that save a previously loaded ``LiveConfig``,
+    this helper rereads the current file inside the lock. Operator edits made
+    while a worker cycle is running are therefore not overwritten merely
+    because the worker needs to patch one worker-owned field.
+    """
+    path = Path(path)
+    with control_plane_lock(path):
+        config = load_live_config(path) if path.exists() else LiveConfig()
+        result = update(config)
+        save_live_config(path, config)
+    return config if result is None else result
 
 
 def load_live_config(path: Path) -> LiveConfig:

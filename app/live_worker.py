@@ -28,7 +28,7 @@ from app.live.config import (
     bootstrap_live_state,
     explicit_trading_budget_required,
     load_live_config,
-    save_live_config,
+    update_live_config,
     trading_budget_or_total_cash,
 )
 from app.live.capital_plan import DEFERRED, PARTIAL, PENDING, load_capital_plan
@@ -36,7 +36,7 @@ from app.live.capital_plan_audit import (
     append_capital_plan_result_transition,
     capital_plan_summary,
 )
-from app.live.control import execute_scheduled_allocation, preview_allocation_gate
+from app.live.control import execute_scheduled_allocation, preview_allocation_gate, reconcile_trading_enablement
 from app.live.order_counters import (
     orders_today_for_symbol,
     record_order_submission,
@@ -56,6 +56,7 @@ from app.live.reconcile import (
     unexplained_position_changes,
 )
 from app.live.session import is_us_equity_rth
+from app.live.state_merge import merge_and_write_worker_state
 from app.paths import ROOT, LivePaths, PickerPaths
 from app.picker.active import (
     ROTATION_IDLE,
@@ -360,6 +361,10 @@ def run_live_once(
     validate_critical_json_files(paths)
     audit.prune()
     config = load_live_config(paths.config_path)
+    control_enabled, control_diverged = reconcile_trading_enablement(paths)
+    if control_diverged:
+        print("config/risk trading enablement diverged; forcing both disabled", file=sys.stderr)
+    config.trading_enabled = control_enabled
     previous_symbols = list(config.symbols)
     previous_settings = {
         row.symbol: {"buy": row.buy_rise_pct, "sell": row.sell_drop_pct}
@@ -488,6 +493,7 @@ def run_live_once(
     price_meta_by_symbol = price_meta_by_symbol or {}
 
     raw = _load_state(paths.state_path)
+    base_raw = copy.deepcopy(raw)
     # Reset daily order counters on Eastern calendar day change.
     reset_order_counters_if_new_day(raw, now_utc)
     assets = raw.setdefault("assets", {})
@@ -1532,7 +1538,31 @@ def run_live_once(
         has_fill = False
         exec_status = None
         orders_for_sym = _orders_today_for_symbol(raw, symbol)
-        order_cap = _daily_order_cap(config)
+        # Operator controls can change while this cycle is calculating prices
+        # or waiting on broker calls. Re-read the atomic control files at the
+        # last order-capable point so disable/cap edits take effect before a
+        # new order hits the wire. Corrupt/unreadable controls fail the cycle
+        # closed through the normal worker error path rather than trading on
+        # stale in-memory permission.
+        fresh_config = load_live_config(paths.config_path)
+        fresh_trading_enabled = bool(fresh_config.trading_enabled) and bool(risk.trading_enabled)
+        order_cap = _daily_order_cap(fresh_config)
+        if intent is not None and not fresh_trading_enabled:
+            exec_status = "skipped"
+            plan_why = "trading disabled"
+            actions.append(f"{symbol}:trading_disabled")
+            audit.append(
+                "control_gate_blocked_order",
+                {
+                    "symbol": symbol,
+                    "side": intent.side,
+                    "quantity": float(intent.quantity),
+                    "decision": "Order blocked because trading was disabled during the worker cycle",
+                },
+                actor="worker",
+                cause="control_plane_gate",
+            )
+            intent = None
         required_rebalance_sell = bool(
             intent is not None and intent.side == "SELL" and required_sell_qty > 1e-9
         )
@@ -2081,7 +2111,10 @@ def run_live_once(
         equity = float(getattr(end_snapshot, "equity_usd", 0.0) or 0.0)
         if equity > 0:
             config.total_cash = equity  # account NAV mirror, not buy ceiling
-            save_live_config(paths.config_path, config)
+            update_live_config(
+                paths.config_path,
+                lambda current: setattr(current, "total_cash", equity),
+            )
         unused_usd = (
             unused_budget(float(config.trading_budget_usd), end_invested)
             if config.trading_budget_usd is not None
@@ -2280,7 +2313,24 @@ def run_live_once(
     except Exception as exc:  # noqa: BLE001 - measurement must not block trading safety paths
         raw["baseline_value_error"] = str(exc)
 
-    _save_state(paths.state_path, raw)
+    final_config = load_live_config(paths.config_path)
+    final_trading_enabled = bool(final_config.trading_enabled) and bool(risk.trading_enabled)
+    raw, state_merge_conflicts = merge_and_write_worker_state(
+        paths,
+        base=base_raw,
+        worker=raw,
+    )
+    if state_merge_conflicts:
+        audit.append(
+            "control_plane_write_conflict",
+            {
+                "conflict_count": len(state_merge_conflicts),
+                "conflicts": state_merge_conflicts,
+                "decision": "Concurrent worker/operator state changes were merged; true leaf conflicts were resolved explicitly.",
+            },
+            actor="worker",
+            cause="control_plane_merge",
+        )
     if equity_for_nav > 0:
         upsert_account_nav(paths.account_nav_path, equity=equity_for_nav, at=now_utc)
     if active_dirty and active is not None:
@@ -2312,7 +2362,7 @@ def run_live_once(
         "fx_rates": raw.get("fx_rates"),
         "fx_rate_at_utc": raw.get("fx_rate_at_utc"),
         "currency_field_semantics": raw.get("currency_field_semantics"),
-        "trading_enabled": risk.trading_enabled,
+        "trading_enabled": final_trading_enabled,
         "use_account_cash": config.use_account_cash,
         "book_equity": config.total_cash if config.use_account_cash else None,
         "gross_position_value_usd": raw.get("gross_position_value_usd"),
@@ -2610,10 +2660,10 @@ def main(argv: list[str] | None = None) -> int:
         config = load_live_config(paths.config_path)
     except (StateIntegrityError, OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError, KeyError) as exc:
         return _fail_closed_integrity(paths, exc, mode_value=mode.value)
-    config.mode = mode
-    from app.live.config import save_live_config
-
-    save_live_config(paths.config_path, config)
+    config = update_live_config(
+        paths.config_path,
+        lambda current: setattr(current, "mode", mode),
+    )
     if explicit_trading_budget_required(config) and config.trading_budget_usd is None:
         message = "missing explicit trading_budget_usd; refusing broker-order worker startup"
         print(message, file=sys.stderr)

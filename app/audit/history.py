@@ -97,6 +97,10 @@ _CAUSE_LABELS = {
     "outside_rth_queue": "Outside-hours order queue",
     "stale_outside_rth_queue": "Stale outside-hours queue entry expired",
     "queue_drop": "Queued order dropped",
+    "control_plane_gate": "Control-plane trading gate",
+    "control_plane_merge": "Control-plane state merge",
+    "control_plane_reconciliation": "Control-plane divergence reconciliation",
+    "corrupt_control_plane_file": "Corrupt control-plane file",
 }
 
 

@@ -57,6 +57,82 @@ def _write_bytes_atomic(path: Path, payload: bytes) -> None:
         raise
 
 
+class FileLock:
+    """Small cross-process advisory lock used for control-plane transactions.
+
+    The lock file is never deleted; it is coordination metadata rather than
+    state. POSIX uses ``flock`` and Windows uses byte-range locking so the
+    same implementation can be exercised locally and on the Linux VPS.
+    """
+
+    def __init__(self, path: Path, *, timeout_seconds: float = 10.0) -> None:
+        self.path = Path(path)
+        self.timeout_seconds = float(timeout_seconds)
+        self._handle = None
+
+    def acquire(self) -> "FileLock":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        handle = self.path.open("a+b")
+        deadline = time.monotonic() + max(0.0, self.timeout_seconds)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    handle.write(b"\0")
+                    handle.flush()
+                while True:
+                    try:
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"timed out acquiring lock: {self.path}")
+                        time.sleep(0.02)
+            else:
+                import fcntl
+
+                while True:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except (BlockingIOError, OSError):
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"timed out acquiring lock: {self.path}")
+                        time.sleep(0.02)
+        except Exception:
+            handle.close()
+            raise
+        self._handle = handle
+        return self
+
+    def release(self) -> None:
+        handle = self._handle
+        self._handle = None
+        if handle is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+    def __enter__(self) -> "FileLock":
+        return self.acquire()
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        self.release()
+
+
 def write_bytes_atomic(path: Path, payload: bytes) -> None:
     """Durably replace a binary file without exposing partial contents."""
     _write_bytes_atomic(path, bytes(payload))

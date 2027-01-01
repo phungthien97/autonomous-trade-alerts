@@ -8,10 +8,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-from app.atomic import write_json_atomic, write_text_atomic
+from app.atomic import write_text_atomic
 from app.audit.log import AuditLog
 from app.live.baseline_validation import write_baseline_metadata
-from app.live.config import load_live_config, save_live_config
+from app.live.config import update_live_config
+from app.live.control_plane import update_json_object
 from app.live.paper_reset import build_flat_assets
 from app.live.queue import PendingIntentStore
 from app.paths import LivePaths
@@ -92,11 +93,12 @@ def write_clean_baseline_state(
     if capital <= 0:
         raise ValueError("baseline capital must be positive")
 
-    config = load_live_config(paths.config_path)
-    config.total_cash = capital
-    config.trading_budget_usd = capital
-    config.use_account_cash = True
-    save_live_config(paths.config_path, config)
+    def mutate_config(config):
+        config.total_cash = capital
+        config.trading_budget_usd = capital
+        config.use_account_cash = True
+
+    config = update_live_config(paths.config_path, mutate_config)
 
     each = capital / len(ordered)
     assets = build_flat_assets(ordered, {symbol: each for symbol in ordered}, existing={})
@@ -111,7 +113,11 @@ def write_clean_baseline_state(
             "archive_dir": str(archive_dir),
         },
     }
-    write_json_atomic(paths.state_path, state, backup=True)
+    def replace_state(raw: dict[str, Any]) -> None:
+        raw.clear()
+        raw.update(state)
+
+    update_json_object(paths.state_path, replace_state, default={})
     PendingIntentStore(paths.queue_path).clear()
 
     paths.audit_dir.mkdir(parents=True, exist_ok=True)

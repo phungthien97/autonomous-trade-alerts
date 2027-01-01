@@ -20,7 +20,8 @@ from app.audit.log import AuditLog
 from app.broker.base import order_fill_timestamp
 from app.audit.fills import record_broker_order
 from app.fees import default_ibkr_us_stock_schedule, estimate_equity_order_fees
-from app.live.config import load_live_config, save_live_config
+from app.live.config import load_live_config, save_live_config, update_live_config
+from app.live.control_plane import control_plane_lock, update_json_object
 from app.live.allocation_targets import (
     TargetGenerationError,
     allocation_price_policy,
@@ -216,10 +217,14 @@ def set_daily_order_cap(paths: LivePaths | None = None, cap: int = 5) -> int:
         )
     if not chosen.config_path.exists():
         raise FileNotFoundError(f"missing live config: {chosen.config_path}")
-    config = load_live_config(chosen.config_path)
-    previous = int(config.daily_order_cap)
-    config.daily_order_cap = value
-    save_live_config(chosen.config_path, config)
+    previous = 0
+
+    def mutate_cap(config):
+        nonlocal previous
+        previous = int(config.daily_order_cap)
+        config.daily_order_cap = value
+
+    update_live_config(chosen.config_path, mutate_cap)
     if previous != value:
         AuditLog(chosen.audit_log_path).append(
             "setting_change",
@@ -251,10 +256,21 @@ def set_trading_budget_usd(
         raise ValueError(f"trading_budget_usd must be between 0 and {TRADING_BUDGET_USD_MAX:,.0f}")
     if not chosen.config_path.exists():
         raise FileNotFoundError(f"missing live config: {chosen.config_path}")
-    config = load_live_config(chosen.config_path)
-    previous = config.trading_budget_usd
-    config.trading_budget_usd = value
-    save_live_config(chosen.config_path, config)
+    previous = None
+    with control_plane_lock(chosen.config_path):
+        config = load_live_config(chosen.config_path)
+        previous = config.trading_budget_usd
+        config.trading_budget_usd = value
+        save_live_config(chosen.config_path, config)
+        # Echo onto dashboard state inside the same transaction. If a worker
+        # supplied its in-memory state, update that object for the current
+        # cycle but do not publish the whole stale object over newer disk state.
+        if state is not None:
+            state["trading_budget_usd"] = value
+        if chosen.state_path.exists():
+            disk_state = _state_for_update(chosen)
+            disk_state["trading_budget_usd"] = value
+            _write_state(chosen, disk_state)
     if previous is None or float(previous) != value:
         if audit_cause == "manual_budget_edit":
             reason = "User changed the account budget."
@@ -281,11 +297,6 @@ def set_trading_budget_usd(
             cause=audit_cause,
             initiated_by=audit_initiated_by,
         )
-    # Echo onto state for dashboard without waiting for a worker cycle.
-    if state is not None or chosen.state_path.exists():
-        raw = _state_for_update(chosen, state)
-        raw["trading_budget_usd"] = value
-        _write_state(chosen, raw)
     return value
 
 
@@ -335,25 +346,31 @@ def approve_allocation_target_drift(paths: LivePaths | None = None) -> dict[str,
     execution becomes blocked again and needs a fresh approval.
     """
     chosen = _paths(paths)
-    raw = _state_for_update(chosen)
-    target_set = raw.get("allocation_target_set")
-    if not isinstance(target_set, dict):
-        raise ValueError("no allocation target set exists")
-    evaluation = target_set.get("latest_budget_drift")
-    if not isinstance(evaluation, dict) or not evaluation.get("over_budget"):
-        raise ValueError("allocation target set is not currently over budget")
-    approved_cost = float(evaluation.get("estimated_cost_usd") or 0.0)
-    approval = {
-        "approved_at_utc": datetime.now(timezone.utc).isoformat(),
-        "approved_estimated_cost_usd": approved_cost,
-        "budget_usd": float(target_set.get("budget_usd") or 0.0),
-        "difference_usd": float(evaluation.get("difference_usd") or 0.0),
-        "approval_scope": "current_estimated_cost_only",
-    }
-    target_set["budget_drift_approval"] = approval
-    target_set["drift_status"] = "approved_over_budget"
-    raw["allocation_target_set"] = target_set
-    _write_state(chosen, raw)
+    approval: dict[str, Any] = {}
+    target_set: dict[str, Any] = {}
+
+    def mutate_approval(raw: dict[str, Any]) -> None:
+        nonlocal approval, target_set
+        current_target = raw.get("allocation_target_set")
+        if not isinstance(current_target, dict):
+            raise ValueError("no allocation target set exists")
+        evaluation = current_target.get("latest_budget_drift")
+        if not isinstance(evaluation, dict) or not evaluation.get("over_budget"):
+            raise ValueError("allocation target set is not currently over budget")
+        approved_cost = float(evaluation.get("estimated_cost_usd") or 0.0)
+        approval = {
+            "approved_at_utc": datetime.now(timezone.utc).isoformat(),
+            "approved_estimated_cost_usd": approved_cost,
+            "budget_usd": float(current_target.get("budget_usd") or 0.0),
+            "difference_usd": float(evaluation.get("difference_usd") or 0.0),
+            "approval_scope": "current_estimated_cost_only",
+        }
+        current_target["budget_drift_approval"] = approval
+        current_target["drift_status"] = "approved_over_budget"
+        raw["allocation_target_set"] = current_target
+        target_set = current_target
+
+    update_json_object(chosen.state_path, mutate_approval, default={"assets": {}})
     AuditLog(chosen.audit_log_path).append(
         "allocation_target_drift_approved",
         {
@@ -361,7 +378,7 @@ def approve_allocation_target_drift(paths: LivePaths | None = None) -> dict[str,
             **approval,
             "reason": (
                 "User approved current over-budget fixed-target estimate: "
-                f"${approved_cost:,.2f} vs ${float(target_set.get('budget_usd') or 0.0):,.2f} budget."
+                f"${float(approval.get('approved_estimated_cost_usd') or 0.0):,.2f} vs ${float(target_set.get('budget_usd') or 0.0):,.2f} budget."
             ),
         },
         actor="user",
@@ -1988,21 +2005,66 @@ def execute_reduce_to_budget(
 def disable_trading(paths: LivePaths | None = None) -> None:
     chosen = _paths(paths)
     chosen.state_dir.mkdir(parents=True, exist_ok=True)
-    RiskController(chosen.risk_path).disable()
-    if chosen.config_path.exists():
-        config = load_live_config(chosen.config_path)
-        config.trading_enabled = False
-        save_live_config(chosen.config_path, config)
+    risk = RiskController(chosen.risk_path)
+    with control_plane_lock(chosen.config_path):
+        _, incident = risk._read()
+        risk._write(False, incident)
+        if chosen.config_path.exists():
+            config = load_live_config(chosen.config_path)
+            config.trading_enabled = False
+            save_live_config(chosen.config_path, config)
 
 
 def enable_trading(paths: LivePaths | None = None) -> None:
     chosen = _paths(paths)
     chosen.state_dir.mkdir(parents=True, exist_ok=True)
-    RiskController(chosen.risk_path).enable()
-    if chosen.config_path.exists():
-        config = load_live_config(chosen.config_path)
-        config.trading_enabled = True
-        save_live_config(chosen.config_path, config)
+    risk = RiskController(chosen.risk_path)
+    with control_plane_lock(chosen.config_path):
+        risk._write(True, None)
+        if chosen.config_path.exists():
+            config = load_live_config(chosen.config_path)
+            config.trading_enabled = True
+            save_live_config(chosen.config_path, config)
+
+
+def reconcile_trading_enablement(paths: LivePaths | None = None) -> tuple[bool, bool]:
+    """Return effective enablement and fail closed if config/risk diverged.
+
+    Legacy state or a crash between the two file writes can leave one control
+    saying enabled and the other disabled. Never resolve that upward: force
+    both sides disabled, audit the divergence, and require an explicit operator
+    re-enable.
+    """
+    chosen = _paths(paths)
+    chosen.state_dir.mkdir(parents=True, exist_ok=True)
+    risk = RiskController(chosen.risk_path)
+    diverged = False
+    with control_plane_lock(chosen.config_path):
+        risk_enabled, incident = risk._read()
+        config_enabled = True
+        config = None
+        if chosen.config_path.exists():
+            config = load_live_config(chosen.config_path)
+            config_enabled = bool(config.trading_enabled)
+        diverged = bool(risk_enabled) != bool(config_enabled)
+        if diverged:
+            risk._write(False, incident)
+            if config is not None:
+                config.trading_enabled = False
+                save_live_config(chosen.config_path, config)
+    if diverged:
+        AuditLog(chosen.audit_log_path).append(
+            "control_plane_divergence",
+            {
+                "decision": "Trading forced disabled because config and risk enablement diverged",
+                "config_trading_enabled": config_enabled,
+                "risk_trading_enabled": bool(risk_enabled),
+            },
+            actor="system",
+            cause="control_plane_reconciliation",
+        )
+        return False, True
+    return bool(risk_enabled) and bool(config_enabled), False
 
 
 def ack_risk(paths: LivePaths | None = None, now: datetime | None = None) -> None:

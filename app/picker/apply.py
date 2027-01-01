@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.atomic import write_json_atomic
 from datetime import datetime, timedelta, timezone
-import json
 
 from app.live.config import load_live_config
+from app.live.control_plane import update_json_object
 from app.paths import LivePaths, PickerPaths
 from app.picker.active import (
     ROTATION_IDLE,
@@ -131,10 +130,11 @@ def apply_pending_selection(
         equal_fallback_total=live_total,
     )
     if change.requires_rebalance:
-        state_path = live_paths.state_path
-        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
-        state["allocation_change_pending"] = True
-        write_json_atomic(state_path, state, backup=True)
+        update_json_object(
+            live_paths.state_path,
+            lambda state: state.__setitem__("allocation_change_pending", True),
+            default={},
+        )
     active_rows: list[ActiveSymbol] = []
     pending_by_symbol = {s.symbol: s for s in pending.symbols}
     for symbol in pending_symbols:
