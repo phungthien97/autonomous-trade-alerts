@@ -228,7 +228,7 @@ works after deployment:
 
 ```bash
 cd /opt/autonomous-trade-alerts
-/opt/autonomous-trade-alerts-venv/bin/python scripts/report_item7_baseline.py \
+/opt/autonomous-trade-alerts-venv/bin/python /opt/autonomous-trade-alerts/scripts/report_item7_baseline.py \
   --state-root /var/lib/autonomous-trade-alerts/paper \
   --account-id DUR235447
 ```
@@ -1074,7 +1074,7 @@ grouping/causality/outage presentation without disrupting the baseline.
   - After deployment, generate the consolidated review report on the VPS with:
 
     ```bash
-    /opt/autonomous-trade-alerts-venv/bin/python scripts/report_item7_baseline.py \
+    /opt/autonomous-trade-alerts-venv/bin/python /opt/autonomous-trade-alerts/scripts/report_item7_baseline.py \
       --state-root /var/lib/autonomous-trade-alerts/paper \
       --account-id DUR235447
     ```

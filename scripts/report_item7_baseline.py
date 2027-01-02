@@ -2,7 +2,7 @@
 
 Intended VPS usage:
 
-    /opt/autonomous-trade-alerts-venv/bin/python scripts/report_item7_baseline.py \
+    /opt/autonomous-trade-alerts-venv/bin/python /opt/autonomous-trade-alerts/scripts/report_item7_baseline.py \
       --state-root /var/lib/autonomous-trade-alerts/paper \
       --account-id DUR235447
 
