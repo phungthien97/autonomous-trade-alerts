@@ -1,3 +1,4 @@
+import hashlib
 import json
 from datetime import date, datetime
 from pathlib import Path
@@ -8,6 +9,7 @@ import pytest
 from app.research.strategy_matrix import StrategyVariant, SymbolBars, load_symbol_settings, resolve_strategy_variants
 from app.research.strategy_study import (
     StudyWindow,
+    load_symbol_bars_snapshot_dir,
     parse_study_window,
     run_strategy_matrix_study,
     summarize_variant_performance,
@@ -176,6 +178,64 @@ def test_write_strategy_study_outputs_writes_window_and_summary_files(tmp_path):
     assert manifest["reports"] == [{"label": "sample", "json": "sample.json", "csv": "sample.csv"}]
     assert json.loads((tmp_path / "variant_summary.json").read_text())[0]["variant"] == "hold"
     assert "variant,window_count" in (tmp_path / "variant_summary.csv").read_text().splitlines()[0]
+    input_path = tmp_path / "inputs" / "sample_AAA.json"
+    input_payload = input_path.read_text()
+    snapshot = json.loads(input_payload)
+    assert snapshot["schema"] == "strategy-study-symbol-bars/v1"
+    assert snapshot["symbol"] == "AAA"
+    assert snapshot["window"]["label"] == "sample"
+    assert snapshot["evaluation_bar_count"] == 5
+    assert snapshot["seed_close_count"] == 20
+    assert len(snapshot["decision_timestamps"]) == 5
+    assert snapshot["closes"] == [100.0] * 5
+    assert snapshot["opens"] is None
+    assert manifest["input_snapshots"] == [{
+        "window": "sample",
+        "symbol": "AAA",
+        "path": "inputs/sample_AAA.json",
+        "sha256": hashlib.sha256(input_payload.encode("utf-8")).hexdigest(),
+        "evaluation_bar_count": 5,
+        "seed_close_count": 20,
+    }]
+
+
+def test_input_snapshots_roundtrip_and_replay_without_loader(tmp_path):
+    window = StudyWindow("sample", date(2027, 1, 4), date(2027, 1, 8))
+
+    def loader(symbol, *, start, end):
+        return _bars_fixture()
+
+    original = run_strategy_matrix_study(
+        windows=[window],
+        symbols=["AAA"],
+        variants=[StrategyVariant("hold", 0.03, 0.05, entry_confirmations=2)],
+        symbol_settings={},
+        budget_usd=1_000,
+        bars_loader=loader,
+    )
+    write_strategy_study_outputs(original, outdir=tmp_path)
+    snapshots = load_symbol_bars_snapshot_dir(tmp_path / "inputs")
+    assert list(snapshots) == [("sample", "AAA")]
+    bars = snapshots[("sample", "AAA")]
+    assert bars.closes == [100.0] * 5
+    assert bars.seed_closes == [100.0] * 20
+    assert len(bars.timestamps) == 5
+
+    def forbidden_loader(symbol, *, start, end):
+        raise AssertionError("snapshot replay must not download")
+
+    replay = run_strategy_matrix_study(
+        windows=[window],
+        symbols=["AAA"],
+        variants=[StrategyVariant("hold", 0.03, 0.05, entry_confirmations=2)],
+        symbol_settings={},
+        budget_usd=1_000,
+        bars_loader=forbidden_loader,
+        input_snapshots_by_key=snapshots,
+    )
+    assert replay["reports"][0]["variants"][0]["portfolio_return"] == pytest.approx(
+        original["reports"][0]["variants"][0]["portfolio_return"]
+    )
 
 
 def test_committed_item7_research_spec_and_settings_are_loadable():

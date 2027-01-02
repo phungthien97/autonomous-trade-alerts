@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import re
 from functools import partial
@@ -59,6 +60,109 @@ def parse_study_window(spec: str) -> StudyWindow:
     if end < start:
         raise ValueError(f"window end precedes start in {spec!r}")
     return StudyWindow(label=label, start=start, end=end)
+
+
+def symbol_bars_snapshot(symbol: str, bars: SymbolBars, *, window: StudyWindow) -> dict[str, Any]:
+    """Return the complete serializable model input for one symbol-window.
+
+    This intentionally snapshots the effective inputs consumed by the matrix,
+    including inferred bar-end decision timestamps and split-adjusted dividend
+    units, rather than pretending that untransformed Yahoo rows are what the
+    simulator consumed.
+    """
+    return {
+        "schema": "strategy-study-symbol-bars/v1",
+        "symbol": str(symbol).upper(),
+        "window": window.as_dict(),
+        "decision_timestamps": [ts.isoformat() for ts in bars.timestamps],
+        "closes": list(bars.closes),
+        "seed_closes": list(bars.seed_closes),
+        "opens": list(bars.opens) if bars.opens is not None else None,
+        "open_timestamps": (
+            [ts.isoformat() for ts in bars.open_timestamps]
+            if bars.open_timestamps is not None else None
+        ),
+        "dividends_by_date": {
+            day.isoformat(): float(amount)
+            for day, amount in sorted(bars.dividends_by_date.items())
+        },
+        "splits_by_date": {
+            day.isoformat(): float(ratio)
+            for day, ratio in sorted(bars.splits_by_date.items())
+        },
+        "corporate_actions_enabled": bool(bars.corporate_actions_enabled),
+        "evaluation_bar_count": len(bars.closes),
+        "seed_close_count": len(bars.seed_closes),
+    }
+
+
+def _input_snapshot_filename(window_label: str, symbol: str) -> str:
+    safe_window = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(window_label))
+    safe_symbol = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(symbol).upper())
+    return f"{safe_window}_{safe_symbol}.json"
+
+
+def load_symbol_bars_snapshot(path: Path) -> tuple[tuple[str, str], SymbolBars]:
+    """Load one ``strategy-study-symbol-bars/v1`` input snapshot."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if data.get("schema") != "strategy-study-symbol-bars/v1":
+        raise ValueError(f"unsupported input snapshot schema in {path}")
+    window = data.get("window") or {}
+    label = str(window.get("label") or "")
+    symbol = str(data.get("symbol") or "").upper()
+    if not label or not symbol:
+        raise ValueError(f"input snapshot missing window label or symbol: {path}")
+    opens = data.get("opens")
+    open_timestamps = data.get("open_timestamps")
+    decision_timestamps = [datetime.fromisoformat(str(ts)) for ts in data.get("decision_timestamps") or []]
+    closes = [float(value) for value in data.get("closes") or []]
+    seed_closes = [float(value) for value in data.get("seed_closes") or []]
+    if len(decision_timestamps) != len(closes):
+        raise ValueError(f"input snapshot timestamp/close length mismatch: {path}")
+    if opens is not None and len(opens) != len(closes):
+        raise ValueError(f"input snapshot open/close length mismatch: {path}")
+    if open_timestamps is not None and len(open_timestamps) != len(closes):
+        raise ValueError(f"input snapshot open-timestamp/close length mismatch: {path}")
+    if data.get("evaluation_bar_count") is not None and int(data["evaluation_bar_count"]) != len(closes):
+        raise ValueError(f"input snapshot evaluation count mismatch: {path}")
+    if data.get("seed_close_count") is not None and int(data["seed_close_count"]) != len(seed_closes):
+        raise ValueError(f"input snapshot seed count mismatch: {path}")
+    bars = SymbolBars(
+        decision_timestamps,
+        closes,
+        seed_closes,
+        dividends_by_date={
+            date.fromisoformat(str(day)): float(amount)
+            for day, amount in (data.get("dividends_by_date") or {}).items()
+        },
+        splits_by_date={
+            date.fromisoformat(str(day)): float(ratio)
+            for day, ratio in (data.get("splits_by_date") or {}).items()
+        },
+        corporate_actions_enabled=bool(data.get("corporate_actions_enabled")),
+        opens=[float(value) for value in opens] if opens is not None else None,
+        open_timestamps=(
+            [datetime.fromisoformat(str(ts)) for ts in open_timestamps]
+            if open_timestamps is not None else None
+        ),
+    )
+    return (label, symbol), bars
+
+
+def load_symbol_bars_snapshot_dir(path: Path) -> dict[tuple[str, str], SymbolBars]:
+    """Load a directory of input snapshots keyed by ``(window label, symbol)``."""
+    directory = Path(path)
+    if not directory.is_dir():
+        raise ValueError(f"input snapshot directory does not exist: {directory}")
+    snapshots: dict[tuple[str, str], SymbolBars] = {}
+    for file_path in sorted(directory.glob("*.json")):
+        key, bars = load_symbol_bars_snapshot(file_path)
+        if key in snapshots:
+            raise ValueError(f"duplicate input snapshot for {key[0]}/{key[1]}")
+        snapshots[key] = bars
+    if not snapshots:
+        raise ValueError(f"no input snapshots found in {directory}")
+    return snapshots
 
 
 def summarize_window_reports(reports: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -200,6 +304,7 @@ def run_strategy_matrix_study(
     include_orders: bool = False,
     fee_schedule: FeeSchedule | None = None,
     bars_loader: Callable[..., SymbolBars] = load_yahoo_symbol_bars,
+    input_snapshots_by_key: Mapping[tuple[str, str], SymbolBars] | None = None,
 ) -> dict[str, Any]:
     """Run the matrix independently for each window and return reports plus summary."""
     if not windows:
@@ -208,11 +313,33 @@ def run_strategy_matrix_study(
     if not ordered_symbols:
         raise ValueError("at least one symbol is required")
     reports: list[dict[str, Any]] = []
+    input_snapshots: list[dict[str, Any]] = []
     for window in windows:
-        bars = {
-            symbol: bars_loader(symbol, start=window.start, end=window.end)
+        if input_snapshots_by_key is not None:
+            missing = [
+                f"{window.label}/{symbol}"
+                for symbol in ordered_symbols
+                if (window.label, symbol) not in input_snapshots_by_key
+            ]
+            if missing:
+                raise ValueError(f"missing input snapshots for: {', '.join(missing)}")
+            bars = {
+                symbol: input_snapshots_by_key[(window.label, symbol)]
+                for symbol in ordered_symbols
+            }
+        else:
+            bars = {
+                symbol: bars_loader(symbol, start=window.start, end=window.end)
+                for symbol in ordered_symbols
+            }
+        input_snapshots.extend(
+            {
+                "window": window.label,
+                "symbol": symbol,
+                "snapshot": symbol_bars_snapshot(symbol, bars[symbol], window=window),
+            }
             for symbol in ordered_symbols
-        }
+        )
         report = run_strategy_matrix(
             bars_by_symbol=bars,
             variants=variants,
@@ -232,6 +359,7 @@ def run_strategy_matrix_study(
         "summary": summary,
         "variant_summary": summarize_variant_performance(summary),
         "reports": reports,
+        "input_snapshots": input_snapshots,
     }
 
 
@@ -255,6 +383,31 @@ def write_strategy_study_outputs(study: Mapping[str, Any], *, outdir: Path) -> N
         writer = csv.DictWriter(handle, fieldnames=variant_fields)
         writer.writeheader()
         writer.writerows(variant_summary)
+    input_manifest: list[dict[str, Any]] = []
+    input_rows = list(study.get("input_snapshots") or [])
+    if input_rows:
+        inputs_dir = outdir / "inputs"
+        inputs_dir.mkdir(parents=True, exist_ok=True)
+        seen_names: set[str] = set()
+        for row in input_rows:
+            window_label = str(row.get("window") or "window")
+            symbol = str(row.get("symbol") or "")
+            filename = _input_snapshot_filename(window_label, symbol)
+            if filename in seen_names:
+                raise ValueError(f"duplicate input snapshot filename: {filename}")
+            seen_names.add(filename)
+            snapshot = row.get("snapshot") or {}
+            payload = json.dumps(snapshot, indent=2) + "\n"
+            path = inputs_dir / filename
+            write_text_atomic(path, payload)
+            input_manifest.append({
+                "window": window_label,
+                "symbol": symbol,
+                "path": f"inputs/{filename}",
+                "sha256": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
+                "evaluation_bar_count": snapshot.get("evaluation_bar_count"),
+                "seed_close_count": snapshot.get("seed_close_count"),
+            })
     manifest = {
         "generated_at_utc": study.get("generated_at_utc"),
         "windows": study.get("windows"),
@@ -269,6 +422,7 @@ def write_strategy_study_outputs(study: Mapping[str, Any], *, outdir: Path) -> N
             }
             for report in study.get("reports") or []
         ],
+        "input_snapshots": input_manifest,
     }
     write_text_atomic(outdir / "manifest.json", json.dumps(manifest, indent=2))
 
@@ -287,6 +441,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sell-slippage-bps", type=float)
     parser.add_argument("--include-orders", action="store_true")
     parser.add_argument("--corporate-actions", action="store_true", help="Model ex-date cash dividends in Yahoo split-adjusted share units")
+    parser.add_argument("--use-input-snapshots", type=Path, help="Replay inputs from a prior study inputs/ directory instead of downloading Yahoo data")
     parser.add_argument("--outdir", type=Path, required=True)
     args = parser.parse_args(argv)
 
@@ -304,6 +459,12 @@ def main(argv: list[str] | None = None) -> int:
         sell_slippage_bps=args.sell_slippage_bps,
     )
     bars_loader = partial(load_yahoo_symbol_bars, include_corporate_actions=args.corporate_actions)
+    input_snapshots = None
+    if args.use_input_snapshots is not None:
+        try:
+            input_snapshots = load_symbol_bars_snapshot_dir(args.use_input_snapshots)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
     study = run_strategy_matrix_study(
         windows=windows,
         symbols=symbols,
@@ -314,6 +475,7 @@ def main(argv: list[str] | None = None) -> int:
         include_orders=args.include_orders,
         fee_schedule=fee_schedule,
         bars_loader=bars_loader,
+        input_snapshots_by_key=input_snapshots,
     )
     study["generated_at_utc"] = datetime.now(ZoneInfo("UTC")).isoformat()
     write_strategy_study_outputs(study, outdir=args.outdir)

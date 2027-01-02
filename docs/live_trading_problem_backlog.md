@@ -1018,10 +1018,16 @@ grouping/causality/outage presentation without disrupting the baseline.
     ```
 
     The runner writes per-window matrix JSON/CSV files, `summary.json`,
-    `summary.csv`, `variant_summary.json`, `variant_summary.csv`, and
-    `manifest.json`. Yahoo downloads are still external data inputs, so exact
-    numerical reproduction depends on Yahoo returning
-    the same historical data.
+    `summary.csv`, `variant_summary.json`, `variant_summary.csv`,
+    `manifest.json`, and `inputs/<window>_<symbol>.json` snapshots. Each input
+    snapshot records the complete effective model input consumed by the
+    simulator: seed closes, evaluation closes/opens, raw Yahoo bar-start
+    timestamps, inferred bar-end decision timestamps, and the corporate-action
+    amounts in simulator units. The manifest records a SHA-256 hash for each
+    snapshot. Yahoo downloads are still external inputs on the original run,
+    but a study can be replayed without new downloads by adding
+    `--use-input-snapshots <prior-outdir>/inputs` while keeping the same
+    symbols, windows, variants, budget, and cost arguments.
 
   Production-cost results:
 
