@@ -10,6 +10,7 @@ from app.research.strategy_study import (
     StudyWindow,
     parse_study_window,
     run_strategy_matrix_study,
+    summarize_variant_performance,
     write_strategy_study_outputs,
 )
 
@@ -69,6 +70,8 @@ def test_multi_window_study_runs_loader_per_window_and_summarizes():
     assert len(study["reports"]) == 2
     assert [report["window"]["label"] for report in study["reports"]] == ["first", "second"]
     assert len(study["summary"]) == 2
+    assert len(study["variant_summary"]) == 1
+    assert study["variant_summary"][0]["window_count"] == 2
     row = study["summary"][0]
     assert row["window"] == "first"
     assert row["variant"] == "hold"
@@ -78,6 +81,44 @@ def test_multi_window_study_runs_loader_per_window_and_summarizes():
         "portfolio_bh_max_drawdown",
     ):
         assert key in row
+
+
+def test_variant_summary_aggregates_robustness_across_windows():
+    rows = [
+        {
+            "variant": "x", "portfolio_return": 0.10, "mean_edge_vs_own_buyhold": -0.01,
+            "round_trips": 2, "orders": 4, "rapid_whipsaw_loss_count": 0,
+            "large_cycle_loss_count": 1, "mean_time_in_market_pct": 50,
+            "mean_max_drawdown": 0.10, "portfolio_max_drawdown": 0.12,
+            "buyhold_return": 0.12, "portfolio_bh_max_drawdown": 0.15,
+        },
+        {
+            "variant": "x", "portfolio_return": -0.04, "mean_edge_vs_own_buyhold": -0.03,
+            "round_trips": 3, "orders": 6, "rapid_whipsaw_loss_count": 1,
+            "large_cycle_loss_count": 2, "mean_time_in_market_pct": 60,
+            "mean_max_drawdown": 0.12, "portfolio_max_drawdown": 0.20,
+            "buyhold_return": 0.02, "portfolio_bh_max_drawdown": 0.18,
+        },
+    ]
+    aggregate = summarize_variant_performance(rows)
+    row = aggregate[0]
+    assert row["variant"] == "x"
+    assert row["window_count"] == 2
+    assert row["positive_window_count"] == 1
+    assert row["mean_portfolio_return"] == pytest.approx(0.03)
+    assert row["worst_portfolio_return"] == -0.04
+    assert row["best_portfolio_return"] == 0.10
+    assert row["mean_edge_vs_own_buyhold"] == pytest.approx(-0.02)
+    assert row["total_round_trips"] == 5.0
+    assert row["total_orders"] == 10.0
+    assert row["total_rapid_whipsaw_losses"] == 1.0
+    assert row["total_large_cycle_losses"] == 3.0
+    assert row["mean_time_in_market_pct"] == 55.0
+    assert row["mean_max_drawdown"] == pytest.approx(0.11)
+    assert row["mean_portfolio_max_drawdown"] == pytest.approx(0.16)
+    assert row["worst_portfolio_max_drawdown"] == 0.20
+    assert row["mean_buyhold_return"] == pytest.approx(0.07)
+    assert row["mean_portfolio_bh_max_drawdown"] == pytest.approx(0.165)
 
 
 def test_write_strategy_study_outputs_writes_window_and_summary_files(tmp_path):
@@ -98,7 +139,10 @@ def test_write_strategy_study_outputs_writes_window_and_summary_files(tmp_path):
     assert "window,window_start" in (tmp_path / "summary.csv").read_text().splitlines()[0]
     manifest = json.loads((tmp_path / "manifest.json").read_text())
     assert manifest["summary_rows"] == 1
+    assert manifest["variant_summary_rows"] == 1
     assert manifest["reports"] == [{"label": "sample", "json": "sample.json", "csv": "sample.csv"}]
+    assert json.loads((tmp_path / "variant_summary.json").read_text())[0]["variant"] == "hold"
+    assert "variant,window_count" in (tmp_path / "variant_summary.csv").read_text().splitlines()[0]
 
 
 def test_committed_item7_research_spec_and_settings_are_loadable():

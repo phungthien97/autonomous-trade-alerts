@@ -92,6 +92,50 @@ def summarize_window_reports(reports: Sequence[Mapping[str, Any]]) -> list[dict[
     return summary
 
 
+def summarize_variant_performance(summary: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Aggregate flattened window rows into per-variant robustness metrics."""
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    for row in summary:
+        variant = str(row.get("variant") or "")
+        if variant:
+            grouped.setdefault(variant, []).append(row)
+
+    def numbers(rows: Sequence[Mapping[str, Any]], key: str) -> list[float]:
+        return [float(row[key]) for row in rows if row.get(key) is not None]
+
+    def mean(rows: Sequence[Mapping[str, Any]], key: str) -> float | None:
+        values = numbers(rows, key)
+        return sum(values) / len(values) if values else None
+
+    def total(rows: Sequence[Mapping[str, Any]], key: str) -> float:
+        return sum(float(row.get(key) or 0.0) for row in rows)
+
+    aggregate: list[dict[str, Any]] = []
+    for variant, rows in grouped.items():
+        returns = numbers(rows, "portfolio_return")
+        portfolio_drawdowns = numbers(rows, "portfolio_max_drawdown")
+        aggregate.append({
+            "variant": variant,
+            "window_count": len(rows),
+            "positive_window_count": sum(value > 0 for value in returns),
+            "mean_portfolio_return": mean(rows, "portfolio_return"),
+            "worst_portfolio_return": min(returns) if returns else None,
+            "best_portfolio_return": max(returns) if returns else None,
+            "mean_edge_vs_own_buyhold": mean(rows, "mean_edge_vs_own_buyhold"),
+            "total_round_trips": total(rows, "round_trips"),
+            "total_orders": total(rows, "orders"),
+            "total_rapid_whipsaw_losses": total(rows, "rapid_whipsaw_loss_count"),
+            "total_large_cycle_losses": total(rows, "large_cycle_loss_count"),
+            "mean_time_in_market_pct": mean(rows, "mean_time_in_market_pct"),
+            "mean_max_drawdown": mean(rows, "mean_max_drawdown"),
+            "mean_portfolio_max_drawdown": mean(rows, "portfolio_max_drawdown"),
+            "worst_portfolio_max_drawdown": max(portfolio_drawdowns) if portfolio_drawdowns else None,
+            "mean_buyhold_return": mean(rows, "buyhold_return"),
+            "mean_portfolio_bh_max_drawdown": mean(rows, "portfolio_bh_max_drawdown"),
+        })
+    return aggregate
+
+
 def run_strategy_matrix_study(
     *,
     windows: Sequence[StudyWindow],
@@ -127,11 +171,13 @@ def run_strategy_matrix_study(
         )
         report["window"] = window.as_dict()
         reports.append(report)
+    summary = summarize_window_reports(reports)
     return {
         "status": "ok",
         "windows": [window.as_dict() for window in windows],
         "symbols": ordered_symbols,
-        "summary": summarize_window_reports(reports),
+        "summary": summary,
+        "variant_summary": summarize_variant_performance(summary),
         "reports": reports,
     }
 
@@ -149,11 +195,19 @@ def write_strategy_study_outputs(study: Mapping[str, Any], *, outdir: Path) -> N
         writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
         writer.writerows(summary)
+    variant_summary = list(study.get("variant_summary") or [])
+    write_text_atomic(outdir / "variant_summary.json", json.dumps(variant_summary, indent=2))
+    variant_fields = list(variant_summary[0]) if variant_summary else ["variant"]
+    with (outdir / "variant_summary.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=variant_fields)
+        writer.writeheader()
+        writer.writerows(variant_summary)
     manifest = {
         "generated_at_utc": study.get("generated_at_utc"),
         "windows": study.get("windows"),
         "symbols": study.get("symbols"),
         "summary_rows": len(summary),
+        "variant_summary_rows": len(variant_summary),
         "reports": [
             {
                 "label": (report.get("window") or {}).get("label"),

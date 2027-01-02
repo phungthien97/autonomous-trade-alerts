@@ -995,7 +995,8 @@ grouping/causality/outage presentation without disrupting the baseline.
     ```
 
     The runner writes per-window matrix JSON/CSV files, `summary.json`,
-    `summary.csv`, and `manifest.json`. Yahoo downloads are still external
+    `summary.csv`, `variant_summary.json`, `variant_summary.csv`, and
+    `manifest.json`. Yahoo downloads are still external
     data inputs, so exact numerical reproduction depends on Yahoo returning
     the same historical data.
 
@@ -1031,6 +1032,13 @@ grouping/causality/outage presentation without disrupting the baseline.
     still sacrifice raw upside: even the best wide variants have negative mean
     own-buy-and-hold edge. The main 3%/5%+confirm2 variant was positive in only
     three of five windows, so this is not regime-proof validation.
+  - The cross-window robustness evidence is weaker than the headline mean
+    returns. In the tested 39-variant superset, no variant was positive in more
+    than three of the five windows. The best-return variant also changed in
+    every window (`b4_s2_c2`, `b4_s3_c1`, `b3_s4_c2`, `b2_s5_c1`, and
+    `b3_s5_c2_hard1p75`, respectively). The positive mean results are therefore
+    partly concentrated in favorable regimes rather than proof of a stable
+    active-trading edge.
   - The research-only 2% hard stop from entry is the most promising loss-control
     mechanism tested. Across the production-cost assumption it reduced large
     losses from 88 to 59 and portfolio drawdown from 14.2%/25.1% to 12.7%/23.3%
