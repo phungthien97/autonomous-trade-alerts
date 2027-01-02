@@ -2591,7 +2591,7 @@ def _latest_price_details(
                 meta = {}
             if prices and enforce_hourly_freshness:
                 evaluated_meta, stale_symbols, freshness_summary = evaluate_hourly_decision_freshness(
-                    list(prices),
+                    list(symbols),
                     meta,
                     now_utc=now_utc or datetime.now(timezone.utc),
                     mode_value=mode_value,

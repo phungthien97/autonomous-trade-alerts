@@ -244,6 +244,32 @@ def test_latest_price_details_rejects_whole_hourly_snapshot_when_any_symbol_is_s
     assert meta[HOURLY_FRESHNESS_SUMMARY_KEY]["stale_symbols"] == ["BBB"]
 
 
+def test_latest_price_details_rejects_partial_hourly_snapshot_when_symbol_is_missing() -> None:
+    class Broker:
+        def latest_hourly_close_details(self, symbols, *, use_rth=True):
+            return (
+                {"AAA": 100.0},
+                {"AAA": "a"},
+                {"AAA": [100.0], "BBB": [200.0]},
+                {"AAA": _meta("2026-12-30T15:00:00+00:00")},
+            )
+
+    prices, _bars, closes, source, meta = _latest_price_details(
+        ["AAA", "BBB"],
+        broker_inner=Broker(),
+        enforce_hourly_freshness=True,
+        mode_value="broker_paper",
+        now_utc=datetime(2026, 12, 30, 16, 14, tzinfo=timezone.utc),
+    )
+    assert prices == {}
+    assert closes == {"AAA": [100.0], "BBB": [200.0]}
+    assert source == "ibkr_stale_hourly"
+    assert meta["AAA"]["hourly_freshness_status"] == "fresh"
+    assert meta["BBB"]["hourly_freshness_status"] == "stale_rejected"
+    assert "missing_or_invalid_bar_end" in meta["BBB"]["hourly_freshness_problems"]
+    assert meta[HOURLY_FRESHNESS_SUMMARY_KEY]["stale_symbols"] == ["BBB"]
+
+
 def test_ibkr_opening_half_hour_metadata_satisfies_paper_feed_lag_policy(monkeypatch) -> None:
     from types import SimpleNamespace
 
