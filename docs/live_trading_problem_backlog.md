@@ -69,6 +69,7 @@ Priority meanings:
 | 37 | P2 | Done | Deployment validation probed Gateway startup too early | Deployment validation now waits for port 4002 during an already-started Gateway recovery instead of immediately failing and pausing the worker. |
 | 38 | P3 | Done | Expected non-RTH data gaps left worker service failed | Expected night/weekend/holiday data gaps are successful explicit skips; regular-hours data loss remains fail-closed. |
 | 39 | P1 | Done | Forward baseline measurement evidence was non-causal/incomplete | Valuation snapshots now use end-of-cycle timestamps and fresher minute marks without changing trading inputs; open-entry costs and correct account-source provenance are exposed. |
+| 40 | P1 | Done | Benchmark endpoint valuation relied on delayed worker marks | Complete independent raw-close endpoint revaluation is now preferred, with transparent worker fallback and explicit non-fill cash limitations. |
 
 Keep this table synchronized whenever a numbered item changes state.
 
@@ -3455,7 +3456,91 @@ are numbered here so future audits do not lose them.
   valuation rather than those intermediate rows, but any raw first-session
   comparison remains a stale-mark approximation. Confirmed-minute marks are
   fresher and validated, yet Paper data delay means they are still not a claim
-  of exact real-time closing-price measurement.
+  of exact real-time closing-price measurement. Item 40 addresses the
+  benchmark endpoint interpretation layer with independent session-close
+  revaluation when complete.
+
+---
+
+- [x] **40. P1 — Benchmark endpoint valuation relied on delayed worker marks — CLOSED**
+
+  **Finding.** Item 39 made worker valuation rows causal and switched baseline
+  measurement to the confirmed minute oracle when available, but Paper market
+  data is still delayed. Because benchmark snapshot selection intentionally
+  uses rows inside the regular session, the final endpoint could still be a
+  delayed intraday mark rather than the session close. That is not sufficient
+  for the item-7 requirement to measure investor outcome, including cash time,
+  against ZSP.
+
+  **Production evidence before the fix.** The first controlled-session worker
+  endpoint value was USD `9994.819952`. Reconstructing the two audit fills
+  through the 2026-12-31 regular close and valuing those exact positions at
+  independent Yahoo raw closes instead produced USD `10003.379986790038`:
+
+  - cash basis after both actual fill commissions: USD `6193.359952`;
+  - CRWD: 7 shares × `269.57000732421875` = USD `1886.9900512695312`;
+  - FTNT: 9 shares × `213.6699981689453` = USD `1923.0299835205078`;
+  - worker endpoint minus independent endpoint: USD `-8.560034790038117`.
+
+  Thus the worker endpoint understated the first-session value by about USD
+  `8.56`. The bot USD return changed from roughly `-0.0518%` on the stale worker
+  mark to roughly `+0.0338%` on the independent close. After estimated CAD
+  conversion cost, the first-session result was about `-0.0262%`; versus ZSP's
+  `-0.6589%` first-session total return, the raw excess was about `+0.6327`
+  percentage points. This remains only a raw first-session comparison, not a
+  forward-test pass.
+
+  **Resolution.** Commit `9fd44c01e022f05e38208545ddb8018bbeb77dde`
+  (`Revalue baseline endpoints at independent session closes`) adds an
+  interpretation-layer endpoint revaluation:
+
+  - normalized Yahoo rows now retain raw `open`/`close` as well as adjusted
+    benchmark fields;
+  - the report reconstructs post-baseline positions and fill-only cash flow
+    directly from the append-only audit through the selected regular-session
+    close;
+  - when the session is complete, every open position has an exact same-date
+    independent Yahoo raw close, and no commission is missing, the benchmark
+    comparison uses that independent endpoint value;
+  - the worker snapshot remains visible separately as
+    `latest_worker_snapshot_value_usd` and as path/fallback evidence;
+  - if independent inputs are incomplete, the report transparently falls back
+    to the worker snapshot and marks the comparison preliminary;
+  - missing commission data also makes the independent endpoint incomplete
+    rather than silently treating unknown costs as zero;
+  - the report explicitly discloses that dividends, interest, corporate-action
+    cash/quantity changes, and other non-fill events are not reconstructed
+    from the order audit.
+
+  **Validation and production evidence.**
+
+  - Local full suite: `774 passed in 32.30s`.
+  - Production deployment of `9fd44c01e022f05e38208545ddb8018bbeb77dde`:
+    VPS suite `774 passed in 21.43s`, clean exact-commit checkout, dashboard,
+    Gateway, worker timer, and Gateway-health timer active.
+  - Regression coverage verifies exact independent endpoint arithmetic,
+    before-close fallback, missing-close fallback, missing-commission
+    fallback, worker-versus-independent disclosure, and the consolidated
+    methodology note.
+  - Deployed production report `baseline_reports/item7/20270102T053601Z.json`
+    used `independent_yfinance_raw_session_close_revaluation`, had no missing
+    closes, `commission_data_complete=true`, `fill_count=2`, and
+    `actual_commissions_usd=2.000048`.
+  - The same deployed report produced `latest_value_usd=10003.379986790038`,
+    `latest_worker_snapshot_value_usd=9994.819952`,
+    `bot_usd_return=0.00033799867900374814`,
+    `bot_cad_return_after_estimated_conversion=-0.00026211408978360495`,
+    `excess_vs_zsp_cad=0.006327052989860804`, and
+    `comparison_preliminary=false` for the completed first session.
+  - Production trading state was unchanged by this reporting-only deployment:
+    `CRWD=7`, `FTNT=9`, other controlled symbols zero, queue empty,
+    `orders_today=2`, Stage 1 still `in_progress (1/10)` with no hard fail.
+
+  **Boundary.** This closes delayed-mark endpoint error when independent data
+  are complete. It does not claim dividend/interest/corporate-action
+  reconstruction, tax modelling, or exact closing-auction execution timing;
+  those remain explicit measurement limitations rather than hidden
+  assumptions.
 
 ---
 
@@ -3479,9 +3564,9 @@ are numbered here so future audits do not lose them.
 The original repair order has been completed through item 30. The fresh
 2027-01-01 independent audit added items 31-36, the deployment incident
 added item 37, the follow-on operations review added item 38, and the
-forward-baseline measurement audit added item 39; all of items 31-39 are now
-closed and deployed. There are no remaining open coding items from those
-audits. The practical order is now:
+forward-baseline measurement audit added items 39-40; all of items 31-40
+are now closed and deployed. There are no remaining open coding items from
+those audits. The practical order is now:
 
 1. Verify the deployed conservative queued-order expiry behavior (item 18) at
    the next regular-session open; treat any queue-originated fill as an
