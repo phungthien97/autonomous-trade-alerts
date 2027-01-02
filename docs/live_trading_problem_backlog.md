@@ -1006,6 +1006,26 @@ grouping/causality/outage presentation without disrupting the baseline.
     three dates per symbol in 2025H2 and two per symbol in 2026Q4, with none
     skipped. The open remains an approximation because
     Yahoo hourly data do not provide the actual 12:30 opening print.
+  - Production-bar alignment sensitivity: production IBKR `1 hour` bars were
+    verified read-only to use a 09:30-10:00 ET opening half hour followed by
+    on-the-hour bars, while Yahoo's direct hourly series uses 09:30-10:30 and
+    then half-hour-shifted boundaries. The research harness now has an explicit
+    `--bar-alignment ibkr_aligned` sensitivity mode that downloads Yahoo
+    30-minute bars and aggregates them to the production-aligned boundaries.
+    This is not a replacement for the multi-year direct-hourly matrix because
+    Yahoo 30-minute history is available only for a recent short window. In
+    this mode the observed 12:30 early-close component is present, so the
+    direct-hourly synthetic early-close completion is not needed or applied.
+    Input snapshots and matrix `input_data_quality` record `bar_alignment`
+    plus incomplete/missing/unexpected aggregation components. A read-only
+    production comparison for CRWD and FTNT on 2026-12-28 through 2026-12-31
+    matched all 56 evaluation bar-start timestamps (28 per symbol). Maximum
+    relative close differences were about 0.065%/0.061% and mean relative
+    close differences about 0.006%/0.003% for CRWD/FTNT, validating the
+    aggregation boundary and close series within normal vendor tolerance.
+    Opening prints were less exact (maximum relative differences about
+    0.214%/0.506%), so recursive next-open fills remain a vendor-sensitive
+    approximation even when the bar boundaries are correct.
   - Execution model: the primary same-close execution model remains a research
     approximation. The report now also includes two next-open sensitivities:
     a first-order repricing of each logged close-mode order at the next hourly
@@ -1084,6 +1104,34 @@ grouping/causality/outage presentation without disrupting the baseline.
     replaying the same snapshots once without and once with
     `--intrabar-hard-stops`; rows for variants without hard stops were
     identical, confirming that the sensitivity is isolated to those variants.
+  - `research/item7_alignment_sensitivity/` preserves the exact recent-window
+    input snapshots and aggregate variant summaries for the bar-alignment
+    sensitivity below. This preservation is important because Yahoo 30-minute
+    history expires after roughly 60 days. The `yahoo_inputs` and
+    `ibkr_aligned_inputs` directories contain SHA-256-manifested snapshots for
+    the same 2026-11-26 through 2026-12-31 evaluation window. Replaying the
+    preserved IBKR-aligned inputs with the documented window, variants, budget,
+    and cost arguments reproduced `ibkr_aligned_variant_summary.json` exactly
+    (42/42 rows). Example replay command:
+
+    ```bash
+    python -m app.research.strategy_study \
+      --symbols SN,CRWD,FTNT,ACN,PANW \
+      --window recent_alignment:2026-11-26:2026-12-31 \
+      --config research/item7_current_config.json \
+      --variants current_symbol_settings,uniform_1_2,uniform_3_5_open30,uniform_3_5_open60,uniform_3_5_open30_confirm2 \
+      --variant-spec research/item7_variants.json \
+      --budget-usd 10000 --sleeve-count 5 \
+      --buy-slippage-bps 6.7276 --sell-slippage-bps 50 \
+      --corporate-actions --complete-shortened-sessions --intrabar-hard-stops \
+      --use-input-snapshots research/item7_alignment_sensitivity/ibkr_aligned_inputs \
+      --outdir /tmp/item7-alignment-replay
+    ```
+
+    Substitute `yahoo_inputs` and `yahoo_variant_summary.json` to replay the
+    direct-Yahoo-hourly input side. The alignment mode flag is not needed when
+    replaying snapshots because the snapshots already carry their immutable
+    `bar_alignment` metadata.
 
   Primary same-close production-cost results:
 
@@ -1157,6 +1205,39 @@ grouping/causality/outage presentation without disrupting the baseline.
   | 25 bps | +10.98% / 86 | +11.15% / **49** |
   | 50 bps | +9.22% / 88 | +9.13% / **59** |
 
+  Production-bar alignment sensitivity using the preserved 2026-11-26 through
+  2026-12-31 inputs. These are single-window portfolio returns, not the
+  multi-window means above, and the window was generally favorable; the purpose
+  is measurement sensitivity rather than validation. Both input modes had 162
+  evaluation bars per symbol, and the IBKR-aligned aggregation had no
+  incomplete, missing, or unexpected components. The comparison is not a
+  perfectly isolated bar-boundary experiment because the direct-hourly input
+  uses estimated final early-close bars while the aligned input observes the
+  12:30 early-close component; both modes covered those sessions without
+  skips. Rows use recursive next-open execution with production-cost
+  assumptions:
+
+  | Variant | Direct Yahoo hourly return / mean own-B/H edge | IBKR-aligned return / mean own-B/H edge | Recursive edge delta | Recursive round trips Yahoo / IBKR |
+  |---|---:|---:|---:|---:|
+  | Current per-symbol settings | +14.73% / -9.08% | **+18.56% / -5.72%** | **+3.36 pp** | 40 / 39 |
+  | Uniform 1% buy / 2% sell | +13.22% / -10.59% | **+18.32% / -5.96%** | **+4.63 pp** | 40 / 40 |
+  | Uniform 3% buy / 5% sell, 2 confirmations | +17.75% / -6.06% | **+17.07% / -7.21%** | **-1.15 pp** | 11 / 12 |
+  | Same + 2% hard stop, intrabar sensitivity | +19.13% / -4.68% | **+17.52% / -6.76%** | **-2.08 pp** | 13 / 15 |
+
+  Across all 42 variants in this preserved sensitivity run, the recursive-edge
+  delta from direct Yahoo hourly bars to IBKR-aligned bars was nonzero for
+  every variant. The mean/median delta was +0.62/+1.06 percentage points, but
+  the range was wide (-5.49 to +4.79 points). Recursive portfolio-return deltas
+  had mean/median values of +1.09/+1.53 points and ranged from -5.02 to +5.26
+  points. Recursive round-trip counts changed by a median of +1 and ranged
+  from -2 to +2. Despite those material measurement differences, **zero of 42
+  variants had positive mean own-symbol buy-and-hold edge in either bar
+  alignment**. This increases uncertainty in the exact multi-year magnitudes,
+  but does not overturn the central negative-edge conclusion. Because Yahoo
+  30-minute history is short-lived, the sensitivity cannot currently be
+  retroactively applied to the older multi-year windows without another
+  production-aligned historical data source.
+
   Interpretation:
 
   - The current mixed/tight production settings are dominated in this sample:
@@ -1227,14 +1308,20 @@ grouping/causality/outage presentation without disrupting the baseline.
     session coverage without altering the qualitative conclusions, but the
     final early-close open remains estimated rather than observed hourly data.
   - The corrected bar-end timestamp semantics expose a separate limitation of
-    the opening-exclusion variants: Yahoo's first regular-session hourly
-    decision close is already about 10:30 ET, so a 30-minute opening exclusion
-    does not bind in this hourly matrix. Matrix output now exposes
-    `opening_exclusion_binding`, `opening_exclusion_binding_symbol_count`, and
+    the opening-exclusion variants. Direct Yahoo hourly bars have their first
+    regular-session decision close at about 10:30 ET, so neither a 30-minute
+    nor a 60-minute opening exclusion binds in that input. Even with
+    production-aligned bars, the first decision close is at 10:00 ET, so a
+    30-minute exclusion still does not bind; only the 60-minute exclusion
+    becomes binding. Matrix output now exposes `opening_exclusion_binding`,
+    `opening_exclusion_binding_symbol_count`, and
     `opening_exclusion_nonbinding_symbol_count` so this cannot be mistaken for
-    evidence silently. The `open30` rows should therefore be interpreted as
-    duplicates of their non-opening-exclusion counterparts in this dataset,
-    not as evidence about opening-range avoidance.
+    evidence silently. In the preserved recent sensitivity window, the
+    IBKR-aligned 60-minute exclusion changed the uniform 3%/5% recursive
+    result only modestly versus the nonbinding 30-minute row (return +18.74%
+    to +18.51%; mean own-B/H edge -5.54% to -5.77%). The `open30` rows should
+    therefore still be interpreted as duplicates of their non-opening-exclusion
+    counterparts, not as evidence about opening-range avoidance.
   - Correcting for cash dividends and split-adjusted price units had only a
     modest effect here: mean returns rose by roughly 0.05–0.13 percentage
     points for the headline variants, own-symbol buy-and-hold rose from

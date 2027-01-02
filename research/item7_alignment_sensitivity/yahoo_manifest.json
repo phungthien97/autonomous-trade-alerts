@@ -1,0 +1,68 @@
+{
+  "generated_at_utc": "2027-01-02T15:17:32.293771+00:00",
+  "windows": [
+    {
+      "label": "recent_alignment",
+      "start": "2026-11-26",
+      "end": "2026-12-31"
+    }
+  ],
+  "symbols": [
+    "SN",
+    "CRWD",
+    "FTNT",
+    "ACN",
+    "PANW"
+  ],
+  "summary_rows": 42,
+  "variant_summary_rows": 42,
+  "reports": [
+    {
+      "label": "recent_alignment",
+      "json": "recent_alignment.json",
+      "csv": "recent_alignment.csv"
+    }
+  ],
+  "input_snapshots": [
+    {
+      "window": "recent_alignment",
+      "symbol": "SN",
+      "path": "yahoo_inputs/recent_alignment_SN.json",
+      "sha256": "25b255e6affbac976007a636a6e295c4c81cbf90b71fb57d825e6e09f8877302",
+      "evaluation_bar_count": 162,
+      "seed_close_count": 20
+    },
+    {
+      "window": "recent_alignment",
+      "symbol": "CRWD",
+      "path": "yahoo_inputs/recent_alignment_CRWD.json",
+      "sha256": "62d9636d1af6a6a3a97bfb02d380cc5c8022c3296a95328ec8d722b86f6143a6",
+      "evaluation_bar_count": 162,
+      "seed_close_count": 20
+    },
+    {
+      "window": "recent_alignment",
+      "symbol": "FTNT",
+      "path": "yahoo_inputs/recent_alignment_FTNT.json",
+      "sha256": "ffafef3dd7374878d4fd0f61ffbc560ab9da2f59d4c4f2c067530e5f60d95633",
+      "evaluation_bar_count": 162,
+      "seed_close_count": 20
+    },
+    {
+      "window": "recent_alignment",
+      "symbol": "ACN",
+      "path": "yahoo_inputs/recent_alignment_ACN.json",
+      "sha256": "41347e44819844b0a24704d7f03dc26e37dab64c4a883de51ccbd67bb7404f7a",
+      "evaluation_bar_count": 162,
+      "seed_close_count": 20
+    },
+    {
+      "window": "recent_alignment",
+      "symbol": "PANW",
+      "path": "yahoo_inputs/recent_alignment_PANW.json",
+      "sha256": "8ae28176915f430c6b52f4951aaf131b5ebeda0a29146698379ce2b1273dba94",
+      "evaluation_bar_count": 162,
+      "seed_close_count": 20
+    }
+  ]
+}

@@ -1,0 +1,68 @@
+{
+  "generated_at_utc": "2027-01-02T15:17:33.782776+00:00",
+  "windows": [
+    {
+      "label": "recent_alignment",
+      "start": "2026-11-26",
+      "end": "2026-12-31"
+    }
+  ],
+  "symbols": [
+    "SN",
+    "CRWD",
+    "FTNT",
+    "ACN",
+    "PANW"
+  ],
+  "summary_rows": 42,
+  "variant_summary_rows": 42,
+  "reports": [
+    {
+      "label": "recent_alignment",
+      "json": "recent_alignment.json",
+      "csv": "recent_alignment.csv"
+    }
+  ],
+  "input_snapshots": [
+    {
+      "window": "recent_alignment",
+      "symbol": "SN",
+      "path": "ibkr_aligned_inputs/recent_alignment_SN.json",
+      "sha256": "e09765db39c2f38fae56efa5c27efc94df83b1e80ef68484934d59d22941b972",
+      "evaluation_bar_count": 162,
+      "seed_close_count": 20
+    },
+    {
+      "window": "recent_alignment",
+      "symbol": "CRWD",
+      "path": "ibkr_aligned_inputs/recent_alignment_CRWD.json",
+      "sha256": "8c44c6d93e9d2e7ee4a0743a567cff30e76f1b14ad1d6260482374940350e4f6",
+      "evaluation_bar_count": 162,
+      "seed_close_count": 20
+    },
+    {
+      "window": "recent_alignment",
+      "symbol": "FTNT",
+      "path": "ibkr_aligned_inputs/recent_alignment_FTNT.json",
+      "sha256": "998daf799ed1b30aba2cb7581c8c8de7ab62040096cf61c5ba44e87bd206c801",
+      "evaluation_bar_count": 162,
+      "seed_close_count": 20
+    },
+    {
+      "window": "recent_alignment",
+      "symbol": "ACN",
+      "path": "ibkr_aligned_inputs/recent_alignment_ACN.json",
+      "sha256": "c5aef7e2ac60e8ae6c6cfd0048f6ffb95fdb3ae398f08fea4d2b90f596cbb269",
+      "evaluation_bar_count": 162,
+      "seed_close_count": 20
+    },
+    {
+      "window": "recent_alignment",
+      "symbol": "PANW",
+      "path": "ibkr_aligned_inputs/recent_alignment_PANW.json",
+      "sha256": "4bc7c7b2bdc283d10c249dc31787a18bf97c73f9d43c7e5a3705811a295beef8",
+      "evaluation_bar_count": 162,
+      "seed_close_count": 20
+    }
+  ]
+}
