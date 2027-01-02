@@ -2957,20 +2957,21 @@ def main(argv: list[str] | None = None) -> int:
             print("No prices available; skipping cycle", file=sys.stderr)
             from app.live.outage import mark_outage
             mark_outage(paths, reason=f"Market prices unavailable ({price_source})", now=now)
-            _write_last_cycle(
-                paths,
-                {
-                    "ok": False,
-                    "error": "no_prices",
-                    "at_utc": now.isoformat(),
-                    "at_eastern": datetime.now(ZoneInfo("America/Toronto")).strftime(
-                        "%Y-%m-%d %I:%M:%S %p %Z"
-                    ),
-                    "mode": config.mode.value,
-                    "price_source": price_source,
-                },
-            )
-            return 1
+            expected_non_rth = not is_us_equity_rth(now)
+            cycle_payload = {
+                "ok": expected_non_rth,
+                "error": None if expected_non_rth else "no_prices",
+                "at_utc": now.isoformat(),
+                "at_eastern": datetime.now(ZoneInfo("America/Toronto")).strftime(
+                    "%Y-%m-%d %I:%M:%S %p %Z"
+                ),
+                "mode": config.mode.value,
+                "price_source": price_source,
+            }
+            if expected_non_rth:
+                cycle_payload["skipped"] = "expected_non_rth_data_unavailable"
+            _write_last_cycle(paths, cycle_payload)
+            return 0 if expected_non_rth else 1
         price_source = f"{price_source}_allocation_only"
         print(
             "No completed hourly decision prices yet; running allocation-only cycle",

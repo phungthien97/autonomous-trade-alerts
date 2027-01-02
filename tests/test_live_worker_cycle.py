@@ -59,6 +59,66 @@ def test_early_rth_hourly_warmup_window() -> None:
     assert _early_rth_hourly_warmup(datetime(2026, 9, 26, 14, 35, tzinfo=timezone.utc)) is False
 
 
+def _prepare_cli_worker_root(tmp_path, monkeypatch, *, account_id: str = "DUR235447") -> None:
+    import app.paths as paths_module
+    from app import live_worker
+    from app.accounts import AccountRegistry, BotAccount
+
+    monkeypatch.setattr(live_worker, "ROOT", tmp_path)
+    monkeypatch.setattr(paths_module, "ROOT", tmp_path)
+    monkeypatch.setenv("BOT_DEPLOYMENT", "paper")
+    monkeypatch.setenv("BOT_STATE_ROOT", str(tmp_path))
+    AccountRegistry(tmp_path / "bot_accounts.json").save({
+        account_id: BotAccount(account_id, "Test", 1000.0, "automatic", "ready")
+    })
+    live_dir = tmp_path / "accounts" / account_id / "live"
+    live_dir.mkdir(parents=True)
+    save_live_config(
+        live_dir / "config.json",
+        LiveConfig(symbols=["AAA"], trading_budget_usd=1000.0),
+    )
+
+
+def _run_no_price_cli(tmp_path, monkeypatch, *, rth: bool) -> int:
+    from app import live_worker
+
+    account_id = "DUR235447"
+    _prepare_cli_worker_root(tmp_path, monkeypatch, account_id=account_id)
+    monkeypatch.setattr(live_worker, "is_us_equity_rth", lambda _now: rth)
+    monkeypatch.setattr(live_worker, "_early_rth_hourly_warmup", lambda _now: False)
+    monkeypatch.setattr(
+        live_worker,
+        "_latest_price_details",
+        lambda *_args, **_kwargs: ({}, {}, {}, "ibkr_unavailable", {}),
+    )
+    return live_worker.main([
+        "--mode", "broker_paper", "--broker", "memory", "--account-id", account_id
+    ])
+
+
+def test_non_rth_no_prices_is_successful_expected_skip(tmp_path, monkeypatch) -> None:
+    assert _run_no_price_cli(tmp_path, monkeypatch, rth=False) == 0
+
+    live_dir = tmp_path / "accounts" / "DUR235447" / "live"
+    last_cycle = json.loads((live_dir / "last_cycle.json").read_text(encoding="utf-8"))
+    assert last_cycle["ok"] is True
+    assert last_cycle["error"] is None
+    assert last_cycle["skipped"] == "expected_non_rth_data_unavailable"
+    assert last_cycle["price_source"] == "ibkr_unavailable"
+    outage = json.loads((live_dir / "outage.json").read_text(encoding="utf-8"))
+    assert outage["outage_class"] == "expected_non_rth_data_unavailable"
+
+
+def test_rth_no_prices_remains_a_failing_worker_cycle(tmp_path, monkeypatch) -> None:
+    assert _run_no_price_cli(tmp_path, monkeypatch, rth=True) == 1
+
+    live_dir = tmp_path / "accounts" / "DUR235447" / "live"
+    last_cycle = json.loads((live_dir / "last_cycle.json").read_text(encoding="utf-8"))
+    assert last_cycle["ok"] is False
+    assert last_cycle["error"] == "no_prices"
+    assert last_cycle["price_source"] == "ibkr_unavailable"
+
+
 def test_buy_then_sell_memory(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("LIVE_TRADING_CONFIRM", "YES")
     paths = _ready(tmp_path, TradingMode.live)

@@ -55,7 +55,13 @@ def test_paper_worker_cli_stamps_deployment_root_before_price_fetch(tmp_path, mo
     monkeypatch.setattr(paths_module, "ROOT", tmp_path)
     monkeypatch.setenv("BOT_DEPLOYMENT", "paper")
     monkeypatch.setenv("BOT_STATE_ROOT", str(tmp_path))
-    monkeypatch.setattr(live_worker, "_latest_prices", lambda *_args, **_kwargs: ({}, {}, {}, "test"))
+    monkeypatch.setattr(live_worker, "is_us_equity_rth", lambda _now: True)
+    monkeypatch.setattr(live_worker, "_early_rth_hourly_warmup", lambda _now: False)
+    monkeypatch.setattr(
+        live_worker,
+        "_latest_price_details",
+        lambda *_args, **_kwargs: ({}, {}, {}, "ibkr_unavailable", {}),
+    )
 
     from app.live.config import LiveConfig, save_live_config
 
