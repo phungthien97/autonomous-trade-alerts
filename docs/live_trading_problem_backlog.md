@@ -2446,6 +2446,26 @@ grouping/causality/outage presentation without disrupting the baseline.
   the evidence artifacts and left the live
   queue/state/cycle/outage/risk/baseline/audit file hashes unchanged.
 
+  After the scheduled artifact collection, summarize the timestamped evidence
+  with the read-only analyzer:
+
+  ```bash
+  cd /opt/autonomous-trade-alerts
+  /opt/autonomous-trade-alerts-venv/bin/python scripts/analyze_regular_session_open_evidence.py \
+    --artifact-dir /var/lib/autonomous-trade-alerts/paper/verification/regular-session-open \
+    --out /var/lib/autonomous-trade-alerts/paper/verification/session-open-analysis-latest.json
+  ```
+
+  `positive_queue_and_freshness_evidence` is the clean paired item-18/item-41
+  outcome. `queue_expiry_evidence_waiting_for_freshness` or
+  `freshness_evidence_no_queue_expiry` means one half has positive evidence
+  and the other remains inconclusive. `regular_cycle_observed_waiting_for_evidence`
+  and `waiting_for_regular_data_cycle` require more time or artifacts rather
+  than incident response. Treat `review_required_evidence` as a manual-review
+  stop and any `incident_*` status as a trading incident using the response
+  above. The analyzer only reads timestamped artifacts; it excludes rolling
+  `latest-*.json` copies and its own `session-open-analysis-*` outputs.
+
   The strengthened detector is deployed at
   `a905cacb4b8f5487e98c9035a06a6b04157528d1`. The SSH client connection was
   reset while the deployment output was streaming, so the remote completion
