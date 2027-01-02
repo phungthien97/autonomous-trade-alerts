@@ -68,6 +68,7 @@ Priority meanings:
 | 36 | P3 | Done | Gateway-health restart serialized with manual maintenance | Recovery confirms zombie probes, defers behind live order maintenance, and uses an explicit bounded breakglass rather than blindly blocking or racing. |
 | 37 | P2 | Done | Deployment validation probed Gateway startup too early | Deployment validation now waits for port 4002 during an already-started Gateway recovery instead of immediately failing and pausing the worker. |
 | 38 | P3 | Done | Expected non-RTH data gaps left worker service failed | Expected night/weekend/holiday data gaps are successful explicit skips; regular-hours data loss remains fail-closed. |
+| 39 | P1 | Done | Forward baseline measurement evidence was non-causal/incomplete | Valuation snapshots now use end-of-cycle timestamps and fresher minute marks without changing trading inputs; open-entry costs and correct account-source provenance are exposed. |
 
 Keep this table synchronized whenever a numbered item changes state.
 
@@ -3355,6 +3356,107 @@ are numbered here so future audits do not lose them.
     no pause file, and dashboard HTTP 200.
 
 
+- [x] **39. P1 — Forward-baseline measurement evidence was non-causal and incomplete — CLOSED**
+
+  **Findings.** A read-only audit of the active controlled baseline found four
+  measurement defects before they could accumulate more forward evidence:
+
+  1. End-of-cycle valuation rows were timestamped with the worker-cycle start
+     timestamp. Production evidence showed the first post-fill row at
+     `2026-12-31T20:17:20.987751+00:00` already containing `fill_count=2`,
+     even though the CRWD and FTNT fill audit timestamps were
+     `20:17:26.243989` and `20:17:27.450218`. The append-only row therefore
+     appeared to know about fills several seconds before they occurred.
+  2. Baseline position marks were the hourly strategy decision prices, not
+     the freshest validated measurement marks. The same row's
+     `position_value_usd=3801.46` exactly equals decision-reference notional
+     (`7 × 268.99 + 9 × 213.17`), so the first-session valuation did not
+     reflect post-decision market movement. This made the raw first-session
+     comparison a stale-mark approximation rather than exact investor market
+     value.
+  3. Open-position entry costs were invisible until positions closed. The
+     round-trip summary correctly reported zero closed cycles, but it also
+     reported zero actual commissions even though the two open entries had
+     already billed about USD `2.000048` and had measurable decision-to-order
+     and order-to-fill timing costs.
+  4. Worker fill rows recorded `source=Unknown` even though the account
+     registry correctly classifies `DUR235447` as `automatic`. The worker was
+     looking for `bot_accounts.json` under the code checkout/current working
+     directory rather than the configured state root.
+
+  **Resolution.** Commits `97bb73a8544c5764d17de607057fefeab992279b`
+  (`Correct forward baseline measurement evidence`) and
+  `55f14afad254c42a228c4c5596cc5d67b528c7ab` (`Repair baseline provenance and
+  methodology disclosure`) implement the measurement-only corrections:
+
+  - New baseline valuation snapshots use an end-of-cycle measurement timestamp
+    rather than the cycle-start logical timestamp. Existing append-only rows
+    were not rewritten.
+  - Baseline measurement now prefers the already validated confirmed-minute
+    oracle marks when available, falling back to the prior hourly/saved marks.
+    This is deliberately separate from the legacy `invested_usd` account and
+    budget view, so ordinary signal, allocation, sizing, and order behavior do
+    not change. Regression coverage asserts both sides of that boundary.
+  - Open round-trip positions now expose weighted decision/order/fill
+    references, decision-to-order market cost, order-to-fill execution cost,
+    decision-to-fill cost, actual commissions, estimated/modelled fees, and
+    provenance completeness. Summary rows also expose all-fill actual and
+    estimated costs separately from closed-cycle costs.
+  - The consolidated item-7 report embeds those open-position rows and carries
+    an explicit valuation-methodology note: historical pre-`97bb73a` rows may
+    be cycle-start/hourly-mark measurements, current rows use end-of-cycle
+    timestamps and prefer minute-oracle marks, and Paper minute data can still
+    be delayed rather than exact real-time closing prices.
+  - Worker decision/fill source lookup now uses the same state-root account
+    registry as the rest of the account-scoped system. Future ordinary fills
+    should say `Automatic` for this account rather than `Unknown`; historical
+    append-only rows were not rewritten.
+
+  **Validation and production evidence.**
+
+  - Local full suite after the first measurement commit: `769 passed`.
+  - Production deployment of `97bb73a8544c5764d17de607057fefeab992279b`:
+    VPS suite `769 passed in 22.02s`, clean exact-commit checkout, deployment
+    completed successfully.
+  - Local full suite after provenance/methodology completion: `771 passed`.
+  - Production deployment of `55f14afad254c42a228c4c5596cc5d67b528c7ab`:
+    VPS suite `771 passed in 21.47s`, clean exact-commit checkout, dashboard,
+    Gateway, worker timer, and Gateway-health timer active, no worker pause
+    file, and the latest non-RTH worker activation remained the expected
+    successful `expected_non_rth_data_unavailable` skip.
+  - Deployed state-root resolution smoke evidence read
+    `/var/lib/autonomous-trade-alerts/paper/bot_accounts.json`, found
+    `stock_source=automatic`, and derived future worker fill source
+    `Automatic` for `DUR235447`.
+  - Regression coverage proves causal snapshot timestamps, minute-mark
+    preference for baseline measurement, no corresponding change to the legacy
+    trading/budget `invested_usd` input, open-entry cost decomposition, and
+    correct Automatic/Manual registry-source resolution.
+  - A final deployed production report
+    (`baseline_reports/item7/20270102T052223Z.json`) generated successfully,
+    contained the explicit valuation-methodology note, and showed zero closed
+    cycles while exposing:
+    `all_actual_commissions=2.000048`,
+    `open_position_buy_decision_to_order_market_cost=2.61`,
+    `open_position_buy_order_to_fill_execution_cost=0.57`, and
+    `open_position_buy_decision_to_fill_market_cost=3.18`.
+  - Per-symbol deployed report evidence: CRWD entry cost was USD `1.26` of
+    adverse decision-to-order movement partly offset by USD `0.42` favorable
+    order-to-fill movement; FTNT had USD `1.35` adverse decision-to-order and
+    USD `0.99` adverse order-to-fill movement. Both entries had complete cost
+    provenance.
+  - Production positions, queue, and Stage 1 status were unchanged after the
+    reporting verification: `CRWD=7`, `FTNT=9`, other controlled symbols zero,
+    queue empty, Stage 1 still `in_progress (1/10)` with no hard fail.
+
+  **Interpretation boundary.** The first pre-fix session rows remain raw
+  append-only evidence and must be interpreted using the methodology note.
+  They are not rewritten. The final endpoint return is driven by the latest
+  valuation rather than those intermediate rows, but any raw first-session
+  comparison remains a stale-mark approximation. Confirmed-minute marks are
+  fresher and validated, yet Paper data delay means they are still not a claim
+  of exact real-time closing-price measurement.
+
 ---
 
 ## Verified non-problems / do not chase these first
@@ -3376,9 +3478,10 @@ are numbered here so future audits do not lose them.
 
 The original repair order has been completed through item 30. The fresh
 2027-01-01 independent audit added items 31-36, the deployment incident
-added item 37, and the follow-on operations review added item 38; all of
-items 31-38 are now closed and deployed. There are no remaining open coding
-items from that audit. The practical order is now:
+added item 37, the follow-on operations review added item 38, and the
+forward-baseline measurement audit added item 39; all of items 31-39 are now
+closed and deployed. There are no remaining open coding items from those
+audits. The practical order is now:
 
 1. Verify the deployed conservative queued-order expiry behavior (item 18) at
    the next regular-session open; treat any queue-originated fill as an
