@@ -10,13 +10,13 @@ import argparse
 import csv
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
 from app.atomic import write_text_atomic
-from app.live.session import is_nyse_holiday
+from app.live.session import trading_seconds_between
 
 EPS = 1e-9
 NY = ZoneInfo("America/New_York")
@@ -49,41 +49,6 @@ def parse_ts(value: object) -> datetime | None:
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=timezone.utc)
     return stamp.astimezone(timezone.utc)
-
-
-def trading_seconds_between(start: datetime | None, end: datetime | None) -> float | None:
-    """Elapsed time intersected with NYSE regular sessions.
-
-    This prevents a 15:59→next-open 09:31 round trip from looking like a long
-    hold merely because most of the wall-clock elapsed time was overnight.
-    Early-close sessions are approximated as full sessions; the dominant overnight
-    and weekend bias is removed.
-    """
-    if start is None or end is None:
-        return None
-    if start.tzinfo is None:
-        start = start.replace(tzinfo=timezone.utc)
-    if end.tzinfo is None:
-        end = end.replace(tzinfo=timezone.utc)
-    start = start.astimezone(timezone.utc)
-    end = end.astimezone(timezone.utc)
-    if end <= start:
-        return 0.0
-    total = 0.0
-    day = start.astimezone(NY).date()
-    last_day = end.astimezone(NY).date()
-    while day <= last_day:
-        if day.weekday() < 5 and not is_nyse_holiday(day):
-            open_local = datetime.combine(day, time(9, 30), tzinfo=NY)
-            close_local = datetime.combine(day, time(16, 0), tzinfo=NY)
-            open_utc = open_local.astimezone(timezone.utc)
-            close_utc = close_local.astimezone(timezone.utc)
-            overlap_start = max(start, open_utc)
-            overlap_end = min(end, close_utc)
-            if overlap_end > overlap_start:
-                total += (overlap_end - overlap_start).total_seconds()
-        day += timedelta(days=1)
-    return total
 
 
 def _float(value: object) -> float | None:

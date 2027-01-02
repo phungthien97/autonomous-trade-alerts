@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 from app.data import download_daily_actions, download_hourly
 from app.fees import FeeSchedule, default_ibkr_us_stock_schedule, ibkr_us_stock_schedule
 from app.live.config import load_live_config
+from app.live.session import trading_seconds_between
 from app.picker.simulator import SEED_BAR_COUNT, _buy_quantity, _commission_fees
 from app.picker.windows import is_regular_hours_hourly_timestamp
 
@@ -188,10 +189,16 @@ def _minutes_after_open(ts: datetime) -> float | None:
     return (local - open_at).total_seconds() / 60.0
 
 
-def _duration_hours(start: object, end: object) -> float | None:
+def _trading_duration_hours(start: object, end: object) -> float | None:
+    """Regular-session trading hours between two execution timestamps.
+
+    This matches the live round-trip report's rapid-whipsaw accounting rather
+    than counting overnight/weekend wall-clock time as time in market.
+    """
     if not isinstance(start, datetime) or not isinstance(end, datetime):
         return None
-    return max(0.0, (end - start).total_seconds() / 3600.0)
+    seconds = trading_seconds_between(start, end)
+    return seconds / 3600.0 if seconds is not None else None
 
 
 def estimate_next_open_execution_cost(
@@ -353,7 +360,7 @@ def simulate_controlled_strategy(
                 slippage_paid += slippage
                 cycle_pnl = proceeds - entry_cost_basis
                 closed_pnls.append(cycle_pnl)
-                hours = _duration_hours(entry_timestamp, ts)
+                hours = _trading_duration_hours(entry_timestamp, ts)
                 if hours is not None:
                     closed_hours.append(hours)
                     if hours <= 2.0 and cycle_pnl < -0.01 * budget:
@@ -641,7 +648,7 @@ def simulate_controlled_strategy_next_open(
                     slippage_paid += slippage
                     cycle_pnl = proceeds - entry_cost_basis
                     closed_pnls.append(cycle_pnl)
-                    hours = _duration_hours(entry_timestamp, execution_ts)
+                    hours = _trading_duration_hours(entry_timestamp, execution_ts)
                     if hours is not None:
                         closed_hours.append(hours)
                         if hours <= 2.0 and cycle_pnl < -0.01 * budget:
@@ -1297,8 +1304,10 @@ def run_strategy_matrix(
                 "shared IBKR fee schedule plus configured slippage; hourly reference prices at inferred "
                 "bar-end decision times. Primary close fills have no opening-gap model; recursive "
                 "next-open rows approximate hourly open execution but still omit live queueing, "
-                "minute-oracle timing, partial fills, and intrabar risk. Dividend cash is credited "
-                "on ex-dates when corporate actions are enabled, not on payment dates."
+                "minute-oracle timing, partial fills, and intrabar risk. Rapid-whipsaw duration "
+                "uses regular-session trading hours, with early-close sessions approximated as "
+                "full sessions. Dividend cash is credited on ex-dates when corporate actions "
+                "are enabled, not on payment dates."
             ),
             "commission_plan": fees.plan,
             "commission_min_usd": fees.commission_min_usd,

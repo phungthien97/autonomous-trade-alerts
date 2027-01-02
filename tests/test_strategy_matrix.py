@@ -473,6 +473,23 @@ def test_high_priced_stock_zero_quantity_signal_is_counted():
     assert result.shares == 0
 
 
+def test_close_mode_rapid_whipsaw_uses_trading_hours_across_overnight_gap():
+    result = simulate_controlled_strategy(
+        [
+            datetime(2027, 1, 4, 16, 0, tzinfo=ET),
+            datetime(2027, 1, 5, 10, 30, tzinfo=ET),
+        ],
+        [101.0, 98.0],
+        seed_closes=[100.0] * 20,
+        buy_rise=0.01,
+        sell_drop=0.02,
+        budget_usd=2_000,
+    )
+    assert result.round_trips == 1
+    assert result.closed_roundtrip_hours == pytest.approx([1.0])
+    assert result.rapid_whipsaw_loss_count == 1
+
+
 def test_next_open_recursive_execution_delays_and_reprices_roundtrip():
     close_times = [ts(4, 10), ts(4, 11), ts(4, 12)]
     open_times = [ts(4, 9), ts(4, 10), ts(4, 11)]
@@ -554,6 +571,30 @@ def test_next_open_recursive_ex_date_buy_is_not_dividend_entitled():
     )
     assert [order["side"] for order in result.orders] == ["BUY"]
     assert result.dividends_received == 0.0
+
+
+def test_next_open_rapid_whipsaw_uses_trading_hours_across_overnight_gap():
+    result = simulate_controlled_strategy_next_open(
+        [
+            datetime(2027, 1, 4, 14, 30, tzinfo=ET),
+            datetime(2027, 1, 4, 15, 30, tzinfo=ET),
+            datetime(2027, 1, 5, 10, 30, tzinfo=ET),
+        ],
+        [101.0, 95.0, 95.0],
+        opens=[100.0, 101.0, 95.0],
+        open_timestamps=[
+            datetime(2027, 1, 4, 13, 30, tzinfo=ET),
+            datetime(2027, 1, 4, 15, 30, tzinfo=ET),
+            datetime(2027, 1, 5, 9, 30, tzinfo=ET),
+        ],
+        seed_closes=[100.0] * 20,
+        buy_rise=0.01,
+        sell_drop=0.04,
+        budget_usd=2_000,
+    )
+    assert result.round_trips == 1
+    assert result.closed_roundtrip_hours == pytest.approx([0.5])
+    assert result.rapid_whipsaw_loss_count == 1
 
 
 def test_next_open_final_bar_signal_remains_unfilled():

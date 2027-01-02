@@ -963,6 +963,13 @@ grouping/causality/outage presentation without disrupting the baseline.
   - Cost model: IBKR Fixed commissions, production-calibrated adverse BUY
     slippage of 6.7276 bps, and a conservative 50 bps adverse SELL slippage
     assumption. Sensitivity was also run at 5 and 25 bps SELL slippage.
+  - Rapid-whipsaw duration uses regular-session trading hours, consistent with
+    the live round-trip report: overnight, weekend, and full-day holiday closure
+    time is not counted as time in market. Early-close sessions are still
+    approximated as full sessions, matching that live reporting limitation.
+    This correction materially increases rapid-whipsaw counts versus the
+    earlier wall-clock research accounting, especially for tight/high-turnover
+    variants; returns and non-duration metrics are unchanged.
   - Data/model caveats: decisions use Yahoo regular-hours hourly closes only.
     The Yahoo hourly closes used here were already split-adjusted (verified
     around CRWD's 2026-07-02 4:1 split), while Yahoo's hourly `Adj Close` was
@@ -1033,12 +1040,12 @@ grouping/causality/outage presentation without disrupting the baseline.
 
   | Variant | Mean window return | Mean own-B/H edge | Round trips | Rapid whipsaws | Large losses | Portfolio drawdown mean/worst |
   |---|---:|---:|---:|---:|---:|---:|
-  | Current per-symbol settings | **-7.67%** | **-24.52%** | 801 | 78 | 88 | **22.0% / 30.7%** |
-  | Uniform 3% buy / 5% sell, 2 confirmations | **+9.22%** | -7.63% | 205 | 0 | 88 | 14.2% / 25.0% |
-  | Same + research-only 2% hard stop from entry | **+9.15%** | -7.70% | 241 | 10 | **59** | **12.6% / 23.3%** |
-  | Same + 2.25% hard stop | +8.93% | -7.92% | 235 | 9 | 73 | 13.1% / 23.6% |
-  | Same + 3% breakeven stop | +8.80% | -8.04% | 212 | 0 | 86 | 14.1% / 24.7% |
-  | Uniform 3% buy / 4% sell, 2 confirmations | +9.21% | -7.64% | 245 | 1 | 87 | 12.0% / 23.4% |
+  | Current per-symbol settings | **-7.67%** | **-24.52%** | 801 | **107** | 88 | **22.0% / 30.7%** |
+  | Uniform 3% buy / 5% sell, 2 confirmations | **+9.22%** | -7.63% | 205 | 3 | 88 | 14.2% / 25.0% |
+  | Same + research-only 2% hard stop from entry | **+9.15%** | -7.70% | 241 | 15 | **59** | **12.6% / 23.3%** |
+  | Same + 2.25% hard stop | +8.93% | -7.92% | 235 | 14 | 73 | 13.1% / 23.6% |
+  | Same + 3% breakeven stop | +8.80% | -8.04% | 212 | 3 | 86 | 14.1% / 24.7% |
+  | Uniform 3% buy / 4% sell, 2 confirmations | +9.21% | -7.64% | 245 | 6 | 87 | 12.0% / 23.4% |
   | Own-symbol buy-and-hold | +16.84% | — | — | — | — | 17.2% / 28.5% |
 
   Recursive next-open execution sensitivity at the same production-cost
@@ -1047,12 +1054,12 @@ grouping/causality/outage presentation without disrupting the baseline.
 
   | Variant | Close mean return / edge | Recursive next-open mean return / edge | Delta | Recursive round trips | Recursive rapid whipsaws / large losses |
   |---|---:|---:|---:|---:|---:|
-  | Current per-symbol settings | -7.67% / -24.52% | **-7.93% / -24.77%** | -0.25 pp | 801 | **86 / 90** |
-  | Uniform 3% buy / 5% sell, 2 confirmations | +9.22% / -7.63% | **+9.00% / -7.85%** | -0.22 pp | 205 | 0 / 89 |
-  | Same + research-only 2% hard stop from entry | +9.15% / -7.70% | **+9.07% / -7.78%** | -0.08 pp | 243 | **13 / 59** |
-  | Same + 2.25% hard stop | +8.93% / -7.92% | +9.20% / -7.65% | +0.27 pp | 236 | 12 / 70 |
-  | Same + 2.5% hard stop | +9.35% / -7.49% | +9.68% / -7.17% | +0.32 pp | 230 | 9 / 75 |
-  | Uniform 3% buy / 4% sell, 2 confirmations | +9.21% / -7.64% | +9.11% / -7.73% | -0.09 pp | 244 | 2 / 85 |
+  | Current per-symbol settings | -7.67% / -24.52% | **-7.93% / -24.77%** | -0.25 pp | 801 | **100 / 90** |
+  | Uniform 3% buy / 5% sell, 2 confirmations | +9.22% / -7.63% | **+9.00% / -7.85%** | -0.22 pp | 205 | 3 / 89 |
+  | Same + research-only 2% hard stop from entry | +9.15% / -7.70% | **+9.07% / -7.78%** | -0.08 pp | 243 | **17 / 59** |
+  | Same + 2.25% hard stop | +8.93% / -7.92% | +9.20% / -7.65% | +0.27 pp | 236 | 16 / 70 |
+  | Same + 2.5% hard stop | +9.35% / -7.49% | +9.68% / -7.17% | +0.32 pp | 230 | 13 / 75 |
+  | Uniform 3% buy / 4% sell, 2 confirmations | +9.21% / -7.64% | +9.11% / -7.73% | -0.09 pp | 244 | 6 / 85 |
 
   One terminal unfilled order occurred across the five-window recursive run
   for the 3%/4% confirm-2 variant; the headline variants otherwise ended with
@@ -1126,10 +1133,10 @@ grouping/causality/outage presentation without disrupting the baseline.
     mechanism tested. Across the production-cost assumption it reduced large
     losses from 88 to 59 and portfolio drawdown from 14.2%/25.0% to 12.6%/23.3%
     without materially reducing mean return. The cost is a small number of
-    rapid controlled losses (10 across all windows). A 2.25% stop is an
-    intermediate tradeoff. This is **not** live behavior and would require a
-    carefully reviewed design, implementation, and operator approval after the
-    controlled baseline.
+    rapid controlled losses (15 across all windows under corrected
+    trading-hour accounting). A 2.25% stop is an intermediate tradeoff. This
+    is **not** live behavior and would require a carefully reviewed design,
+    implementation, and operator approval after the controlled baseline.
   - Breakeven-stop and tighter trailing-exit variants did not provide a free
     improvement: breakeven stops changed large-loss counts little, while tight
     trailing exits reduced some large losses only at the cost of materially

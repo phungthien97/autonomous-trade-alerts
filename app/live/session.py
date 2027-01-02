@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 NY = ZoneInfo("America/New_York")
@@ -86,6 +86,37 @@ def nyse_holidays_for_year(year: int) -> frozenset[date]:
 def is_nyse_holiday(day: date) -> bool:
     """True when NYSE is closed for a full session on ``day``."""
     return day in nyse_holidays_for_year(day.year)
+
+
+def trading_seconds_between(start: datetime | None, end: datetime | None) -> float | None:
+    """Elapsed time intersected with NYSE regular sessions.
+
+    This prevents an overnight round trip from looking like a long hold merely
+    because most of the wall-clock elapsed time was outside market hours.
+    Early-close sessions are approximated as full sessions; the dominant
+    overnight, weekend, and full-holiday bias is removed.
+    """
+    if start is None or end is None:
+        return None
+    start = _as_utc(start)
+    end = _as_utc(end)
+    if end <= start:
+        return 0.0
+    total = 0.0
+    day = start.astimezone(NY).date()
+    last_day = end.astimezone(NY).date()
+    while day <= last_day:
+        if day.weekday() < 5 and not is_nyse_holiday(day):
+            open_local = datetime.combine(day, time(9, 30), tzinfo=NY)
+            close_local = datetime.combine(day, time(16, 0), tzinfo=NY)
+            open_utc = open_local.astimezone(UTC)
+            close_utc = close_local.astimezone(UTC)
+            overlap_start = max(start, open_utc)
+            overlap_end = min(end, close_utc)
+            if overlap_end > overlap_start:
+                total += (overlap_end - overlap_start).total_seconds()
+        day += timedelta(days=1)
+    return total
 
 
 def _day_closed(
