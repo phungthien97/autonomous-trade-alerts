@@ -69,6 +69,8 @@ class SymbolBars:
     open_timestamps: list[datetime] | None = None
     estimated_shortened_session_dates: list[date] = field(default_factory=list)
     skipped_shortened_session_dates: list[date] = field(default_factory=list)
+    highs: list[float] | None = None
+    lows: list[float] | None = None
 
 
 @dataclass
@@ -98,6 +100,9 @@ class ControlledSimulationResult:
     bh_max_drawdown: float = 0.0
     equity_curve: list[float] = field(default_factory=list)
     bh_equity_curve: list[float] = field(default_factory=list)
+    intrabar_hard_stop_exit_count: int = 0
+    intrabar_hard_stop_close_confirmed_exit_count: int = 0
+    intrabar_hard_stop_intraday_recovery_exit_count: int = 0
     unfilled_orders: list[dict] = field(default_factory=list)
 
     @property
@@ -562,6 +567,9 @@ def simulate_controlled_strategy_next_open(
     *,
     opens: Sequence[float],
     open_timestamps: Sequence[datetime] | None = None,
+    highs: Sequence[float] | None = None,
+    lows: Sequence[float] | None = None,
+    intrabar_hard_stops: bool = False,
     seed_closes: Sequence[float],
     buy_rise: float,
     sell_drop: float,
@@ -598,7 +606,19 @@ def simulate_controlled_strategy_next_open(
         raise ValueError("opens and prices must have the same length")
     if open_timestamps is not None and len(open_timestamps) != len(values):
         raise ValueError("open timestamps and prices must have the same length")
-    if any(x <= 0 for x in seed + values + open_values):
+    if intrabar_hard_stops:
+        if hard_stop_from_entry is None:
+            raise ValueError("intrabar hard stops require hard_stop_from_entry")
+        if highs is None or lows is None:
+            raise ValueError("intrabar hard stops require highs and lows")
+        if len(highs) != len(values) or len(lows) != len(values):
+            raise ValueError("highs, lows, and prices must have the same length")
+    positive_values = seed + values + open_values
+    if highs is not None:
+        positive_values += [float(x) for x in highs]
+    if lows is not None:
+        positive_values += [float(x) for x in lows]
+    if any(x <= 0 for x in positive_values):
         raise ValueError("simulation prices must be positive")
     if entry_confirmations < 1:
         raise ValueError("entry_confirmations must be >= 1")
@@ -624,6 +644,9 @@ def simulate_controlled_strategy_next_open(
     closed_hours: list[float] = []
     rapid_whipsaws = 0
     large_losses = 0
+    intrabar_hard_stop_exits = 0
+    intrabar_close_confirmed_exits = 0
+    intrabar_recovery_exits = 0
     bars_held = 0
     confirmation_count = 0
     entry_bar_index: int | None = None
@@ -745,6 +768,80 @@ def simulate_controlled_strategy_next_open(
 
         if shares > 0:
             bars_held += 1
+            if (
+                intrabar_hard_stops
+                and hard_stop_from_entry is not None
+                and entry_fill_price
+                and lows is not None
+            ):
+                hard_trigger = float(entry_fill_price) * (1.0 - float(hard_stop_from_entry))
+                held_bars = index - int(entry_bar_index or 0)
+                bar_low = float(lows[index])
+                if bar_low <= hard_trigger and held_bars >= max(0, int(min_holding_bars)):
+                    # A resting stop-market order would trigger when the bar's low
+                    # trades through the stop. If the bar opens through the stop,
+                    # use the open as the gap-fill reference; otherwise use the
+                    # stop price. The exact intrabar time is unknown, so duration
+                    # accounting uses the bar end as a conservative upper bound.
+                    reference_execution = min(hard_trigger, float(open_values[index]))
+                    execution_ts = ts
+                    sell_slippage = fees.sell_slippage_bps if fees.sell_slippage_bps is not None else fees.slippage_bps
+                    fill_price = reference_execution * (1.0 - sell_slippage / 10_000.0)
+                    quantity = shares
+                    fee = _commission_fees("SELL", quantity, fill_price, fees)
+                    slippage = (reference_execution - fill_price) * quantity
+                    proceeds = max(0.0, quantity * fill_price - fee)
+                    total_cash = cash + proceeds
+                    parked = max(0.0, total_cash - budget)
+                    cash = min(budget, total_cash)
+                    parked_profit += parked
+                    fees_paid += fee
+                    slippage_paid += slippage
+                    cycle_pnl = proceeds - entry_cost_basis
+                    closed_pnls.append(cycle_pnl)
+                    hours = _simulation_duration_hours(entry_timestamp, execution_ts, timestamps, open_timestamps)
+                    if hours is not None:
+                        closed_hours.append(hours)
+                        if hours <= 2.0 and cycle_pnl < -0.01 * budget:
+                            rapid_whipsaws += 1
+                    if cycle_pnl < -0.03 * budget:
+                        large_losses += 1
+                    orders.append({
+                        "bar_index": index,
+                        "timestamp": execution_ts.isoformat() if isinstance(execution_ts, datetime) else str(execution_ts),
+                        "timestamp_basis": "bar_end_upper_bound_intrabar_time_unknown",
+                        "side": "SELL",
+                        "quantity": quantity,
+                        "reference_price": reference_execution,
+                        "fill_price": fill_price,
+                        "fees": fee,
+                        "slippage": slippage,
+                        "parked_profit": parked,
+                        "cycle_net_pnl": cycle_pnl,
+                        "intrabar": True,
+                        "intrabar_low": bar_low,
+                        "hard_stop_trigger": hard_trigger,
+                        "bar_close_reference_price": reference_price,
+                        "close_confirmed_stop": reference_price <= hard_trigger,
+                        "reason": f"intrabar low {bar_low:.8f} reached hard stop {hard_trigger:.8f}",
+                    })
+                    shares = 0
+                    peak = None
+                    trough = reference_price
+                    round_trips += 1
+                    entry_bar_index = None
+                    entry_timestamp = None
+                    entry_cost_basis = 0.0
+                    entry_fill_price = None
+                    last_sell_bar_index = index
+                    confirmation_count = 0
+                    intrabar_hard_stop_exits += 1
+                    if reference_price <= hard_trigger:
+                        intrabar_close_confirmed_exits += 1
+                    else:
+                        intrabar_recovery_exits += 1
+
+        if shares > 0:
             peak = max(float(peak or reference_price), reference_price)
             trigger = peak * (1.0 - float(sell_drop))
             if hard_stop_from_entry is not None and entry_fill_price:
@@ -861,6 +958,9 @@ def simulate_controlled_strategy_next_open(
         bh_max_drawdown=bh_max_drawdown,
         equity_curve=equity_curve,
         bh_equity_curve=bh_equity_curve,
+        intrabar_hard_stop_exit_count=intrabar_hard_stop_exits,
+        intrabar_hard_stop_close_confirmed_exit_count=intrabar_close_confirmed_exits,
+        intrabar_hard_stop_intraday_recovery_exit_count=intrabar_recovery_exits,
         unfilled_orders=unfilled_orders,
     )
 
@@ -948,9 +1048,9 @@ def _infer_hourly_bar_end_timestamps(timestamps: Sequence[datetime]) -> list[dat
 
 
 def _complete_shortened_session_rows(
-    raw_rows: Sequence[tuple[datetime, float, float]],
+    raw_rows: Sequence[tuple[datetime, float, float, float, float]],
     daily_closes: Mapping[date, float],
-) -> tuple[list[tuple[datetime, float, float]], list[date], list[date]]:
+) -> tuple[list[tuple[datetime, float, float, float, float]], list[date], list[date]]:
     """Append estimated final early-close bars when Yahoo omits them.
 
     Yahoo hourly data for tested NYSE early-close sessions stops at the
@@ -961,7 +1061,7 @@ def _complete_shortened_session_rows(
     daily close is implausibly far from the last hourly close are skipped as
     inconsistent input units rather than silently introducing a bad price.
     """
-    by_day: dict[date, list[tuple[datetime, float, float]]] = {}
+    by_day: dict[date, list[tuple[datetime, float, float, float, float]]] = {}
     for row in raw_rows:
         ts = row[0]
         day = _bar_local_date(ts)
@@ -974,13 +1074,13 @@ def _complete_shortened_session_rows(
         if len(rows) != 3 or day not in daily_closes:
             continue
         local_times = []
-        for ts, _close, _open in rows:
+        for ts, _close, _open, _high, _low in rows:
             local = ts.astimezone(ET) if isinstance(ts, datetime) and ts.tzinfo else ts.replace(tzinfo=ET)
             local_times.append(local.time().replace(tzinfo=None))
         if local_times != expected_times:
             continue
         daily_close = float(daily_closes[day])
-        last_ts, last_close, _last_open = rows[-1]
+        last_ts, last_close, _last_open, _last_high, _last_low = rows[-1]
         if daily_close <= 0 or float(last_close) <= 0 or not (0.8 <= daily_close / float(last_close) <= 1.2):
             skipped_dates.append(day)
             continue
@@ -989,7 +1089,14 @@ def _complete_shortened_session_rows(
             synthetic_ts = synthetic_local.astimezone(last_ts.tzinfo)
         else:
             synthetic_ts = synthetic_local.replace(tzinfo=None)
-        completed.append((synthetic_ts, daily_close, float(last_close)))
+        synthetic_open = float(last_close)
+        completed.append((
+            synthetic_ts,
+            daily_close,
+            synthetic_open,
+            max(synthetic_open, daily_close),
+            min(synthetic_open, daily_close),
+        ))
         estimated_dates.append(day)
     completed.sort(key=lambda row: row[0])
     return completed, estimated_dates, skipped_dates
@@ -1044,14 +1151,21 @@ def load_yahoo_symbol_bars(
     """
     fetch_start = start - timedelta(days=21)
     frame = download_hourly(symbol, start=fetch_start.isoformat(), end=(end + timedelta(days=1)).isoformat())
+    high_low_available = "High" in frame.columns and "Low" in frame.columns
+    high_source = frame["High"] if "High" in frame.columns else frame["Close"]
+    low_source = frame["Low"] if "Low" in frame.columns else frame["Close"]
     raw_rows = [
-        (ts, float(close), float(open_price))
-        for ts, close, open_price in zip(frame["Datetime"], frame["Close"], frame["Open"], strict=True)
+        (ts, float(close), float(open_price), float(high), float(low))
+        for ts, close, open_price, high, low in zip(
+            frame["Datetime"], frame["Close"], frame["Open"], high_source, low_source, strict=True
+        )
         if is_regular_hours_hourly_timestamp(ts)
     ]
     timestamps = [row[0] for row in raw_rows]
     closes = [row[1] for row in raw_rows]
     opens = [row[2] for row in raw_rows]
+    highs = [row[3] for row in raw_rows]
+    lows = [row[4] for row in raw_rows]
     dividends: dict[date, float] = {}
     splits: dict[date, float] = {}
     daily_closes: dict[date, float] = {}
@@ -1094,13 +1208,17 @@ def load_yahoo_symbol_bars(
         timestamps = [row[0] for row in raw_rows]
         closes = [row[1] for row in raw_rows]
         opens = [row[2] for row in raw_rows]
+        highs = [row[3] for row in raw_rows]
+        lows = [row[4] for row in raw_rows]
     seed: list[float] = []
     eval_ts: list[datetime] = []
     eval_closes: list[float] = []
     eval_opens: list[float] = []
+    eval_highs: list[float] = []
+    eval_lows: list[float] = []
     eval_estimated_dates: list[date] = []
     eval_skipped_dates: list[date] = []
-    for ts, close, open_price in zip(timestamps, closes, opens, strict=True):
+    for ts, close, open_price, high, low in zip(timestamps, closes, opens, highs, lows, strict=True):
         local_day = ts.astimezone(ET).date() if isinstance(ts, datetime) and ts.tzinfo else ts.date()
         if local_day < start:
             seed.append(float(close))
@@ -1108,6 +1226,8 @@ def load_yahoo_symbol_bars(
             eval_ts.append(ts)
             eval_closes.append(float(close))
             eval_opens.append(float(open_price))
+            eval_highs.append(float(high))
+            eval_lows.append(float(low))
             if local_day in estimated_dates and local_day not in eval_estimated_dates:
                 eval_estimated_dates.append(local_day)
             if local_day in skipped_dates and local_day not in eval_skipped_dates:
@@ -1127,6 +1247,8 @@ def load_yahoo_symbol_bars(
         open_timestamps=list(eval_ts),
         estimated_shortened_session_dates=eval_estimated_dates,
         skipped_shortened_session_dates=eval_skipped_dates,
+        highs=eval_highs if high_low_available else None,
+        lows=eval_lows if high_low_available else None,
     )
 
 
@@ -1174,6 +1296,9 @@ def _metrics_row(symbol: str, result: ControlledSimulationResult) -> dict[str, A
         "zero_quantity_signals": result.zero_quantity_signals,
         "rapid_whipsaw_loss_count": result.rapid_whipsaw_loss_count,
         "large_cycle_loss_count": result.large_cycle_loss_count,
+        "intrabar_hard_stop_exit_count": result.intrabar_hard_stop_exit_count,
+        "intrabar_hard_stop_close_confirmed_exit_count": result.intrabar_hard_stop_close_confirmed_exit_count,
+        "intrabar_hard_stop_intraday_recovery_exit_count": result.intrabar_hard_stop_intraday_recovery_exit_count,
         "dividends_received": result.dividends_received,
         "bh_dividends_received": result.bh_dividends_received,
         "time_in_market_pct": result.time_in_market_pct,
@@ -1202,6 +1327,7 @@ def _input_data_quality(bars_by_symbol: Mapping[str, SymbolBars]) -> dict[str, A
                 day.isoformat() for day in sorted(counts) if counts[day] != 7
             ],
             "open_timestamps_available": bars.open_timestamps is not None,
+            "high_low_available": bars.highs is not None and bars.lows is not None,
             "estimated_shortened_session_dates": [
                 day.isoformat() for day in bars.estimated_shortened_session_dates
             ],
@@ -1223,6 +1349,7 @@ def run_strategy_matrix(
     sleeve_count: int | None = None,
     include_orders: bool = False,
     fee_schedule: FeeSchedule | None = None,
+    intrabar_hard_stops: bool = False,
 ) -> dict[str, Any]:
     symbols = [str(symbol).upper() for symbol in bars_by_symbol]
     sleeves = int(sleeve_count or len(symbols) or 1)
@@ -1260,6 +1387,9 @@ def run_strategy_matrix(
                     bars.closes,
                     opens=bars.opens,
                     open_timestamps=bars.open_timestamps,
+                    highs=bars.highs,
+                    lows=bars.lows,
+                    intrabar_hard_stops=intrabar_hard_stops and variant.hard_stop_from_entry is not None,
                     seed_closes=bars.seed_closes,
                     buy_rise=buy_rise,
                     sell_drop=sell_drop,
@@ -1312,6 +1442,9 @@ def run_strategy_matrix(
                 row["recursive_next_open_zero_quantity_signals"] = recursive_result.zero_quantity_signals
                 row["recursive_next_open_rapid_whipsaw_loss_count"] = recursive_result.rapid_whipsaw_loss_count
                 row["recursive_next_open_large_cycle_loss_count"] = recursive_result.large_cycle_loss_count
+                row["recursive_next_open_intrabar_hard_stop_exit_count"] = recursive_result.intrabar_hard_stop_exit_count
+                row["recursive_next_open_intrabar_hard_stop_close_confirmed_exit_count"] = recursive_result.intrabar_hard_stop_close_confirmed_exit_count
+                row["recursive_next_open_intrabar_hard_stop_intraday_recovery_exit_count"] = recursive_result.intrabar_hard_stop_intraday_recovery_exit_count
                 row["recursive_next_open_fees_paid"] = recursive_result.fees_paid
                 row["recursive_next_open_slippage_paid"] = recursive_result.slippage_paid
                 row["recursive_next_open_time_in_market_pct"] = recursive_result.time_in_market_pct
@@ -1455,6 +1588,9 @@ def run_strategy_matrix(
             "recursive_next_open_zero_quantity_signals": sum(int(row.get("recursive_next_open_zero_quantity_signals") or 0) for row in per_symbol),
             "recursive_next_open_rapid_whipsaw_loss_count": sum(int(row.get("recursive_next_open_rapid_whipsaw_loss_count") or 0) for row in per_symbol),
             "recursive_next_open_large_cycle_loss_count": sum(int(row.get("recursive_next_open_large_cycle_loss_count") or 0) for row in per_symbol),
+            "recursive_next_open_intrabar_hard_stop_exit_count": sum(int(row.get("recursive_next_open_intrabar_hard_stop_exit_count") or 0) for row in per_symbol),
+            "recursive_next_open_intrabar_hard_stop_close_confirmed_exit_count": sum(int(row.get("recursive_next_open_intrabar_hard_stop_close_confirmed_exit_count") or 0) for row in per_symbol),
+            "recursive_next_open_intrabar_hard_stop_intraday_recovery_exit_count": sum(int(row.get("recursive_next_open_intrabar_hard_stop_intraday_recovery_exit_count") or 0) for row in per_symbol),
             "recursive_next_open_fees_paid": sum(float(row.get("recursive_next_open_fees_paid") or 0.0) for row in per_symbol),
             "recursive_next_open_slippage_paid": sum(float(row.get("recursive_next_open_slippage_paid") or 0.0) for row in per_symbol),
             "mean_recursive_next_open_time_in_market_pct": (
@@ -1506,6 +1642,10 @@ def run_strategy_matrix(
             "simulation. Recursive fills use the next hourly open, recompute whole-share buy quantity "
             "from cash at that open, do not revalidate the close-generated signal, keep peak/trough "
             "signal state close-based, and leave final-bar signals unfilled"
+        ),
+        "intrabar_hard_stop_model": (
+            "recursive next-open hard stops use hourly lows; gap-through opens fill at the open, otherwise at the stop; exact intrabar time unknown"
+            if intrabar_hard_stops else "not enabled"
         ),
         "cost_model": {
             "description": (
@@ -1634,6 +1774,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--include-orders", action="store_true")
     parser.add_argument("--corporate-actions", action="store_true", help="Model ex-date cash dividends in request-matched split units")
     parser.add_argument("--complete-shortened-sessions", action="store_true", help="Estimate omitted final 12:30-13:00 early-close bars from daily closes")
+    parser.add_argument("--intrabar-hard-stops", action="store_true", help="Use hourly lows for recursive hard-stop sensitivity")
     args = parser.parse_args(argv)
 
     symbols = [part.strip().upper() for part in args.symbols.split(",") if part.strip()]
@@ -1672,6 +1813,7 @@ def main(argv: list[str] | None = None) -> int:
         sleeve_count=args.sleeve_count,
         include_orders=args.include_orders,
         fee_schedule=fee_schedule,
+        intrabar_hard_stops=args.intrabar_hard_stops,
     )
     report["window"] = {"start": args.start.isoformat(), "end": args.end.isoformat()}
     report["generated_at_utc"] = datetime.now(ZoneInfo("UTC")).isoformat()

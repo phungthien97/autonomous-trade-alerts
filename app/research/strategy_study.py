@@ -78,6 +78,8 @@ def symbol_bars_snapshot(symbol: str, bars: SymbolBars, *, window: StudyWindow) 
         "closes": list(bars.closes),
         "seed_closes": list(bars.seed_closes),
         "opens": list(bars.opens) if bars.opens is not None else None,
+        "highs": list(bars.highs) if bars.highs is not None else None,
+        "lows": list(bars.lows) if bars.lows is not None else None,
         "open_timestamps": (
             [ts.isoformat() for ts in bars.open_timestamps]
             if bars.open_timestamps is not None else None
@@ -119,6 +121,8 @@ def load_symbol_bars_snapshot(path: Path) -> tuple[tuple[str, str], SymbolBars]:
     if not label or not symbol:
         raise ValueError(f"input snapshot missing window label or symbol: {path}")
     opens = data.get("opens")
+    highs = data.get("highs")
+    lows = data.get("lows")
     open_timestamps = data.get("open_timestamps")
     decision_timestamps = [datetime.fromisoformat(str(ts)) for ts in data.get("decision_timestamps") or []]
     closes = [float(value) for value in data.get("closes") or []]
@@ -127,6 +131,10 @@ def load_symbol_bars_snapshot(path: Path) -> tuple[tuple[str, str], SymbolBars]:
         raise ValueError(f"input snapshot timestamp/close length mismatch: {path}")
     if opens is not None and len(opens) != len(closes):
         raise ValueError(f"input snapshot open/close length mismatch: {path}")
+    if highs is not None and len(highs) != len(closes):
+        raise ValueError(f"input snapshot high/close length mismatch: {path}")
+    if lows is not None and len(lows) != len(closes):
+        raise ValueError(f"input snapshot low/close length mismatch: {path}")
     if open_timestamps is not None and len(open_timestamps) != len(closes):
         raise ValueError(f"input snapshot open-timestamp/close length mismatch: {path}")
     if data.get("evaluation_bar_count") is not None and int(data["evaluation_bar_count"]) != len(closes):
@@ -155,6 +163,8 @@ def load_symbol_bars_snapshot(path: Path) -> tuple[tuple[str, str], SymbolBars]:
             for day in data.get("skipped_shortened_session_dates") or []
         ],
         opens=[float(value) for value in opens] if opens is not None else None,
+        highs=[float(value) for value in highs] if highs is not None else None,
+        lows=[float(value) for value in lows] if lows is not None else None,
         open_timestamps=(
             [datetime.fromisoformat(str(ts)) for ts in open_timestamps]
             if open_timestamps is not None else None
@@ -207,6 +217,9 @@ def summarize_window_reports(reports: Sequence[Mapping[str, Any]]) -> list[dict[
                 "recursive_next_open_zero_quantity_signals": row.get("recursive_next_open_zero_quantity_signals"),
                 "recursive_next_open_rapid_whipsaw_loss_count": row.get("recursive_next_open_rapid_whipsaw_loss_count"),
                 "recursive_next_open_large_cycle_loss_count": row.get("recursive_next_open_large_cycle_loss_count"),
+                "recursive_next_open_intrabar_hard_stop_exit_count": row.get("recursive_next_open_intrabar_hard_stop_exit_count"),
+                "recursive_next_open_intrabar_hard_stop_close_confirmed_exit_count": row.get("recursive_next_open_intrabar_hard_stop_close_confirmed_exit_count"),
+                "recursive_next_open_intrabar_hard_stop_intraday_recovery_exit_count": row.get("recursive_next_open_intrabar_hard_stop_intraday_recovery_exit_count"),
                 "recursive_next_open_fees_paid": row.get("recursive_next_open_fees_paid"),
                 "recursive_next_open_slippage_paid": row.get("recursive_next_open_slippage_paid"),
                 "mean_recursive_next_open_time_in_market_pct": row.get("mean_recursive_next_open_time_in_market_pct"),
@@ -282,6 +295,9 @@ def summarize_variant_performance(summary: Sequence[Mapping[str, Any]]) -> list[
             "total_recursive_next_open_zero_quantity_signals": total(rows, "recursive_next_open_zero_quantity_signals"),
             "total_recursive_next_open_rapid_whipsaw_losses": total(rows, "recursive_next_open_rapid_whipsaw_loss_count"),
             "total_recursive_next_open_large_cycle_losses": total(rows, "recursive_next_open_large_cycle_loss_count"),
+            "total_recursive_next_open_intrabar_hard_stop_exits": total(rows, "recursive_next_open_intrabar_hard_stop_exit_count"),
+            "total_recursive_next_open_intrabar_hard_stop_close_confirmed_exits": total(rows, "recursive_next_open_intrabar_hard_stop_close_confirmed_exit_count"),
+            "total_recursive_next_open_intrabar_hard_stop_intraday_recovery_exits": total(rows, "recursive_next_open_intrabar_hard_stop_intraday_recovery_exit_count"),
             "total_recursive_next_open_fees_paid": total(rows, "recursive_next_open_fees_paid"),
             "total_recursive_next_open_slippage_paid": total(rows, "recursive_next_open_slippage_paid"),
             "mean_recursive_next_open_time_in_market_pct": mean(rows, "mean_recursive_next_open_time_in_market_pct"),
@@ -321,6 +337,7 @@ def run_strategy_matrix_study(
     sleeve_count: int | None = None,
     include_orders: bool = False,
     fee_schedule: FeeSchedule | None = None,
+    intrabar_hard_stops: bool = False,
     bars_loader: Callable[..., SymbolBars] = load_yahoo_symbol_bars,
     input_snapshots_by_key: Mapping[tuple[str, str], SymbolBars] | None = None,
 ) -> dict[str, Any]:
@@ -366,6 +383,7 @@ def run_strategy_matrix_study(
             sleeve_count=sleeve_count,
             include_orders=include_orders,
             fee_schedule=fee_schedule,
+            intrabar_hard_stops=intrabar_hard_stops,
         )
         report["window"] = window.as_dict()
         reports.append(report)
@@ -460,6 +478,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--include-orders", action="store_true")
     parser.add_argument("--corporate-actions", action="store_true", help="Model ex-date cash dividends in request-matched split units")
     parser.add_argument("--complete-shortened-sessions", action="store_true", help="Estimate omitted final 12:30-13:00 early-close bars from daily closes")
+    parser.add_argument("--intrabar-hard-stops", action="store_true", help="Use hourly lows for recursive hard-stop sensitivity")
     parser.add_argument("--use-input-snapshots", type=Path, help="Replay inputs from a prior study inputs/ directory instead of downloading Yahoo data")
     parser.add_argument("--outdir", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -497,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
         sleeve_count=args.sleeve_count,
         include_orders=args.include_orders,
         fee_schedule=fee_schedule,
+        intrabar_hard_stops=args.intrabar_hard_stops,
         bars_loader=bars_loader,
         input_snapshots_by_key=input_snapshots,
     )

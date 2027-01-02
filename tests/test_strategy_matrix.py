@@ -112,6 +112,8 @@ def test_loader_can_complete_omitted_early_close_final_bar(monkeypatch):
             "Datetime": datetime(2027, 1, 7, hour, 30, tzinfo=ET),
             "Open": 99.5,
             "Close": 100.0,
+            "High": 100.5,
+            "Low": 99.0,
         })
     action_rows = [{
         "Date": early_day,
@@ -137,6 +139,8 @@ def test_loader_can_complete_omitted_early_close_final_bar(monkeypatch):
     assert len(completed.closes) == 4
     assert completed.closes[-1] == 110.0
     assert completed.opens[-1] == 100.0
+    assert completed.highs[-1] == 110.0
+    assert completed.lows[-1] == 100.0
     assert completed.timestamps[-1].hour == 13
     assert completed.timestamps[-1].minute == 0
     assert completed.estimated_shortened_session_dates == [early_day]
@@ -859,6 +863,123 @@ def test_next_open_rapid_whipsaw_uses_trading_hours_across_overnight_gap():
     assert result.rapid_whipsaw_loss_count == 1
 
 
+def test_intrabar_hard_stop_requires_hourly_lows():
+    with pytest.raises(ValueError, match="highs and lows"):
+        simulate_controlled_strategy_next_open(
+            [ts(4, 10)],
+            [100.0],
+            opens=[100.0],
+            seed_closes=[100.0] * 20,
+            buy_rise=0.01,
+            sell_drop=0.05,
+            hard_stop_from_entry=0.02,
+            budget_usd=1_000,
+            intrabar_hard_stops=True,
+        )
+
+
+def test_intrabar_hard_stop_exits_before_unfilled_close_signal():
+    close_times = [ts(4, 10), ts(4, 11), ts(4, 12)]
+    open_times = [ts(4, 9), ts(4, 10), ts(4, 11)]
+    kwargs = dict(
+        opens=[99.0, 99.0, 100.0],
+        open_timestamps=open_times,
+        highs=[100.0, 101.0, 101.0],
+        lows=[98.5, 98.5, 98.0],
+        seed_closes=[100.0] * 20,
+        buy_rise=0.01,
+        sell_drop=0.05,
+        hard_stop_from_entry=0.02,
+        budget_usd=2_000,
+    )
+
+    close_only = simulate_controlled_strategy_next_open(
+        close_times,
+        [99.0, 100.0, 95.0],
+        **kwargs,
+    )
+    intrabar = simulate_controlled_strategy_next_open(
+        close_times,
+        [99.0, 100.0, 95.0],
+        **kwargs,
+        intrabar_hard_stops=True,
+    )
+
+    assert close_only.round_trips == 0
+    assert len(close_only.unfilled_orders) == 1
+    assert intrabar.round_trips == 1
+    assert intrabar.intrabar_hard_stop_exit_count == 1
+    assert intrabar.intrabar_hard_stop_close_confirmed_exit_count == 1
+    assert intrabar.intrabar_hard_stop_intraday_recovery_exit_count == 0
+    assert [order["side"] for order in intrabar.orders] == ["BUY", "SELL"]
+    stop_order = intrabar.orders[-1]
+    assert stop_order["intrabar"] is True
+    assert stop_order["reference_price"] == pytest.approx(stop_order["hard_stop_trigger"])
+    assert stop_order["timestamp_basis"] == "bar_end_upper_bound_intrabar_time_unknown"
+    assert intrabar.closed_roundtrip_hours == pytest.approx([1.0])
+
+
+def test_intrabar_hard_stop_uses_open_when_next_bar_gaps_through_stop():
+    close_times = [ts(4, 10), ts(4, 11), ts(4, 12)]
+    open_times = [ts(4, 9), ts(4, 10), ts(4, 11)]
+    result = simulate_controlled_strategy_next_open(
+        close_times,
+        [100.0, 100.5, 98.0],
+        opens=[99.5, 100.5, 98.0],
+        open_timestamps=open_times,
+        highs=[100.5, 101.0, 98.5],
+        lows=[99.0, 100.0, 97.5],
+        seed_closes=[100.0] * 19 + [99.0],
+        buy_rise=0.01,
+        sell_drop=0.05,
+        hard_stop_from_entry=0.02,
+        budget_usd=2_000,
+        intrabar_hard_stops=True,
+    )
+
+    assert result.round_trips == 1
+    stop_order = result.orders[-1]
+    assert stop_order["side"] == "SELL"
+    assert stop_order["intrabar"] is True
+    assert stop_order["reference_price"] == pytest.approx(98.0)
+    assert stop_order["reference_price"] < stop_order["hard_stop_trigger"]
+
+
+def test_intrabar_hard_stop_can_fire_when_close_recovers_above_trigger():
+    close_times = [ts(4, 10), ts(4, 11), ts(4, 12)]
+    open_times = [ts(4, 9), ts(4, 10), ts(4, 11)]
+    kwargs = dict(
+        opens=[99.0, 99.0, 100.0],
+        open_timestamps=open_times,
+        highs=[100.0, 101.0, 101.0],
+        lows=[98.5, 98.5, 98.0],
+        seed_closes=[100.0] * 20,
+        buy_rise=0.01,
+        sell_drop=0.05,
+        hard_stop_from_entry=0.02,
+        budget_usd=2_000,
+    )
+
+    close_only = simulate_controlled_strategy_next_open(
+        close_times,
+        [99.0, 100.0, 98.5],
+        **kwargs,
+    )
+    intrabar = simulate_controlled_strategy_next_open(
+        close_times,
+        [99.0, 100.0, 98.5],
+        **kwargs,
+        intrabar_hard_stops=True,
+    )
+
+    assert close_only.round_trips == 0
+    assert close_only.unfilled_orders == []
+    assert intrabar.round_trips == 1
+    assert intrabar.intrabar_hard_stop_close_confirmed_exit_count == 0
+    assert intrabar.intrabar_hard_stop_intraday_recovery_exit_count == 1
+    assert intrabar.orders[-1]["close_confirmed_stop"] is False
+
+
 def test_next_open_final_bar_signal_remains_unfilled():
     result = simulate_controlled_strategy_next_open(
         [ts(4, 10), ts(4, 11)],
@@ -933,6 +1054,38 @@ def test_matrix_reports_recursive_next_open_metrics():
     assert variant["recursive_next_open_portfolio_return"] is not None
     assert variant["mean_recursive_next_open_edge_delta"] is not None
     assert "recursive next-open simulation" in report["execution_model"]
+
+
+def test_matrix_can_run_intrabar_hard_stop_sensitivity():
+    close_times = [ts(4, 10), ts(4, 11), ts(4, 12)]
+    open_times = [ts(4, 9), ts(4, 10), ts(4, 11)]
+    bars = {
+        "AAA": SymbolBars(
+            close_times,
+            [99.0, 100.0, 95.0],
+            [100.0] * 20,
+            opens=[99.0, 99.0, 100.0],
+            open_timestamps=open_times,
+            highs=[100.0, 101.0, 101.0],
+            lows=[98.5, 98.5, 98.0],
+        )
+    }
+
+    report = run_strategy_matrix(
+        bars_by_symbol=bars,
+        variants=[StrategyVariant("hard", 0.01, 0.05, hard_stop_from_entry=0.02)],
+        symbol_settings={},
+        budget_usd=2_000,
+        sleeve_count=1,
+        intrabar_hard_stops=True,
+    )
+
+    row = report["variants"][0]["per_symbol"][0]
+    assert row["recursive_next_open_intrabar_hard_stop_exit_count"] == 1
+    assert row["recursive_next_open_intrabar_hard_stop_close_confirmed_exit_count"] == 1
+    assert report["variants"][0]["recursive_next_open_intrabar_hard_stop_exit_count"] == 1
+    assert report["variants"][0]["recursive_next_open_intrabar_hard_stop_close_confirmed_exit_count"] == 1
+    assert "hourly lows" in report["intrabar_hard_stop_model"]
 
 
 def test_matrix_reports_nonstandard_session_coverage():

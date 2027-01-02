@@ -23,7 +23,13 @@ def _bars_fixture() -> SymbolBars:
     # Flat decision bars keep the fixture trade-free; the aggregation contract,
     # not order behavior, is what this module-level test is exercising.
     times = [datetime(2027, 1, 4, hour, 30, tzinfo=ET) for hour in range(9, 14)]
-    return SymbolBars(times, [100.0] * len(times), [100.0] * 20)
+    return SymbolBars(
+        times,
+        [100.0] * len(times),
+        [100.0] * 20,
+        highs=[101.0] * len(times),
+        lows=[99.0] * len(times),
+    )
 
 
 def test_parse_study_window_validates_label_dates_and_order():
@@ -189,6 +195,8 @@ def test_write_strategy_study_outputs_writes_window_and_summary_files(tmp_path):
     assert len(snapshot["decision_timestamps"]) == 5
     assert snapshot["closes"] == [100.0] * 5
     assert snapshot["opens"] is None
+    assert snapshot["highs"] == [101.0] * 5
+    assert snapshot["lows"] == [99.0] * 5
     assert snapshot["estimated_shortened_session_dates"] == []
     assert snapshot["skipped_shortened_session_dates"] == []
     assert manifest["input_snapshots"] == [{
@@ -222,6 +230,8 @@ def test_input_snapshots_roundtrip_and_replay_without_loader(tmp_path):
     assert bars.closes == [100.0] * 5
     assert bars.seed_closes == [100.0] * 20
     assert len(bars.timestamps) == 5
+    assert bars.highs == [101.0] * 5
+    assert bars.lows == [99.0] * 5
 
     def forbidden_loader(symbol, *, start, end):
         raise AssertionError("snapshot replay must not download")

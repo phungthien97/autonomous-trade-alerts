@@ -1014,13 +1014,29 @@ grouping/causality/outage presentation without disrupting the baseline.
     close-based; signals are not revalidated at the open; and an order signaled
     at the final close of a session is assumed to fill at the next session's
     first Yahoo hourly open. That is deliberately a sensitivity model, not an
-    exact production model: it does not reproduce live queue expiry and
+    exact production model: apart from the optional static hard-stop
+    sensitivity below, it does not reproduce live queue expiry and
     recalculation, worker decision latency, intrabar movement after the open,
     opening auctions, partial fills, liquidity constraints, or broker-specific
     market-order behavior. For contiguous intraday bars, the inferred close
     time and the next bar-open timestamp are effectively the same instant, so
     the model mainly measures close-versus-next-print movement plus overnight
     opening gaps rather than a multi-minute execution delay.
+  - Intrabar hard-stop sensitivity: the loader and input snapshots now retain
+    Yahoo hourly high/low values. With `--intrabar-hard-stops`, recursive
+    next-open simulations for hard-stop variants treat the static stop from
+    entry as a resting intraday stop-market order: a bar low at or below the
+    stop triggers it, a gap-through open uses the open as the reference fill,
+    and otherwise the stop price is used before applying adverse slippage and
+    commissions. This is still not a full intraday-path simulation. Hourly
+    bars do not reveal exact event times, so the recorded stop timestamp is the
+    bar end (an upper-bound duration) and rapid-whipsaw counts involving those
+    stops are lower-bound classifications, and time-in-market for a stopped
+    bar remains a full-bar upper bound. Trailing and breakeven exits remain
+    close-generated; they are not intrabar trailing-stop simulations. The
+    estimated final early-close bar uses only its estimated open/close as a
+    narrow high/low range, so intrabar sensitivity can undercount stop touches
+    on those synthetic bars.
 
   Reproducibility artifacts:
 
@@ -1044,7 +1060,7 @@ grouping/causality/outage presentation without disrupting the baseline.
       --variant-spec research/item7_variants.json \
       --budget-usd 10000 --sleeve-count 5 \
       --buy-slippage-bps 6.7276 --sell-slippage-bps 50 \
-      --corporate-actions --complete-shortened-sessions \
+      --corporate-actions --complete-shortened-sessions --intrabar-hard-stops \
       --outdir /tmp/item7-production-cost-study
     ```
 
@@ -1052,16 +1068,20 @@ grouping/causality/outage presentation without disrupting the baseline.
     `summary.csv`, `variant_summary.json`, `variant_summary.csv`,
     `manifest.json`, and `inputs/<window>_<symbol>.json` snapshots. Each input
     snapshot records the complete effective model input consumed by the
-    simulator: seed closes, evaluation closes/opens, raw Yahoo bar-start
+    simulator: seed closes, evaluation closes/opens/highs/lows, raw Yahoo bar-start
     timestamps, inferred bar-end decision timestamps, shortened-session
     estimated/skipped dates, and the corporate-action amounts in simulator
     units. The manifest records a SHA-256 hash for each snapshot. Yahoo
     downloads are still external inputs on the original run, but a study can
     be replayed without new downloads by adding
     `--use-input-snapshots <prior-outdir>/inputs` while keeping the same
-    symbols, windows, variants, budget, and cost arguments.
+    symbols, windows, variants, budget, and cost arguments. The exact-input
+    close-only-stop versus intrabar-stop comparison below was produced by
+    replaying the same snapshots once without and once with
+    `--intrabar-hard-stops`; rows for variants without hard stops were
+    identical, confirming that the sensitivity is isolated to those variants.
 
-  Production-cost results:
+  Primary same-close production-cost results:
 
   | Variant | Mean window return | Mean own-B/H edge | Round trips | Rapid whipsaws | Large losses | Portfolio drawdown mean/worst |
   |---|---:|---:|---:|---:|---:|---:|
@@ -1086,13 +1106,30 @@ grouping/causality/outage presentation without disrupting the baseline.
   | Same + 2.5% hard stop | +9.34% / -7.51% | +9.66% / -7.18% | +0.32 pp | 230 | 13 / 75 |
   | Uniform 3% buy / 4% sell, 2 confirmations | +9.20% / -7.64% | +9.12% / -7.73% | -0.08 pp | 244 | 6 / 85 |
 
+  Intrabar hard-stop sensitivity using the same snapshots and production-cost
+  assumptions. “Stops” are counted as close-confirmed when the bar close was
+  also at/below the stop, versus intraday-recovery exits where the low touched
+  the stop but the close recovered above it. Rapid-whipsaw counts involving
+  intrabar stops are lower bounds because exact intrabar times are unknown.
+
+  | Variant | Close-only-stop recursive return / edge | Intrabar-stop recursive return / edge | Round trips | Stops (confirmed / recovery) | Rapid / large losses | Recursive drawdown mean / worst |
+  |---|---:|---:|---:|---:|---:|---:|
+  | Uniform 3% buy / 5% sell, 2 confirmations | +9.00% / -7.85% | **+9.00% / -7.85%** | 205 | 0 / 0 | 3 / 89 | 14.2% / 24.7% |
+  | Same + 1.75% hard stop | +8.07% / -8.77% | **+2.46% / -14.38%** | 305 | 117 / 112 | **46 / 16** | 11.9% / 20.4% |
+  | Same + 2% hard stop | +9.05% / -7.80% | **+2.32% / -14.53%** | 293 | 106 / 107 | **33 / 20** | 12.7% / 21.3% |
+  | Same + 2.25% hard stop | +9.18% / -7.67% | **+3.31% / -13.53%** | 280 | 88 / 105 | **26 / 21** | 12.6% / 19.8% |
+  | Same + 2.5% hard stop | +9.66% / -7.18% | **+4.66% / -12.19%** | 264 | 83 / 88 | **19 / 34** | 12.5% / 20.6% |
+
   Two terminal unfilled orders occurred across the full 39-variant recursive
   run: one for the 3%/4% confirm-2 variant and one for its 3% breakeven-stop
   counterpart. The headline variants otherwise ended with no unfilled
   recursive orders. Terminal unfilled intents are reported separately rather
   than silently treated as filled.
 
-  Cost sensitivity for the two main wide-band variants:
+  Cost sensitivity for the two main wide-band variants. These rows use the
+  same-close research approximation and do **not** include intrabar stop
+  triggers; interpret the hard-stop column together with the intrabar
+  sensitivity above:
 
   | SELL slippage | 3%/5%+confirm2 mean return / large losses | +2% hard stop mean return / large losses |
   |---:|---:|---:|
@@ -1112,20 +1149,23 @@ grouping/causality/outage presentation without disrupting the baseline.
     still sacrifice raw upside: even the best wide variants have negative mean
     own-buy-and-hold edge. The main 3%/5%+confirm2 variant was positive in only
     three of five windows, so this is not regime-proof validation.
-  - Recursive next-open execution changed mean returns only modestly, but it
-    did change path-dependent risk counts slightly because fills alter later
-    state. Current settings moved from `-7.73%` to `-7.98%`; the 3%/5%
-    confirm-2 variant from `+9.22%` to `+9.00%`; and the 2% hard-stop variant
-    from `+9.13%` to `+9.05%`. Recursive next-open edge remained materially
-    negative: `-24.83%`, `-7.85%`, and `-7.80%`, respectively. Across all 39
-    tested variants, none had positive recursive mean own-buy-and-hold edge
-    and none was positive in more than three of the five windows. Some wider
-    hard-stop variants improved modestly under next-open fills (for example,
-    the 2.5% hard stop moved from `+9.34%` to `+9.66%`), but this is
-    regime/path noise rather than validation: even that variant's recursive
-    mean edge remained `-7.18%`.
+  - Without intrabar stop modeling, recursive next-open execution changed
+    mean returns only modestly, but it did change path-dependent risk counts
+    slightly because fills alter later state. Current settings moved from
+    `-7.73%` to `-7.98%`; the 3%/5% confirm-2 variant from `+9.22%` to
+    `+9.00%`; and the 2% hard-stop variant from `+9.13%` to `+9.05%`.
+    Recursive next-open edge remained materially negative: `-24.83%`, `-7.85%`,
+    and `-7.80%`, respectively. Across all 39 tested variants, none had
+    positive recursive mean own-buy-and-hold edge and none was positive in
+    more than three of the five windows. Some wider hard-stop variants improved
+    modestly under next-open fills before intrabar modeling (for example, the
+    2.5% hard stop moved from `+9.34%` to `+9.66%`), but this was regime/path
+    noise rather than validation: even that variant's recursive mean edge
+    remained `-7.18%` before intrabar stops and worsened to `-12.19%` with
+    them.
   - The older first-order estimate remains useful as a gross timing-exposure
-    diagnostic and broadly agreed with the recursive means: it estimated
+    diagnostic and broadly agreed with the close-only-stop recursive means:
+    it estimated
     `-8.14%`, `+8.91%`, and `+9.31%` for the same three headline variants.
     The next-open cost was not uniformly adverse because prices sometimes
     rebound after sell-trigger bars, improving delayed sell fills. Net effects
@@ -1136,6 +1176,20 @@ grouping/causality/outage presentation without disrupting the baseline.
     exposure. The recursive simulation is the better path-dependent evidence,
     but still not an exact production execution model. The central
     negative-edge conclusion is unchanged.
+  - Intrabar hard-stop sensitivity materially weakens the case for tight
+    broker-native stops in this hourly strategy. Roughly half of the 2% stops
+    were intraday-recovery exits (107 recovery versus 106 close-confirmed), so
+    the close-only model had missed many noise-triggered exits. The 2% stop
+    still reduced large recursive cycles from 59 to 20, but round trips rose
+    from 243 to 293, lower-bound rapid whipsaws rose from 17 to 33, mean
+    recursive return fell from +9.05% to +2.32%, and mean recursive own-B/H
+    edge worsened from -7.80% to -14.53%. Wider 2.25%/2.5% stops reduced the
+    churn cost but still lost several points of mean recursive return and
+    remained materially negative versus own-symbol buy-and-hold. Worst
+    recursive portfolio drawdown improved modestly (for example, 23.1% to
+    21.3% for the 2% stop), while mean drawdown was roughly unchanged. In this
+    sample the stops therefore behaved like costly partial insurance rather
+    than a source of positive active-trading edge.
   - Completing the omitted early-close half hours changed the production-cost
     results only modestly after correct split-unit reconciliation: current
     settings moved from -7.67% to -7.73%, the 3%/5% confirm-2 variant was
@@ -1159,20 +1213,23 @@ grouping/causality/outage presentation without disrupting the baseline.
     negative. The correction improves measurement accuracy but does not change
     the qualitative conclusions.
   - The cross-window robustness evidence is weaker than the headline mean
-    returns. In the tested 39-variant superset, no variant was positive in more
+    returns. In the primary same-close tested 39-variant superset, no variant was positive in more
     than three of the five windows. The best-return variant also changed in
     every window (`b4_s2_c2`, `b4_s3_c1`, `b3_s4_c2`, `b2_s5_c1`, and
     `b3_s5_c2_hard1p75`, respectively). The positive mean results are therefore
     partly concentrated in favorable regimes rather than proof of a stable
     active-trading edge.
-  - The research-only 2% hard stop from entry is the most promising loss-control
-    mechanism tested. Across the production-cost assumption it reduced large
-    losses from 88 to 59 and portfolio drawdown from 14.2%/25.0% to 12.6%/23.3%
-    without materially reducing mean return. The cost is a small number of
-    rapid controlled losses (15 across all windows under corrected
-    trading-hour accounting). A 2.25% stop is an intermediate tradeoff. This
-    is **not** live behavior and would require a carefully reviewed design,
-    implementation, and operator approval after the controlled baseline.
+  - The research-only hard stop from entry remains a loss-control tradeoff,
+    not a validated improvement. In the same-close approximation it appeared
+    to reduce large losses with little return cost, but that approximation was
+    materially optimistic because it could not see intraday stop touches.
+    Under the intrabar sensitivity it still reduced large recursive losses
+    substantially, yet increased churn/whipsaws, gave up several points of mean
+    recursive return, and did not improve mean drawdown materially. A wider
+    2.25%-2.5% stop reduced the churn cost but diluted protection. This is
+    **not** live behavior and would require a carefully reviewed design,
+    implementation, and operator approval after the controlled baseline; the
+    current evidence does not justify treating it as a free risk reduction.
   - Breakeven-stop and tighter trailing-exit variants did not provide a free
     improvement: breakeven stops changed large-loss counts little, while tight
     trailing exits reduced some large losses only at the cost of materially
@@ -1180,9 +1237,11 @@ grouping/causality/outage presentation without disrupting the baseline.
   - No tested parameter family satisfies the strict Stage-1 loss constraints
     or proves positive active-trading edge. In particular, hourly close-only
     exits cannot reliably bound losses through opening gaps or fast intraday
-    moves. Any future hard-stop design must therefore consider broker-native
-    or more timely intraday exit mechanisms rather than merely adding another
-    hourly close condition.
+    moves. Broker-native or timelier intraday stops can reduce large-cycle
+    frequency, but the new sensitivity shows that they may do so by converting
+    intraday noise into repeated realized losses. Any future design must
+    evaluate that insurance cost explicitly rather than assuming tighter exits
+    are inherently superior.
   - Per the agreed baseline policy, these results do **not** authorize changing
     production thresholds during the active controlled baseline. They are
     evidence for the post-baseline operator review.
@@ -1274,9 +1333,11 @@ grouping/causality/outage presentation without disrupting the baseline.
     current hourly matrix. Its results are research
     evidence only: it uses hourly reference prices and the shared
     fee/slippage model. Its recursive next-open sensitivity approximates
-    close-versus-next-open execution, but does not reproduce live queueing,
-    exact opening auctions, worker latency, intrabar movement, or episodic
-    broker-specific decision-to-fill market movement.
+    close-versus-next-open execution and can optionally evaluate static
+    entry-relative hard stops from hourly lows, but does not reproduce live
+    queueing, exact opening auctions, worker latency, intrabar trailing-stop
+    paths, partial fills, liquidity constraints, or episodic broker-specific
+    decision-to-fill market movement.
   - No real-money enablement occurs without a passing forward-test review.
 
 ---
