@@ -108,7 +108,7 @@ def build_regular_session_verification(
     account_id: str,
     *,
     since_utc: datetime | None = None,
-    since_hours: float = 36.0,
+    since_hours: float = 72.0,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Build a read-only evidence snapshot for queue expiry/open verification.

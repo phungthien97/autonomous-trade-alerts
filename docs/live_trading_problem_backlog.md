@@ -2045,6 +2045,75 @@ grouping/causality/outage presentation without disrupting the baseline.
   failure was the expected New Year holiday/non-RTH `no_prices` data gap. No
   queue-expiry evidence exists yet because no parked row existed.
 
+  **Read-only verification procedure — prepared 2027-01-02.**
+
+  The deployed `scripts/verify_regular_session_open.py` collector gathers
+  queue, expiry-audit, worker-cycle, outage, position/order-counter, risk,
+  baseline-metadata, and operations evidence without connecting to the broker
+  or mutating trading state. It writes only timestamped evidence artifacts
+  under the explicitly supplied `--out-dir`.
+
+  On the VPS, run it shortly before the next regular-session open (expected
+  2027-01-04 14:30 UTC, subject to the NYSE calendar):
+
+  ```bash
+  cd /opt/autonomous-trade-alerts
+  /opt/autonomous-trade-alerts-venv/bin/python scripts/verify_regular_session_open.py \
+    --state-root /var/lib/autonomous-trade-alerts/paper \
+    --account-id DUR235447 \
+    --label preopen \
+    --out-dir /var/lib/autonomous-trade-alerts/paper/verification/regular-session-open
+  ```
+
+  Run it again promptly after the first data-bearing regular-hours worker
+  cycle. The worker timer runs every five minutes, so for a normal open this
+  should be after about 14:35-14:40 UTC:
+
+  ```bash
+  cd /opt/autonomous-trade-alerts
+  /opt/autonomous-trade-alerts-venv/bin/python scripts/verify_regular_session_open.py \
+    --state-root /var/lib/autonomous-trade-alerts/paper \
+    --account-id DUR235447 \
+    --label postopen \
+    --out-dir /var/lib/autonomous-trade-alerts/paper/verification/regular-session-open
+  ```
+
+  Inspect the printed summary plus
+  `verification/regular-session-open/latest-preopen.json` and
+  `latest-postopen.json` under the Paper state root. Interpretation:
+
+  - `expiry_evidence_ok`: positive closure evidence — at least one
+    `queue_dropped` audit row has payload reason `stale_outside_rth_intent`
+    or a latest-cycle `queue:<symbol>:expired` action exists, and the queue is
+    empty.
+  - `no_parked_queue_evidence`: the queue was already empty and no natural
+    parked row expired; item 18 remains evidence-blocked rather than closed.
+  - `waiting_for_regular_data_cycle`: wait for a regular-hours cycle with
+    broker market data; this is not negative evidence.
+  - `review_required_queue_still_present` or `review_required_file_errors`:
+    inspect manually before drawing conclusions.
+  - `incident_queue_fill_detected`: a `queue:<symbol>:filled` action is
+    present. Preserve artifacts, pause the worker, and investigate before
+    further trading. A conservative first response is:
+
+    ```bash
+    touch /var/lib/autonomous-trade-alerts/paper/live-worker.pause
+    systemctl stop live-worker.timer
+    ```
+
+  The default audit lookback is 72 hours so weekend opens are covered. Run
+  the post-open snapshot promptly because `queue:<symbol>:filled` detection
+  uses the latest-cycle action list, which later cycles can overwrite. The
+  audit's `queue_dropped` rows are the durable positive expiry evidence. A
+  2027-01-02 deployment smoke run wrote only the evidence artifacts and left
+  the live queue/state/cycle/outage/risk/baseline/audit file hashes
+  unchanged.
+
+  For the item-7 baseline half of the same review, continue using the
+  existing report command documented in item 7; it is intentionally separate
+  because it writes the baseline report artifact and can perform benchmark
+  interpretation work unrelated to queue expiry.
+
   **Fix direction.** The implemented conservative direction is to delete direct execution of parked intents and recalculate fresh decisions at the open. Any future attempt to restore executable queued orders must be treated as a new design review: it would need expiry, current-book membership, affordability, target membership, minute-oracle freshness, hard-budget drift, daily-cap enforcement, ordinary post-fill bookkeeping, and crash-safe consumption before submission.
 
   **Acceptance criteria.** No code path reconstructs or submits persisted queued intents. Regression tests cover oversized queued buys, queued sells, removed-symbol buys, stale intent expiry, counter/first-entry bookkeeping, provenance preservation, and fresh recalculated orders after expiry. Any fresh recalculated order must update counters, first-entry state, audit, and reconciliation exactly like an ordinary order. Closure additionally requires deployment to the VPS and production evidence that parked rows expire without order submission.

@@ -39,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state-root", type=Path, required=True)
     parser.add_argument("--account-id", required=True)
     parser.add_argument("--since-utc", help="include audit rows at/after this ISO timestamp; default is --since-hours before now")
-    parser.add_argument("--since-hours", type=float, default=36.0)
+    parser.add_argument("--since-hours", type=float, default=72.0)
     parser.add_argument("--label", default="manual", help="artifact label such as preopen or postopen")
     parser.add_argument("--out-dir", type=Path, help="write timestamped evidence JSON here; omitted means print-only")
     parser.add_argument("--json", action="store_true", help="print the complete JSON report")
