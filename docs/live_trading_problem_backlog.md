@@ -2304,9 +2304,11 @@ grouping/causality/outage presentation without disrupting the baseline.
 
   Run it again promptly after the first data-bearing regular-hours worker
   cycle. The worker timer runs every five minutes, but the first cycle after
-  the 14:30 UTC open is expected to be in the hourly-data warmup/delay window.
-  Treat roughly 15:45 UTC as the earliest normal time for a data-bearing
-  hourly cycle, then retry every 5-10 minutes if the report still says
+  the 14:30 UTC open is still in the hourly-data warmup/delay window. On a
+  normal open the first confirmed opening-hour bar may appear at roughly
+  15:15 UTC with delayed Paper data, and the conservative warmup window can
+  extend to about 15:45 UTC. Start checking around 15:15 UTC, then retry
+  every 5-10 minutes if the report still says
   `waiting_for_regular_data_cycle`:
 
   ```bash
