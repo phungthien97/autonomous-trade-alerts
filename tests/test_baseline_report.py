@@ -133,6 +133,9 @@ def test_baseline_status_report_has_stage_calendar_and_progress(tmp_path):
     assert report["stage1"]["end_date"] == "2027-01-14"
     assert report["stage2"]["end_date"] == "2027-03-01"
     assert report["valuation"]["status"] == "no_valuation_snapshots"
+    methodology = report["valuation_measurement_methodology"]
+    assert methodology["raw_rows"] == "append_only_not_rewritten"
+    assert "minute-oracle" in methodology["current_snapshot_method"]
     assert report["whole_share_efficiency"]["zero_quantity_buy_signal_count"] == 0
 
 

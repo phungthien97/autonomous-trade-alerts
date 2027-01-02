@@ -25,6 +25,11 @@ class LivePaths:
         return base / "state_live"
 
     @property
+    def registry_path(self) -> Path:
+        base = self.project_root if self.project_root is not None else ROOT
+        return base / "bot_accounts.json"
+
+    @property
     def config_path(self) -> Path:
         return self.state_dir / "config.json"
 

@@ -449,6 +449,12 @@ def build_baseline_status_report(
             "allocation_target_errors": target_errors[:25],
         },
         "valuation": valuation,
+        "valuation_measurement_methodology": {
+            "raw_rows": "append_only_not_rewritten",
+            "current_snapshot_method": "end-of-cycle timestamp; confirmed minute-oracle marks preferred with hourly/saved-mark fallback",
+            "pre_97bb73a_rows": "may be backdated to worker-cycle start and may use hourly decision-price marks",
+            "delay_limitation": "Paper minute-oracle marks can still be delayed; they are validated measurement marks, not exact real-time closing prices",
+        },
         "negative_edge_diagnostics": negative_edge,
         "benchmark": benchmark,
     }

@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from app.accounts import AccountRegistry, BotAccount
 from app.audit.log import AuditLog
 from app.broker import InMemoryBroker
 from app.live.config import LiveConfig, SymbolParams, load_live_config, save_live_config
@@ -63,7 +64,6 @@ def test_early_rth_hourly_warmup_window() -> None:
 def _prepare_cli_worker_root(tmp_path, monkeypatch, *, account_id: str = "DUR235447") -> None:
     import app.paths as paths_module
     from app import live_worker
-    from app.accounts import AccountRegistry, BotAccount
 
     monkeypatch.setattr(live_worker, "ROOT", tmp_path)
     monkeypatch.setattr(paths_module, "ROOT", tmp_path)
@@ -214,6 +214,39 @@ def test_baseline_valuation_prefers_confirmed_minute_marks(tmp_path, monkeypatch
     assert rows[-1]["position_value_usd"] == pytest.approx(quantity * 105.0)
     state = json.loads(paths.state_path.read_text(encoding="utf-8"))
     assert state["invested_usd"] == pytest.approx(quantity * 102.0)
+
+
+@pytest.mark.parametrize(("stock_source", "expected"), [("automatic", "Automatic"), ("manual", "Manual")])
+def test_worker_fill_source_uses_state_root_account_registry(tmp_path, monkeypatch, stock_source, expected) -> None:
+    monkeypatch.setenv("LIVE_TRADING_CONFIRM", "YES")
+    account_id = "DUR235447"
+    paths = LivePaths(project_root=tmp_path, account_id=account_id)
+    paths.state_dir.mkdir(parents=True)
+    save_live_config(
+        paths.config_path,
+        LiveConfig(
+            mode=TradingMode.live,
+            symbols=["AAA"],
+            total_cash=1000.0,
+            trading_budget_usd=1000.0,
+            assets=[SymbolParams("AAA", buy_rise_pct=1.0, sell_drop_pct=2.0)],
+            allow_fractional_default=True,
+        ),
+    )
+    AccountRegistry(paths.registry_path).save({
+        account_id: BotAccount(account_id, "Test", 1000.0, stock_source, "ready")
+    })
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+    risk = RiskController(paths.risk_path)
+    audit = AuditLog(paths.audit_log_path)
+    t1 = datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 9, 23, 15, 0, tzinfo=timezone.utc)
+    run_live_once(paths, broker, risk, audit, t1, {"AAA": 100.0}, {"AAA": "2026-09-23T13:00:00+00:00"})
+    run_live_once(paths, broker, risk, audit, t2, {"AAA": 102.0}, {"AAA": "2026-09-23T14:00:00+00:00"})
+
+    fills = [row for row in audit.read_all() if row.get("event_type") == "fill"]
+    assert fills
+    assert fills[-1]["payload"]["source"] == expected
 
 
 @pytest.mark.parametrize("use_account_cash", [True, False])

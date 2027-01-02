@@ -428,7 +428,7 @@ def run_live_once(
     if paths.account_id:
         try:
             from app.accounts import AccountRegistry
-            registry = AccountRegistry((paths.project_root or Path.cwd()) / "bot_accounts.json")
+            registry = AccountRegistry(paths.registry_path)
             record = registry.load().get(paths.account_id)
             if record is not None:
                 decision_source = "Manual" if record.stock_source == "manual" else "Automatic"
