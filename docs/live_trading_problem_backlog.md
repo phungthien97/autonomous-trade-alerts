@@ -4073,6 +4073,11 @@ are numbered here so future audits do not lose them.
   - The ubuntu crontab contains the marker-deduplicated daily 06:24 UTC entry
     using `/home/ubuntu/autonomous-trade-backups/state-snapshots` and
     retention count 30.
+  - A temporary-directory restore drill extracted the first archive with
+    tar's data-safety filter, reproduced exactly 267 regular files, and
+    verified readable nonzero copies of live `config.json`, `state.json`,
+    `risk.json`, and `audit/events.jsonl`; the temporary extraction was
+    removed automatically.
   - Post-install production evidence showed a clean exact-commit checkout,
     dashboard HTTP 200, Gateway/dashboard/worker/Gateway-health units active,
     both Monday tmux evidence sessions present, worker service result
@@ -4080,6 +4085,21 @@ are numbered here so future audits do not lose them.
     symbols zero), queue empty, `orders_today=2`, no worker pause file, and
     the expected weekend cycle `ok=true` /
     `skipped=expected_non_rth_data_unavailable`.
+
+  **Failure-observability amendment.** Commit
+  `4a990696c1f25bd30ed750eb12df3f6ee21b60b0` adds
+  `run_state_backup.sh` and updates the cron entry to use it. The wrapper
+  sources `paper.env` without printing secret values so the backup CLI can
+  send the existing operator email alert when backup creation fails;
+  successful backups remain silent. Alert failure is recorded in the cron JSON
+  output but does not hide the original backup error. Local full suite:
+  `827 passed`; VPS deployment suite: `827 passed`. The refreshed production
+  crontab was reverified, and a manual wrapper run successfully created
+  `paper-state-20270102T175028Z.tar.gz` (`15,777,316` bytes, verified) without
+  sending a success email. Post-deploy production evidence again showed a
+  clean exact checkout, dashboard HTTP 200, expected units active, both Monday
+  tmux sessions present, positions/orders unchanged, no pause file, and the
+  expected weekend worker skip.
 
   **Boundary.** These are same-host recovery snapshots. They help with
   accidental deletion, corruption, or a bad state mutation, but do not by
