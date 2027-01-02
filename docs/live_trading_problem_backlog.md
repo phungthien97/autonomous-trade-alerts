@@ -1113,9 +1113,12 @@ grouping/causality/outage presentation without disrupting the baseline.
   - The corrected bar-end timestamp semantics expose a separate limitation of
     the opening-exclusion variants: Yahoo's first regular-session hourly
     decision close is already about 10:30 ET, so a 30-minute opening exclusion
-    does not bind in this hourly matrix. The `open30` rows should therefore be
-    interpreted as duplicates of their non-opening-exclusion counterparts in
-    this dataset, not as evidence about opening-range avoidance.
+    does not bind in this hourly matrix. Matrix output now exposes
+    `opening_exclusion_binding`, `opening_exclusion_binding_symbol_count`, and
+    `opening_exclusion_nonbinding_symbol_count` so this cannot be mistaken for
+    evidence silently. The `open30` rows should therefore be interpreted as
+    duplicates of their non-opening-exclusion counterparts in this dataset,
+    not as evidence about opening-range avoidance.
   - Correcting for cash dividends and split-adjusted price units had only a
     modest effect here: mean returns rose by roughly 0.05–0.13 percentage
     points for the headline variants, own-symbol buy-and-hold rose from
@@ -1231,9 +1234,12 @@ grouping/causality/outage presentation without disrupting the baseline.
   - A ZSP CAD total-return comparison exists and includes benchmark
     distributions rather than using price return alone.
   - An offline strategy-matrix runner can compare current and wider bands,
-    opening-entry exclusions, multi-close entry confirmation, minimum holding
-    periods, and cooldowns using whole-share fee-aware sleeves. Its results are
-    research evidence only: it uses hourly reference prices and the shared
+    multi-close entry confirmation, minimum holding periods, and cooldowns
+    using whole-share fee-aware sleeves. It can parameterize opening-entry
+    exclusions and must report whether those exclusions actually bind, but
+    true opening-range validation requires finer-resolution data than the
+    current hourly matrix. Its results are research
+    evidence only: it uses hourly reference prices and the shared
     fee/slippage model. Its recursive next-open sensitivity approximates
     close-versus-next-open execution, but does not reproduce live queueing,
     exact opening auctions, worker latency, intrabar movement, or episodic

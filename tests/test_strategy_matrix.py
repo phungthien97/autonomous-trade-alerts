@@ -252,6 +252,27 @@ def test_opening_exclusion_skips_first_regular_hour_entry():
     assert result.orders[0]["timestamp"] == times[1].isoformat()
 
 
+def test_matrix_reports_whether_opening_exclusion_can_bind():
+    times = [datetime(2027, 1, 4, 10, 30, tzinfo=ET), datetime(2027, 1, 4, 11, 30, tzinfo=ET)]
+    bars = {"AAA": SymbolBars(times, [101.5, 101.5], [100.0] * 20)}
+    report = run_strategy_matrix(
+        bars_by_symbol=bars,
+        variants=[
+            StrategyVariant("open30", 0.01, 0.02, entry_start_minutes_after_open=30),
+            StrategyVariant("no_exclusion", 0.01, 0.02),
+        ],
+        symbol_settings={},
+        budget_usd=2_000,
+    )
+    open30 = report["variants"][0]
+    row = open30["per_symbol"][0]
+    assert row["entry_start_minutes_after_open"] == 30
+    assert row["opening_exclusion_binding"] is False
+    assert open30["opening_exclusion_binding_symbol_count"] == 0
+    assert open30["opening_exclusion_nonbinding_symbol_count"] == 1
+    assert report["variants"][1]["per_symbol"][0]["opening_exclusion_binding"] is None
+
+
 def test_two_entry_confirmations_delay_buy_until_second_qualifying_close():
     seed = [100.0] * 20
     prices = [101.5, 101.5, 101.5]

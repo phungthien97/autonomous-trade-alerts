@@ -1079,6 +1079,14 @@ def run_strategy_matrix(
                 recursive_simulations.append((bars, recursive_result))
             simulations.append((bars, result))
             row = _metrics_row(symbol, result)
+            row["entry_start_minutes_after_open"] = int(variant.entry_start_minutes_after_open)
+            row["opening_exclusion_binding"] = (
+                any(
+                    minutes is not None and minutes < variant.entry_start_minutes_after_open
+                    for minutes in (_minutes_after_open(ts) for ts in bars.timestamps)
+                )
+                if variant.entry_start_minutes_after_open > 0 else None
+            )
             row.update(estimate_next_open_execution_cost(
                 bars.closes,
                 bars.opens,
@@ -1262,6 +1270,8 @@ def run_strategy_matrix(
             ),
             "recursive_next_open_portfolio_max_drawdown": recursive_portfolio_max_drawdown if recursive_complete else None,
             "recursive_next_open_symbol_count": len(recursive_rows),
+            "opening_exclusion_binding_symbol_count": sum(1 for row in per_symbol if row.get("opening_exclusion_binding") is True),
+            "opening_exclusion_nonbinding_symbol_count": sum(1 for row in per_symbol if row.get("opening_exclusion_binding") is False),
             "zero_quantity_signals": sum(int(row["zero_quantity_signals"]) for row in per_symbol),
             "rapid_whipsaw_loss_count": sum(int(row["rapid_whipsaw_loss_count"]) for row in per_symbol),
             "large_cycle_loss_count": sum(int(row["large_cycle_loss_count"]) for row in per_symbol),
@@ -1340,6 +1350,7 @@ def flatten_matrix_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "recursive_next_open_rapid_whipsaw_loss_count",
                 "recursive_next_open_large_cycle_loss_count",
                 "recursive_next_open_time_in_market_pct", "recursive_next_open_max_drawdown",
+                "entry_start_minutes_after_open", "opening_exclusion_binding",
                 "time_in_market_pct",
                 "max_drawdown", "bh_max_drawdown", "mean_closed_roundtrip_pnl",
                 "strategy_final_value", "bh_final_value",
