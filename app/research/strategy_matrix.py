@@ -19,7 +19,7 @@ from app.atomic import write_text_atomic
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
-from app.data import download_hourly
+from app.data import download_daily_actions, download_hourly
 from app.fees import FeeSchedule, default_ibkr_us_stock_schedule, ibkr_us_stock_schedule
 from app.live.config import load_live_config
 from app.picker.simulator import SEED_BAR_COUNT, _buy_quantity, _commission_fees
@@ -61,6 +61,9 @@ class SymbolBars:
     timestamps: list[datetime]
     closes: list[float]
     seed_closes: list[float]
+    dividends_by_date: Mapping[date, float] = field(default_factory=dict)
+    splits_by_date: Mapping[date, float] = field(default_factory=dict)
+    corporate_actions_enabled: bool = False
 
 
 @dataclass
@@ -84,6 +87,8 @@ class ControlledSimulationResult:
     closed_roundtrip_hours: list[float] = field(default_factory=list)
     bars_held: int = 0
     bars_total: int = 0
+    dividends_received: float = 0.0
+    bh_dividends_received: float = 0.0
     max_drawdown: float = 0.0
     bh_max_drawdown: float = 0.0
     equity_curve: list[float] = field(default_factory=list)
@@ -105,13 +110,19 @@ def _max_drawdown(equity_curve: Sequence[float]) -> float:
     return worst
 
 
+def _bar_local_date(ts: datetime) -> date:
+    return ts.astimezone(ET).date() if isinstance(ts, datetime) and ts.tzinfo else ts.date()
+
+
 def _strategy_equity_curve(
+    timestamps: Sequence[datetime],
     prices: Sequence[float],
     *,
     budget_usd: float,
     orders: Sequence[Mapping[str, Any]],
+    dividends_by_date: Mapping[date, float] | None = None,
 ) -> list[float]:
-    """Post-transaction close equity curve reconstructed from the order log."""
+    """Post-transaction close equity curve reconstructed from orders plus dividends."""
     orders_by_index: dict[int, list[Mapping[str, Any]]] = {}
     for order in orders:
         try:
@@ -123,7 +134,14 @@ def _strategy_equity_curve(
     shares = 0.0
     parked = 0.0
     curve: list[float] = []
-    for index, raw_price in enumerate(prices):
+    dividends = dividends_by_date or {}
+    credited_dividends: set[date] = set()
+    for index, (ts, raw_price) in enumerate(zip(timestamps, prices, strict=True)):
+        day = _bar_local_date(ts)
+        dividend = float(dividends.get(day, 0.0))
+        if dividend and day not in credited_dividends:
+            cash += shares * dividend
+            credited_dividends.add(day)
         for order in orders_by_index.get(index, []):
             quantity = float(order.get("quantity") or 0.0)
             fill_price = float(order.get("fill_price") or 0.0)
@@ -188,6 +206,7 @@ def simulate_controlled_strategy(
     cooldown_bars_after_sell: int = 0,
     hard_stop_from_entry: float | None = None,
     breakeven_stop_after_gain: float | None = None,
+    dividends_by_date: Mapping[date, float] | None = None,
 ) -> ControlledSimulationResult:
     """Replay one symbol with optional entry timing/confirmation/cooldown controls."""
     fees = schedule or default_ibkr_us_stock_schedule()
@@ -214,6 +233,7 @@ def simulate_controlled_strategy(
     parked_profit = 0.0
     fees_paid = 0.0
     slippage_paid = 0.0
+    dividends_received = 0.0
     round_trips = 0
     zero_quantity_signals = 0
     orders: list[dict] = []
@@ -229,7 +249,17 @@ def simulate_controlled_strategy(
     entry_fill_price: float | None = None
     last_sell_bar_index: int | None = None
 
+    dividends = dividends_by_date or {}
+    credited_dividends: set[date] = set()
     for index, (ts, reference_price) in enumerate(zip(timestamps, values, strict=True)):
+        day = _bar_local_date(ts)
+        dividend = float(dividends.get(day, 0.0))
+        if dividend and day not in credited_dividends:
+            if shares > 0:
+                dividend_cash = shares * dividend
+                cash += dividend_cash
+                dividends_received += dividend_cash
+            credited_dividends.add(day)
         if shares > 0:
             bars_held += 1
             peak = max(float(peak or reference_price), reference_price)
@@ -337,10 +367,30 @@ def simulate_controlled_strategy(
             "reason": f"price bounced to/above {trigger:.8f} from seeded low",
         })
 
-    equity_curve = _strategy_equity_curve(values, budget_usd=budget, orders=orders)
+    equity_curve = _strategy_equity_curve(
+        timestamps,
+        values,
+        budget_usd=budget,
+        orders=orders,
+        dividends_by_date=dividends,
+    )
     bh_shares, bh_fee, bh_fill = _buy_quantity(budget, values[0], fees) if values else (0, 0.0, 0.0)
     bh_cash = max(0.0, budget - bh_shares * bh_fill - bh_fee) if values else budget
-    bh_equity_curve = [bh_cash + bh_shares * price for price in values]
+    bh_dividends_received = 0.0
+    bh_credited_dividends: set[date] = set()
+    bh_equity_curve: list[float] = []
+    bh_entry_day = _bar_local_date(timestamps[0]) if timestamps else None
+    for ts, price in zip(timestamps, values, strict=True):
+        day = _bar_local_date(ts)
+        dividend = float(dividends.get(day, 0.0))
+        # The buy-and-hold sleeve enters at the first evaluation close, so it
+        # is not entitled to a dividend whose ex-date is that same day.
+        if dividend and day != bh_entry_day and bh_shares > 0 and day not in bh_credited_dividends:
+            dividend_cash = bh_shares * dividend
+            bh_cash += dividend_cash
+            bh_dividends_received += dividend_cash
+            bh_credited_dividends.add(day)
+        bh_equity_curve.append(bh_cash + bh_shares * price)
     max_drawdown = _max_drawdown(equity_curve)
     bh_max_drawdown = _max_drawdown(bh_equity_curve)
     mark = values[-1] if values else (seed[-1] if seed else 0.0)
@@ -369,11 +419,53 @@ def simulate_controlled_strategy(
         closed_roundtrip_hours=closed_hours,
         bars_held=bars_held,
         bars_total=len(values),
+        dividends_received=dividends_received,
+        bh_dividends_received=bh_dividends_received,
         max_drawdown=max_drawdown,
         bh_max_drawdown=bh_max_drawdown,
         equity_curve=equity_curve,
         bh_equity_curve=bh_equity_curve,
     )
+
+
+def _positive_number(value: object) -> float:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+    return number if number > 0 and number == number else 0.0
+
+
+def _extract_corporate_actions(frame: Any) -> tuple[dict[date, float], dict[date, float]]:
+    """Extract positive dividend and split events keyed by ex-date."""
+    dividends: dict[date, float] = {}
+    splits: dict[date, float] = {}
+    for row in frame.to_dict("records"):
+        day = row.get("Date")
+        if not isinstance(day, date):
+            continue
+        dividend = _positive_number(row.get("Dividends"))
+        split = _positive_number(row.get("Stock Splits"))
+        if dividend:
+            dividends[day] = dividends.get(day, 0.0) + dividend
+        if split:
+            splits[day] = split
+    return dividends, splits
+
+
+def _dividends_in_split_adjusted_units(
+    dividends_by_date: Mapping[date, float],
+    splits_by_date: Mapping[date, float],
+) -> dict[date, float]:
+    """Convert cash dividends into the same post-split share units as adjusted prices."""
+    adjusted: dict[date, float] = {}
+    for ex_date, amount in dividends_by_date.items():
+        factor = 1.0
+        for split_day, ratio in splits_by_date.items():
+            if split_day > ex_date:
+                factor *= float(ratio)
+        adjusted[ex_date] = float(amount) / factor
+    return adjusted
 
 
 def _infer_hourly_bar_end_timestamps(timestamps: Sequence[datetime]) -> list[datetime]:
@@ -418,13 +510,44 @@ def _infer_hourly_bar_end_timestamps(timestamps: Sequence[datetime]) -> list[dat
     return ends
 
 
-def load_yahoo_symbol_bars(symbol: str, *, start: date, end: date) -> SymbolBars:
-    """Download RTH hourly bars plus the preceding 20-bar seed window."""
+def load_yahoo_symbol_bars(
+    symbol: str,
+    *,
+    start: date,
+    end: date,
+    include_corporate_actions: bool = False,
+) -> SymbolBars:
+    """Download RTH hourly bars plus the preceding 20-bar seed window.
+
+    Yahoo hourly closes are already split-adjusted. When
+    ``include_corporate_actions`` is enabled, split events are therefore used
+    only to express pre-split cash dividends in matching post-split share
+    units; prices are not adjusted a second time. Dividend cash is still
+    credited on the ex-date rather than the payment date, and whole-share
+    sizing remains approximate across split boundaries.
+    """
     fetch_start = start - timedelta(days=21)
     frame = download_hourly(symbol, start=fetch_start.isoformat(), end=(end + timedelta(days=1)).isoformat())
     timestamps = list(frame["Datetime"])
     closes = [float(value) for value in frame["Close"]]
     timestamps, closes = filter_regular_hours_hourly_closes(timestamps, closes)
+    dividends: dict[date, float] = {}
+    splits: dict[date, float] = {}
+    if include_corporate_actions:
+        # Yahoo prices are split-adjusted using all splits known at download
+        # time. Fetch actions through the current date as well so pre-split
+        # dividend amounts can be expressed in those same share units even
+        # when the split occurred after the research window.
+        action_frame = download_daily_actions(
+            symbol,
+            start=fetch_start.isoformat(),
+            end=(max(end, date.today()) + timedelta(days=1)).isoformat(),
+        )
+        raw_dividends, splits = _extract_corporate_actions(action_frame)
+        # Yahoo hourly OHLC closes are already backward-adjusted for splits.
+        # Do not adjust them again; only convert dividend cash amounts into
+        # the same post-split units when a later split is present.
+        dividends = _dividends_in_split_adjusted_units(raw_dividends, splits)
     seed: list[float] = []
     eval_ts: list[datetime] = []
     eval_closes: list[float] = []
@@ -443,6 +566,9 @@ def load_yahoo_symbol_bars(symbol: str, *, start: date, end: date) -> SymbolBars
         timestamps=_infer_hourly_bar_end_timestamps(eval_ts),
         closes=eval_closes,
         seed_closes=seed[-SEED_BAR_COUNT:],
+        dividends_by_date=dividends,
+        splits_by_date=splits,
+        corporate_actions_enabled=include_corporate_actions,
     )
 
 
@@ -490,6 +616,8 @@ def _metrics_row(symbol: str, result: ControlledSimulationResult) -> dict[str, A
         "zero_quantity_signals": result.zero_quantity_signals,
         "rapid_whipsaw_loss_count": result.rapid_whipsaw_loss_count,
         "large_cycle_loss_count": result.large_cycle_loss_count,
+        "dividends_received": result.dividends_received,
+        "bh_dividends_received": result.bh_dividends_received,
         "time_in_market_pct": result.time_in_market_pct,
         "max_drawdown": result.max_drawdown,
         "bh_max_drawdown": result.bh_max_drawdown,
@@ -534,6 +662,7 @@ def run_strategy_matrix(
                 cooldown_bars_after_sell=variant.cooldown_bars_after_sell,
                 hard_stop_from_entry=variant.hard_stop_from_entry,
                 breakeven_stop_after_gain=variant.breakeven_stop_after_gain,
+                dividends_by_date=bars.dividends_by_date,
             )
             simulations.append((bars, result))
             row = _metrics_row(symbol, result)
@@ -593,6 +722,8 @@ def run_strategy_matrix(
             "orders": sum(int(row["orders"]) for row in per_symbol),
             "fees_paid": sum(float(row["fees_paid"]) for row in per_symbol),
             "slippage_paid": sum(float(row["slippage_paid"]) for row in per_symbol),
+            "dividends_received": sum(float(row.get("dividends_received") or 0.0) for row in per_symbol),
+            "bh_dividends_received": sum(float(row.get("bh_dividends_received") or 0.0) for row in per_symbol),
             "zero_quantity_signals": sum(int(row["zero_quantity_signals"]) for row in per_symbol),
             "rapid_whipsaw_loss_count": sum(int(row["rapid_whipsaw_loss_count"]) for row in per_symbol),
             "large_cycle_loss_count": sum(int(row["large_cycle_loss_count"]) for row in per_symbol),
@@ -611,15 +742,24 @@ def run_strategy_matrix(
             "portfolio_bh_max_drawdown": portfolio_bh_max_drawdown,
             "per_symbol": per_symbol,
         })
+    corporate_actions_included = any(bars.corporate_actions_enabled for bars in bars_by_symbol.values())
     return {
         "status": "ok",
         "budget_usd": float(budget_usd),
         "sleeve_count": sleeves,
         "sleeve_budget_usd": sleeve_budget,
         "symbols": symbols,
+        "corporate_action_model": (
+            "Yahoo split-adjusted closes plus ex-date cash dividends in matching split-adjusted share units"
+            if corporate_actions_included else "not included"
+        ),
         "sizing_model": "independent equal-dollar whole-share sleeves; approximation of live fixed-target machinery",
         "cost_model": {
-            "description": "shared IBKR fee schedule plus configured slippage; hourly raw reference prices at inferred bar-end decision times; no dividends/corporate-action cash flows, live queueing, or opening-gap model",
+            "description": (
+                "shared IBKR fee schedule plus configured slippage; hourly reference prices at inferred "
+                "bar-end decision times; no live queueing or opening-gap model. Dividend cash is "
+                "credited on ex-dates when corporate actions are enabled, not on payment dates."
+            ),
             "commission_plan": fees.plan,
             "commission_min_usd": fees.commission_min_usd,
             "commission_per_share": fees.commission_per_share,
@@ -641,7 +781,8 @@ def flatten_matrix_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
             for key in (
                 "strategy_return", "bh_return", "edge_vs_own_buyhold", "round_trips",
                 "orders", "fees_paid", "slippage_paid", "zero_quantity_signals",
-                "rapid_whipsaw_loss_count", "large_cycle_loss_count", "time_in_market_pct",
+                "rapid_whipsaw_loss_count", "large_cycle_loss_count", "dividends_received",
+                "bh_dividends_received", "time_in_market_pct",
                 "max_drawdown", "bh_max_drawdown", "mean_closed_roundtrip_pnl",
                 "strategy_final_value", "bh_final_value",
             ):
@@ -724,6 +865,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--csv", type=Path)
     parser.add_argument("--include-orders", action="store_true")
+    parser.add_argument("--corporate-actions", action="store_true", help="Model ex-date cash dividends in Yahoo split-adjusted share units")
     args = parser.parse_args(argv)
 
     symbols = [part.strip().upper() for part in args.symbols.split(",") if part.strip()]
@@ -737,7 +879,15 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 
-    bars = {symbol: load_yahoo_symbol_bars(symbol, start=args.start, end=args.end) for symbol in symbols}
+    bars = {
+        symbol: load_yahoo_symbol_bars(
+            symbol,
+            start=args.start,
+            end=args.end,
+            include_corporate_actions=args.corporate_actions,
+        )
+        for symbol in symbols
+    }
     needs_settings = any(variant.use_symbol_settings for variant in variants)
     settings = load_symbol_settings(args.config, symbols) if needs_settings else {}
     fee_schedule = fee_schedule_from_overrides(

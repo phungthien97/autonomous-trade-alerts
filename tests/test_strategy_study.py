@@ -68,6 +68,7 @@ def test_multi_window_study_runs_loader_per_window_and_summarizes():
         ("AAA", windows[1].start, windows[1].end),
     ]
     assert len(study["reports"]) == 2
+    assert all("corporate_action_model" in report for report in study["reports"])
     assert [report["window"]["label"] for report in study["reports"]] == ["first", "second"]
     assert len(study["summary"]) == 2
     assert len(study["variant_summary"]) == 1
@@ -113,12 +114,15 @@ def test_variant_summary_aggregates_robustness_across_windows():
     assert row["total_orders"] == 10.0
     assert row["total_rapid_whipsaw_losses"] == 1.0
     assert row["total_large_cycle_losses"] == 3.0
+    assert row["total_dividends_received"] == 0.0
+    assert row["total_bh_dividends_received"] == 0.0
     assert row["mean_time_in_market_pct"] == 55.0
     assert row["mean_max_drawdown"] == pytest.approx(0.11)
     assert row["mean_portfolio_max_drawdown"] == pytest.approx(0.16)
     assert row["worst_portfolio_max_drawdown"] == 0.20
     assert row["mean_buyhold_return"] == pytest.approx(0.07)
     assert row["mean_portfolio_bh_max_drawdown"] == pytest.approx(0.165)
+    assert row["worst_portfolio_bh_max_drawdown"] == 0.18
 
 
 def test_write_strategy_study_outputs_writes_window_and_summary_files(tmp_path):

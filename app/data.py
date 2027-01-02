@@ -31,6 +31,33 @@ def download_hourly(symbol: str, start: str, end: str) -> pd.DataFrame:
     return df.sort_values("Datetime").reset_index(drop=True)
 
 
+def download_daily_actions(symbol: str, start: str, end: str) -> pd.DataFrame:
+    """Download daily price/dividend/split actions for research adjustment."""
+    df = yf.download(
+        symbol,
+        start=start,
+        end=end,
+        interval="1d",
+        auto_adjust=False,
+        actions=True,
+        progress=False,
+        prepost=False,
+        multi_level_index=False,
+    )
+    if df.empty:
+        raise RuntimeError(f"No daily actions downloaded for {symbol} {start} -> {end}")
+    df = df.reset_index()
+    date_column = "Date" if "Date" in df.columns else "Datetime"
+    wanted = [date_column, "Close", "Adj Close", "Dividends", "Stock Splits"]
+    missing = [column for column in wanted if column not in df.columns]
+    if missing:
+        raise RuntimeError(f"Daily actions for {symbol} missing columns: {', '.join(missing)}")
+    df = df[wanted].copy()
+    df = df.rename(columns={date_column: "Date"})
+    df["Date"] = pd.to_datetime(df["Date"]).dt.date
+    return df.sort_values("Date").reset_index(drop=True)
+
+
 def download_recent_hourly(symbol: str, lookback_days: int) -> pd.DataFrame:
     end = datetime.now(timezone.utc).date() + timedelta(days=1)
     start = max(

@@ -90,6 +90,96 @@ def test_load_yahoo_symbol_bars_converts_bar_starts_to_decision_bar_ends(monkeyp
     assert len(bars.seed_closes) == 20
 
 
+def test_corporate_action_helpers_convert_dividend_units():
+    from app.research.strategy_matrix import _dividends_in_split_adjusted_units
+
+    dividends = _dividends_in_split_adjusted_units(
+        {ts(4, 9).date(): 2.0, ts(5, 9).date(): 2.0},
+        {ts(5, 9).date(): 4.0},
+    )
+    assert dividends[ts(4, 9).date()] == pytest.approx(0.5)
+    assert dividends[ts(5, 9).date()] == pytest.approx(2.0)
+
+
+def test_loader_does_not_double_adjust_split_prices_and_returns_dividend_events(monkeypatch):
+    rows = []
+    for day in (4, 5, 6, 7):
+        for hour in (9, 10, 11, 12, 13, 14, 15):
+            rows.append({
+                "Datetime": datetime(2027, 1, day, hour, 30, tzinfo=ET),
+                "Close": 100.0,
+            })
+    action_rows = [{
+        "Date": datetime(2027, 1, 7).date(),
+        "Close": 100.0,
+        "Adj Close": 100.0,
+        "Dividends": 2.0,
+        "Stock Splits": 2.0,
+    }]
+
+    monkeypatch.setattr("app.research.strategy_matrix.download_hourly", lambda symbol, *, start, end: pd.DataFrame(rows))
+    monkeypatch.setattr("app.research.strategy_matrix.download_daily_actions", lambda symbol, *, start, end: pd.DataFrame(action_rows))
+    bars = load_yahoo_symbol_bars(
+        "AAA",
+        start=datetime(2027, 1, 7).date(),
+        end=datetime(2027, 1, 7).date(),
+        include_corporate_actions=True,
+    )
+    assert bars.seed_closes == [100.0] * 20
+    assert bars.closes == [100.0] * 7
+    assert bars.dividends_by_date == {datetime(2027, 1, 7).date(): 2.0}
+    assert bars.splits_by_date == {datetime(2027, 1, 7).date(): 2.0}
+    assert bars.corporate_actions_enabled is True
+
+
+def test_cash_dividend_is_credited_to_held_strategy_and_buyhold():
+    seed = [100.0] * 20
+    times = [ts(4, 9), ts(4, 10), ts(5, 9), ts(5, 10)]
+    prices = [101.5, 101.5, 101.5, 101.5]
+    dividend_date = datetime(2027, 1, 5).date()
+    with_dividend = simulate_controlled_strategy(
+        times,
+        prices,
+        seed_closes=seed,
+        buy_rise=0.01,
+        sell_drop=0.02,
+        budget_usd=2_000,
+        dividends_by_date={dividend_date: 2.0},
+    )
+    without_dividend = simulate_controlled_strategy(
+        times,
+        prices,
+        seed_closes=seed,
+        buy_rise=0.01,
+        sell_drop=0.02,
+        budget_usd=2_000,
+    )
+    quantity = with_dividend.orders[0]["quantity"]
+    assert with_dividend.dividends_received == pytest.approx(quantity * 2.0)
+    assert with_dividend.strategy_final_value - without_dividend.strategy_final_value == pytest.approx(quantity * 2.0)
+    assert with_dividend.equity_curve[-1] == pytest.approx(with_dividend.strategy_final_value)
+    assert with_dividend.bh_dividends_received > 0
+    assert with_dividend.bh_final_value - without_dividend.bh_final_value == pytest.approx(with_dividend.bh_dividends_received)
+
+
+def test_cash_dividend_is_not_credited_to_entries_on_ex_date():
+    seed = [100.0] * 20
+    times = [ts(4, 9), ts(4, 10)]
+    prices = [101.5, 101.5]
+    result = simulate_controlled_strategy(
+        times,
+        prices,
+        seed_closes=seed,
+        buy_rise=0.01,
+        sell_drop=0.02,
+        budget_usd=2_000,
+        dividends_by_date={datetime(2027, 1, 4).date(): 2.0},
+    )
+    assert result.orders and result.orders[0]["side"] == "BUY"
+    assert result.dividends_received == 0
+    assert result.bh_dividends_received == 0
+
+
 def test_opening_exclusion_skips_first_regular_hour_entry():
     seed = [100.0] * 20
     prices = [101.5, 101.5]

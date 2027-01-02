@@ -12,6 +12,7 @@ import argparse
 import csv
 import json
 import re
+from functools import partial
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -88,6 +89,8 @@ def summarize_window_reports(reports: Sequence[Mapping[str, Any]]) -> list[dict[
                 "portfolio_bh_max_drawdown": row.get("portfolio_bh_max_drawdown"),
                 "fees_paid": row.get("fees_paid"),
                 "slippage_paid": row.get("slippage_paid"),
+                "dividends_received": row.get("dividends_received"),
+                "bh_dividends_received": row.get("bh_dividends_received"),
             })
     return summary
 
@@ -114,6 +117,7 @@ def summarize_variant_performance(summary: Sequence[Mapping[str, Any]]) -> list[
     for variant, rows in grouped.items():
         returns = numbers(rows, "portfolio_return")
         portfolio_drawdowns = numbers(rows, "portfolio_max_drawdown")
+        portfolio_bh_drawdowns = numbers(rows, "portfolio_bh_max_drawdown")
         aggregate.append({
             "variant": variant,
             "window_count": len(rows),
@@ -126,12 +130,15 @@ def summarize_variant_performance(summary: Sequence[Mapping[str, Any]]) -> list[
             "total_orders": total(rows, "orders"),
             "total_rapid_whipsaw_losses": total(rows, "rapid_whipsaw_loss_count"),
             "total_large_cycle_losses": total(rows, "large_cycle_loss_count"),
+            "total_dividends_received": total(rows, "dividends_received"),
+            "total_bh_dividends_received": total(rows, "bh_dividends_received"),
             "mean_time_in_market_pct": mean(rows, "mean_time_in_market_pct"),
             "mean_max_drawdown": mean(rows, "mean_max_drawdown"),
             "mean_portfolio_max_drawdown": mean(rows, "portfolio_max_drawdown"),
             "worst_portfolio_max_drawdown": max(portfolio_drawdowns) if portfolio_drawdowns else None,
             "mean_buyhold_return": mean(rows, "buyhold_return"),
             "mean_portfolio_bh_max_drawdown": mean(rows, "portfolio_bh_max_drawdown"),
+            "worst_portfolio_bh_max_drawdown": max(portfolio_bh_drawdowns) if portfolio_bh_drawdowns else None,
         })
     return aggregate
 
@@ -233,6 +240,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--buy-slippage-bps", type=float)
     parser.add_argument("--sell-slippage-bps", type=float)
     parser.add_argument("--include-orders", action="store_true")
+    parser.add_argument("--corporate-actions", action="store_true", help="Model ex-date cash dividends in Yahoo split-adjusted share units")
     parser.add_argument("--outdir", type=Path, required=True)
     args = parser.parse_args(argv)
 
@@ -249,6 +257,7 @@ def main(argv: list[str] | None = None) -> int:
         buy_slippage_bps=args.buy_slippage_bps,
         sell_slippage_bps=args.sell_slippage_bps,
     )
+    bars_loader = partial(load_yahoo_symbol_bars, include_corporate_actions=args.corporate_actions)
     study = run_strategy_matrix_study(
         windows=windows,
         symbols=symbols,
@@ -258,6 +267,7 @@ def main(argv: list[str] | None = None) -> int:
         sleeve_count=args.sleeve_count,
         include_orders=args.include_orders,
         fee_schedule=fee_schedule,
+        bars_loader=bars_loader,
     )
     study["generated_at_utc"] = datetime.now(ZoneInfo("UTC")).isoformat()
     write_strategy_study_outputs(study, outdir=args.outdir)

@@ -962,12 +962,19 @@ grouping/causality/outage presentation without disrupting the baseline.
   - Cost model: IBKR Fixed commissions, production-calibrated adverse BUY
     slippage of 6.7276 bps, and a conservative 50 bps adverse SELL slippage
     assumption. Sensitivity was also run at 5 and 25 bps SELL slippage.
-  - Data/model caveats: Yahoo regular-hours hourly raw closes only; no
-    dividends/corporate-action cash flows, queueing, opening-gap model, or
-    decision-to-fill market movement beyond the configured slippage. Yahoo
-    bar-start labels are converted to inferred regular-session bar-end decision
-    times in the harness; shortened-session inference is approximate, and the
-    same-bar close execution assumption remains a research approximation.
+  - Data/model caveats: Yahoo regular-hours hourly closes only; no queueing,
+    opening-gap model, or decision-to-fill market movement beyond the
+    configured slippage. The Yahoo hourly closes used here were already
+    split-adjusted (verified around CRWD's 2026-07-02 4:1 split), while
+    Yahoo's hourly `Adj Close` was observed to equal `Close` and therefore
+    cannot be used as a dividend-sensitive intraday series. The corrected
+    harness uses daily corporate-action data to credit cash dividends on their
+    ex-dates in split-adjusted share units; it does not wait for payment dates,
+    model cash-in-lieu split residuals, or exactly reproduce pre-split
+    whole-share rounding. Yahoo bar-start labels are converted to inferred
+    regular-session bar-end decision times in the harness; shortened-session
+    inference is approximate, and the same-bar close execution assumption
+    remains a research approximation.
 
   Reproducibility artifacts:
 
@@ -991,34 +998,35 @@ grouping/causality/outage presentation without disrupting the baseline.
       --variant-spec research/item7_variants.json \
       --budget-usd 10000 --sleeve-count 5 \
       --buy-slippage-bps 6.7276 --sell-slippage-bps 50 \
+      --corporate-actions \
       --outdir /tmp/item7-production-cost-study
     ```
 
     The runner writes per-window matrix JSON/CSV files, `summary.json`,
     `summary.csv`, `variant_summary.json`, `variant_summary.csv`, and
-    `manifest.json`. Yahoo downloads are still external
-    data inputs, so exact numerical reproduction depends on Yahoo returning
+    `manifest.json`. Yahoo downloads are still external data inputs, so exact
+    numerical reproduction depends on Yahoo returning
     the same historical data.
 
   Production-cost results:
 
   | Variant | Mean window return | Mean own-B/H edge | Round trips | Rapid whipsaws | Large losses | Portfolio drawdown mean/worst |
   |---|---:|---:|---:|---:|---:|---:|
-  | Current per-symbol settings | **-7.72%** | **-24.44%** | 801 | 78 | 88 | **22.0% / 30.7%** |
-  | Uniform 3% buy / 5% sell, 2 confirmations | **+9.09%** | -7.63% | 205 | 0 | 88 | 14.2% / 25.1% |
-  | Same + research-only 2% hard stop from entry | **+9.05%** | -7.66% | 241 | 10 | **59** | **12.7% / 23.3%** |
-  | Same + 2.25% hard stop | +8.81% | -7.91% | 235 | 9 | 73 | 13.1% / 23.7% |
-  | Same + 3% breakeven stop | +8.67% | -8.04% | 212 | 0 | 86 | 14.2% / 24.7% |
-  | Uniform 3% buy / 4% sell, 2 confirmations | +9.13% | -7.58% | 245 | 1 | 87 | 12.0% / 23.4% |
-  | Own-symbol buy-and-hold | +16.71% | — | — | — | — | 17.3% / 28.5% |
+  | Current per-symbol settings | **-7.67%** | **-24.52%** | 801 | 78 | 88 | **22.0% / 30.7%** |
+  | Uniform 3% buy / 5% sell, 2 confirmations | **+9.22%** | -7.63% | 205 | 0 | 88 | 14.2% / 25.0% |
+  | Same + research-only 2% hard stop from entry | **+9.15%** | -7.70% | 241 | 10 | **59** | **12.6% / 23.3%** |
+  | Same + 2.25% hard stop | +8.93% | -7.92% | 235 | 9 | 73 | 13.1% / 23.6% |
+  | Same + 3% breakeven stop | +8.80% | -8.04% | 212 | 0 | 86 | 14.1% / 24.7% |
+  | Uniform 3% buy / 4% sell, 2 confirmations | +9.21% | -7.64% | 245 | 1 | 87 | 12.0% / 23.4% |
+  | Own-symbol buy-and-hold | +16.84% | — | — | — | — | 17.2% / 28.5% |
 
   Cost sensitivity for the two main wide-band variants:
 
   | SELL slippage | 3%/5%+confirm2 mean return / large losses | +2% hard stop mean return / large losses |
   |---:|---:|---:|
-  | 5 bps | +12.51% / 82 | +12.87% / **42** |
-  | 25 bps | +10.84% / 86 | +11.07% / **49** |
-  | 50 bps | +9.09% / 88 | +9.05% / **59** |
+  | 5 bps | +12.66% / 82 | +12.97% / **42** |
+  | 25 bps | +10.98% / 86 | +11.16% / **49** |
+  | 50 bps | +9.22% / 88 | +9.15% / **59** |
 
   Interpretation:
 
@@ -1032,6 +1040,12 @@ grouping/causality/outage presentation without disrupting the baseline.
     still sacrifice raw upside: even the best wide variants have negative mean
     own-buy-and-hold edge. The main 3%/5%+confirm2 variant was positive in only
     three of five windows, so this is not regime-proof validation.
+  - Correcting for cash dividends and split-adjusted price units had only a
+    modest effect here: mean returns rose by roughly 0.05–0.13 percentage
+    points for the headline variants, own-symbol buy-and-hold rose from
+    +16.71% to +16.84%, and mean active-trading edge remained materially
+    negative. The correction improves measurement accuracy but does not change
+    the qualitative conclusions.
   - The cross-window robustness evidence is weaker than the headline mean
     returns. In the tested 39-variant superset, no variant was positive in more
     than three of the five windows. The best-return variant also changed in
@@ -1041,7 +1055,7 @@ grouping/causality/outage presentation without disrupting the baseline.
     active-trading edge.
   - The research-only 2% hard stop from entry is the most promising loss-control
     mechanism tested. Across the production-cost assumption it reduced large
-    losses from 88 to 59 and portfolio drawdown from 14.2%/25.1% to 12.7%/23.3%
+    losses from 88 to 59 and portfolio drawdown from 14.2%/25.0% to 12.6%/23.3%
     without materially reducing mean return. The cost is a small number of
     rapid controlled losses (10 across all windows). A 2.25% stop is an
     intermediate tradeoff. This is **not** live behavior and would require a
