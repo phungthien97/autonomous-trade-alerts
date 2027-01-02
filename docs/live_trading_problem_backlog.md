@@ -73,7 +73,7 @@ Priority meanings:
 | 41 | P1 | In progress | Hourly decision bars lacked freshness enforcement | Feed-lag-aware Paper/Live fail-closed validation is implemented and deployed; regular-session production evidence is pending. |
 | 42 | P1 | Done | Early-close sessions are treated as full regular sessions | Reviewed NYSE early-close calendar now drives session gates, measurement close times, freshness expectations, and last-moment real-order checks. |
 | 43 | P2 | Done | Gateway/IBC bootstrap used floating unpinned artifacts | Host bootstrap now pins and verifies the exact production Gateway/IBC artifact versions and hashes. |
-| 44 | P2 | Done | No recurring operational-state recovery backup | Verified compressed same-host recovery snapshots are implemented, cron-scheduled, permission-restricted, and production-smoke-tested; off-host backup remains an explicit boundary. |
+| 44 | P2 | Done | No recurring operational-state recovery backup | Verified compressed VPS snapshots are cron-scheduled and alert on failure; hash-verified copies are now pulled to the operator laptop by user-level automation. |
 
 Keep this table synchronized whenever a numbered item changes state.
 
@@ -4101,13 +4101,46 @@ are numbered here so future audits do not lose them.
   tmux sessions present, positions/orders unchanged, no pause file, and the
   expected weekend worker skip.
 
-  **Boundary.** These are same-host recovery snapshots. They help with
-  accidental deletion, corruption, or a bad state mutation, but do not by
-  themselves protect against loss of the VPS or its disk. Off-host/provider
-  backup coverage remains a separate operator decision. Restoring state is an
-  incident operation: stop/pause the worker first, extract to a review
-  location, compare related files, and only then replace active state under
-  the deployment maintenance controls.
+  **Off-host laptop-copy amendment.** Commit
+  `cad94976c346fc33eb88cb2230451efd226f0009` adds
+  `scripts/pull_paper_state_backups.py`. The operator-approved pull copies
+  backups from the VPS to the operator laptop over the existing SSH key path.
+  It downloads each missing archive/manifest to temporary files, verifies
+  archive bytes and SHA-256 against the remote manifest before activation,
+  reverifies existing local copies, retains 30 contract-matching archives in
+  the dedicated local backup directory, and never prints or copies the SSH
+  private key. Local full suite after adding the utility: `832 passed`.
+
+  Production pull evidence on 2027-01-02:
+
+  - Initial pull copied and verified both then-existing archives,
+    `paper-state-20270102T174139Z.tar.gz` and
+    `paper-state-20270102T175028Z.tar.gz`.
+  - An immediate rerun copied nothing, skipped both existing archives, and
+    reverified both hashes successfully.
+  - Local files matched expected sizes (`15,777,186` and `15,777,316` bytes)
+    and each had its manifest plus `latest-manifest.json`.
+  - A user-level Windows Task Scheduler entry was created for 08:30 local
+    time and manually run successfully; its run verified both existing
+    archives and wrote `ok=true` log evidence.
+  - A hidden logon launcher was also installed in the operator's Startup
+    folder and manually executed successfully as a fallback for days when the
+    laptop is off or asleep at the daily task time. It also produced `ok=true`
+    hash-reverification evidence.
+  - The public repository intentionally does not contain the VPS IP, operator
+    key path, or exact laptop backup path; those remain machine-local
+    operational details.
+
+  **Boundary.** VPS snapshots plus laptop copies now provide meaningful
+  off-host coverage for accidental deletion, corruption, many host-loss
+  scenarios, and many bad state mutations. This is still not provider/cloud
+  backup or immutable offline backup: the laptop must power on or log in
+  periodically, its copies are not independent immutable object storage, and
+  both copies are protected by normal machine/account controls rather than a
+  separate backup service. Restoring state is an incident operation: stop or
+  pause the worker first, extract to a review location, compare related
+  files, and only then replace active state under the deployment maintenance
+  controls.
 
 ---
 

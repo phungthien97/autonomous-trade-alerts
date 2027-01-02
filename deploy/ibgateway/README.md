@@ -102,7 +102,17 @@ bash /opt/autonomous-trade-alerts/deploy/ibgateway/install_state_backup_cron.sh
 
 The cron entry invokes `run_state_backup.sh`, retains the newest 30 tool-created archives, and writes cron output to `cron.log` in the backup directory. The runner sources `paper.env` without printing it so a backup failure can send the existing operator email alert; successful backups do not send email. Retention deletes only files matching this tool's `paper-state-*.tar.gz` naming contract in that dedicated directory; unrelated migration/incident backups under `/home/ubuntu/autonomous-trade-backups/` are not managed.
 
-These are same-host recovery snapshots. They help with accidental deletion, corruption, or a bad state mutation, but they do not by themselves protect against loss of the VPS or its disk. Off-host/provider backup coverage remains a separate operator decision.
+These snapshots protect against accidental deletion, corruption, or a bad state mutation on the VPS. For host-loss coverage, `scripts/pull_paper_state_backups.py` can copy them to an operator-controlled machine over the existing SSH path. The pull utility downloads only exact `paper-state-*.tar.gz` names, writes temporary download files, verifies archive bytes and SHA-256 against the remote manifest before activating the local copy, reverifies existing local copies, and prunes only contract-matching files in its dedicated local directory. Example shape:
+
+```bash
+python scripts/pull_paper_state_backups.py \
+  --host <vps-host> \
+  --user ubuntu \
+  --identity-file <operator-ssh-private-key> \
+  --local-dir <operator-local-backup-directory>
+```
+
+Host/IP values, private-key paths, and the operator machine's exact local backup path are machine-local operational details and must not be committed to the public repository. The current operator laptop has a user-level daily Task Scheduler entry plus a hidden logon launcher; both invoke the same wrapper and append `pull.log`/`scheduled-task.log` evidence in the local backup directory. The laptop copy is only as reliable as that laptop being powered on or logging in periodically, so provider/cloud backup would still be stronger.
 
 Restore is an incident operation, not a routine command. First extract to a review directory and inspect; do not unpack over active state:
 
