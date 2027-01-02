@@ -7,6 +7,7 @@ from app.broker.base import BrokerClient
 from app.live.idempotency import IdempotencyStore, intent_key
 from app.live.modes import TradingMode
 from app.live.order_protection import submit_order_with_cost_protection
+from app.live.order_time import broker_requires_order_time_recheck, order_session_open_now
 from app.live.planner import OrderIntent
 from app.live.queue import PendingIntent, PendingIntentStore
 from app.live.sizing import sell_share_quantity
@@ -35,7 +36,13 @@ def execute_intent(
     if idempotency.already_done(key):
         audit.append("skipped", {"key": key}, actor="worker", cause="strategy_skipped")
         return ExecuteResult("skipped")
-    if not rth_ok:
+    effective_rth_ok = bool(rth_ok)
+    if effective_rth_ok and broker_requires_order_time_recheck(broker):
+        # A worker cycle can start shortly before an early/full close and reach
+        # this point after the bell. Re-check the wall clock at the last
+        # order-capable point rather than trusting the cycle-start flag.
+        effective_rth_ok = order_session_open_now()
+    if not effective_rth_ok:
         enqueued = queue.enqueue(
             PendingIntent(
                 symbol=intent.symbol,

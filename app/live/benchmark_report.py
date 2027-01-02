@@ -20,7 +20,7 @@ from app.live.baseline_validation import (
     regular_session_close_utc,
 )
 from app.live.roundtrip_report import fill_from_event, parse_ts
-from app.live.session import is_nyse_holiday
+from app.live.session import is_nyse_holiday, regular_session_close_et
 
 NY = ZoneInfo("America/New_York")
 
@@ -44,8 +44,11 @@ def _regular_session_day_for_snapshot(stamp: datetime) -> date | None:
     local = stamp.astimezone(NY)
     if local.weekday() >= 5 or is_nyse_holiday(local.date()):
         return None
+    close_et = regular_session_close_et(local.date())
+    if close_et is None:
+        return None
     open_at = local.replace(hour=9, minute=30, second=0, microsecond=0)
-    close_at = local.replace(hour=16, minute=0, second=0, microsecond=0)
+    close_at = local.replace(hour=close_et.hour, minute=close_et.minute, second=0, microsecond=0)
     if open_at <= local <= close_at:
         return local.date()
     return None

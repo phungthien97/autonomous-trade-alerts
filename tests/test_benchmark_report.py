@@ -4,6 +4,7 @@ import pandas as pd
 import pytest
 
 from app.live.benchmark_report import (
+    _regular_session_day_for_snapshot,
     adjusted_close_rows,
     bracketed_prices,
     compare_baseline_to_zsp,
@@ -20,6 +21,13 @@ def test_adjusted_close_rows_prefers_adjusted_close():
     assert rows[1]["adj_close"] == 102.0
     assert rows[0]["close"] == 100.0
     assert rows[1]["close"] == 101.0
+
+
+def test_snapshot_session_selection_uses_early_close_boundary():
+    at_close = datetime.fromisoformat("2026-11-27T18:00:00+00:00")  # 13:00 ET
+    after_close = datetime.fromisoformat("2026-11-27T18:00:01+00:00")
+    assert _regular_session_day_for_snapshot(at_close).isoformat() == "2026-11-27"
+    assert _regular_session_day_for_snapshot(after_close) is None
 
 
 def test_adjusted_close_rows_scales_open_by_distribution_adjustment():

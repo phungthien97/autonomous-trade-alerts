@@ -10,7 +10,7 @@ from app.live.baseline_report import (
     negative_edge_roundtrip_diagnostics,
     signal_decision_summary,
 )
-from app.live.baseline_validation import baseline_stage_schedule, regular_session_dates_from
+from app.live.baseline_validation import baseline_stage_schedule, regular_session_close_utc, regular_session_dates_from
 
 
 def test_negative_edge_diagnostics_splits_closed_signal_cycles(tmp_path):
@@ -43,6 +43,14 @@ def test_regular_session_dates_skip_new_years_day():
     start = datetime.fromisoformat("2026-12-31T14:30:00+00:00")
     sessions = regular_session_dates_from(start, 3)
     assert [day.isoformat() for day in sessions] == ["2026-12-31", "2027-01-04", "2027-01-05"]
+
+
+def test_regular_session_dates_and_close_use_early_close_time():
+    before_close = datetime.fromisoformat("2026-11-27T17:59:00+00:00")  # 12:59 ET
+    after_close = datetime.fromisoformat("2026-11-27T18:01:00+00:00")  # 13:01 ET
+    assert regular_session_dates_from(before_close, 1)[0].isoformat() == "2026-11-27"
+    assert regular_session_dates_from(after_close, 1)[0].isoformat() == "2026-11-30"
+    assert regular_session_close_utc(regular_session_dates_from(before_close, 1)[0]).isoformat() == "2026-11-27T18:00:00+00:00"
 
 
 def test_baseline_stage_schedule_has_exact_stage_boundaries():

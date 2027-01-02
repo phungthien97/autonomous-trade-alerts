@@ -7,7 +7,7 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
-from app.live.session import is_nyse_holiday
+from app.live.session import regular_session_close_et
 
 NY = ZoneInfo("America/New_York")
 HOURLY_FRESHNESS_SUMMARY_KEY = "__hourly_freshness_summary__"
@@ -67,18 +67,18 @@ def expected_confirmed_hourly_bar_end(reference_utc: datetime) -> datetime | Non
 
     Production IBKR regular-session bars end on the hour: the opening
     09:30-10:00 ET bar ends at 10:00, followed by hourly ends through the
-    close. This function intentionally models normal full-length sessions; it
-    does not claim that early-close afternoons remain fresh merely because the
-    full-session clock continues.
+    scheduled close. Shortened sessions therefore expect the final bar at
+    13:00 ET rather than treating the full-session clock as authoritative.
     """
     reference = _as_utc(reference_utc)
     local = reference.astimezone(NY)
-    if local.weekday() >= 5 or is_nyse_holiday(local.date()):
+    close_et = regular_session_close_et(local.date())
+    if close_et is None:
         return None
     if local.time() < time(10, 0):
         return None
     end_local = local.replace(minute=0, second=0, microsecond=0)
-    close_local = local.replace(hour=16, minute=0, second=0, microsecond=0)
+    close_local = local.replace(hour=close_et.hour, minute=close_et.minute, second=0, microsecond=0)
     if end_local > close_local:
         end_local = close_local
     return end_local.astimezone(timezone.utc)

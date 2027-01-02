@@ -138,3 +138,19 @@ def test_per_symbol_order_cap_blocks_only_that_symbol(tmp_path) -> None:
     assert broker.get_positions().get("BBB", 0) > 0
     assert broker.get_positions().get("AAA", 0) == 0
     assert out.get("daily_order_cap") == 2
+
+
+def test_control_order_time_recheck_fails_closed_for_real_broker(monkeypatch) -> None:
+    import pytest
+
+    import app.live.control as control_module
+
+    class RealishBroker:
+        enforce_regular_session_order_boundary = True
+
+    monkeypatch.setattr(control_module, "is_us_equity_rth", lambda _now: False)
+    with pytest.raises(RuntimeError, match="Not US regular hours"):
+        control_module._require_order_time_rth_if_real_broker(RealishBroker())
+
+    monkeypatch.setattr(control_module, "is_us_equity_rth", lambda _now: True)
+    control_module._require_order_time_rth_if_real_broker(RealishBroker())

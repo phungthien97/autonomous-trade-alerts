@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from app.atomic import write_json_atomic
 from app.live.roundtrip_report import fill_from_event, load_audit_events, parse_ts
-from app.live.session import is_nyse_holiday
+from app.live.session import is_nyse_holiday, regular_session_close_et
 
 NY = ZoneInfo("America/New_York")
 
@@ -67,7 +67,10 @@ def load_baseline_metadata(path: Path) -> dict[str, Any] | None:
 
 def regular_session_close_utc(day: date) -> datetime:
     """Regular-session close for a NYSE trading date, as UTC."""
-    return datetime(day.year, day.month, day.day, 16, 0, tzinfo=NY).astimezone(timezone.utc)
+    close_et = regular_session_close_et(day)
+    if close_et is None:
+        raise ValueError(f"{day.isoformat()} is not a NYSE regular-session date")
+    return datetime.combine(day, close_et, tzinfo=NY).astimezone(timezone.utc)
 
 
 def regular_session_dates_from(start_at_utc: datetime, count: int) -> list[date]:
@@ -89,8 +92,9 @@ def regular_session_dates_from(start_at_utc: datetime, count: int) -> list[date]
     for _ in range(120):
         if len(sessions) >= count:
             break
-        if day.weekday() < 5 and not is_nyse_holiday(day):
-            close_local = datetime(day.year, day.month, day.day, 16, 0, tzinfo=NY)
+        close_et = regular_session_close_et(day)
+        if close_et is not None:
+            close_local = datetime.combine(day, close_et, tzinfo=NY)
             if close_local > local_start:
                 sessions.append(day)
         day += timedelta(days=1)

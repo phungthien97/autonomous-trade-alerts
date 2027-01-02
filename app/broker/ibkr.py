@@ -18,6 +18,7 @@ from app.broker.connection_policy import (
     validate_account_policy,
     validate_endpoint_policy,
 )
+from app.live.session import is_us_equity_rth
 
 # IBKR may advertise sizeIncrement < 1 for US stocks, but the socket API rejects
 # fractional equity orders with Error 10243 ("use desktop version"). Keep empty
@@ -42,8 +43,12 @@ class IbkrBroker:
         port: int | None = None,
         account_id: str | None = None,
         required_deployment: str | None = None,
+        enforce_order_session: bool | None = None,
     ) -> None:
         self.dry_run = dry_run
+        self.enforce_regular_session_order_boundary = (
+            bool(enforce_order_session) if enforce_order_session is not None else ib is None
+        )
         self.fractional_symbols = set(DEFAULT_FRACTIONAL if fractional_symbols is None else fractional_symbols)
         env_host, default_port, client_id = connection_settings()
         self.host = host if host is not None else env_host
@@ -382,6 +387,14 @@ class IbkrBroker:
         actually fill before teardown.
         """
         is_dry = self.dry_run if dry_run is None else dry_run
+        if (
+            not is_dry
+            and self.enforce_regular_session_order_boundary
+            and not is_us_equity_rth(datetime.now(timezone.utc))
+        ):
+            raise RuntimeError(
+                "Refusing to submit an RTH-only order outside the scheduled US regular session"
+            )
         if account_id is not None:
             order.account = account_id
         if is_dry:

@@ -49,6 +49,7 @@ from app.live.order_protection import (
     reference_buy_cost_cap,
     submit_order_with_cost_protection,
 )
+from app.live.order_time import broker_requires_order_time_recheck
 from app.live.order_counters import (
     COUNTED_ORDER_STATUSES,
     orders_today_for_symbol,
@@ -1201,6 +1202,19 @@ def _require_rth(now: datetime | None = None) -> None:
     )
 
 
+def _require_order_time_rth_if_real_broker(broker: Any) -> None:
+    """Re-check the wall-clock session immediately before a real order.
+
+    Rebalance/reduce loops can begin shortly before an early/full close and
+    take material time generating targets or waiting on broker responses. The
+    initial logical timestamp is therefore not sufficient for production IBKR
+    order submission. In-memory test brokers do not opt into this wall-clock
+    check.
+    """
+    if broker_requires_order_time_recheck(broker):
+        _require_rth()
+
+
 def _pause_live_worker(paths: LivePaths, *, dry_run: bool) -> dict[str, Any]:
     """Stop future worker cycles and prevent Gateway health from restarting them.
 
@@ -1720,6 +1734,7 @@ def execute_rebalance_to_equal(
                 cause=execution_cause,
                 initiated_by=execution_initiated_by,
             )
+            _require_order_time_rth_if_real_broker(broker)
             result = broker.place_market_order(o.symbol, "SELL", o.shares)
             submitted_sells.append(o)
             _record_counted_control_order(
@@ -1845,6 +1860,7 @@ def execute_rebalance_to_equal(
                 cause=execution_cause,
                 initiated_by=execution_initiated_by,
             )
+            _require_order_time_rth_if_real_broker(broker)
             result = submit_order_with_cost_protection(
                 broker,
                 o.symbol,
@@ -2255,6 +2271,7 @@ def execute_reduce_to_budget(
             order_count = orders_today_for_symbol(counter_state, symbol)
             if order_count >= order_cap:
                 raise RuntimeError(f"{symbol} daily order cap reached")
+            _require_order_time_rth_if_real_broker(broker)
             result = broker.place_market_order(symbol, "SELL", quantity)
             _record_counted_control_order(
                 chosen,

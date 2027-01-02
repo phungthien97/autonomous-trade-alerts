@@ -39,6 +39,37 @@ def test_expected_confirmed_hourly_bar_end_uses_production_boundaries() -> None:
     assert expected_confirmed_hourly_bar_end(datetime(2026, 12, 27, 16, 0, tzinfo=timezone.utc)) is None
 
 
+def test_expected_confirmed_hourly_bar_end_clamps_to_early_close() -> None:
+    # 2026-11-27 is a 13:00 ET early close (18:00 UTC during EST). References
+    # later that afternoon must not pretend that 14:00/15:00 bars exist.
+    assert expected_confirmed_hourly_bar_end(datetime(2026, 11, 27, 17, 59, tzinfo=timezone.utc)) == datetime(2026, 11, 27, 17, 0, tzinfo=timezone.utc)
+    assert expected_confirmed_hourly_bar_end(datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc)) == datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc)
+    assert expected_confirmed_hourly_bar_end(datetime(2026, 11, 27, 19, 30, tzinfo=timezone.utc)) == datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc)
+
+
+def test_early_close_policy_requires_final_bar_but_does_not_invent_later_bars() -> None:
+    missing_final = {"AAA": _meta("2026-11-27T17:00:00+00:00", "2026-11-27T17:59:00+00:00")}
+    annotated, stale, summary = evaluate_hourly_decision_freshness(
+        ["AAA"],
+        missing_final,
+        now_utc=datetime(2026, 11, 27, 18, 10, tzinfo=timezone.utc),
+        mode_value="live",
+    )
+    assert stale == ["AAA"]
+    assert "bar_end_behind_expected_feed_lag" in annotated["AAA"]["hourly_freshness_problems"]
+    assert summary["expected_bar_end_at"].startswith("2026-11-27T18:00:00")
+
+    final = {"AAA": _meta("2026-11-27T18:00:00+00:00", "2026-11-27T18:05:00+00:00")}
+    _annotated, fresh_stale, final_summary = evaluate_hourly_decision_freshness(
+        ["AAA"],
+        final,
+        now_utc=datetime(2026, 11, 27, 19, 10, tzinfo=timezone.utc),
+        mode_value="live",
+    )
+    assert fresh_stale == []
+    assert final_summary["expected_bar_end_at"].startswith("2026-11-27T18:00:00")
+
+
 def test_paper_accepts_normal_delayed_hourly_sawtooth_age() -> None:
     annotated, stale, summary = evaluate_hourly_decision_freshness(
         ["AAA"],

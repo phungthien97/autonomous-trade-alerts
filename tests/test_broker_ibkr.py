@@ -545,3 +545,16 @@ def test_cancel_order_can_use_all_client_order_rows():
     broker = IbkrBroker(ib=fake, account_id="U1")
     broker.cancel_order("77")
     assert fake.cancelled == [order]
+
+
+def test_real_order_session_guard_refuses_after_scheduled_close(monkeypatch):
+    fake = _FakeIB()
+    monkeypatch.setattr("app.broker.ibkr.is_us_equity_rth", lambda _now: False)
+    broker = IbkrBroker(ib=fake, enforce_order_session=True)
+    with pytest.raises(RuntimeError, match="outside the scheduled US regular session"):
+        broker.place_market_order("AAPL", "BUY", 1)
+    assert fake.placed == []
+
+
+def test_injected_fake_ib_defaults_session_guard_off_for_logical_clock_tests():
+    assert IbkrBroker(ib=_FakeIB()).enforce_regular_session_order_boundary is False

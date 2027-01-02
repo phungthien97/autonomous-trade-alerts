@@ -17,6 +17,7 @@ from typing import Any, Callable, Mapping, Sequence
 from app.live.config import LiveConfig, load_live_config, update_live_config
 from app.live.control_plane import update_json_object
 from app.live.queue import PendingIntentStore
+from app.live.order_time import broker_requires_order_time_recheck, order_session_open_now
 from app.live.session import is_us_equity_rth, next_rth_open
 from app.paths import LivePaths
 @dataclass(frozen=True)
@@ -191,6 +192,8 @@ def flatten_longs(
         print(f"flatten: SELL {sym} x {q}")
         if dry_run:
             continue
+        if broker_requires_order_time_recheck(broker) and not order_session_open_now():
+            raise RuntimeError("Refusing to flatten because the regular session closed before order submission")
         result = submit_order(sym, "SELL", q)
         if audit is not None:
             from app.audit.fills import record_broker_order

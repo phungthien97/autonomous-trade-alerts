@@ -263,3 +263,56 @@ def test_execute_result_and_audit_preserve_broker_fill_timestamp(tmp_path) -> No
     assert result.filled_at == "2026-09-23T13:37:11+00:00"
     fill = next(row for row in audit.read_all() if row["event_type"] == "fill")
     assert fill["payload"]["filled_at"] == "2026-09-23T13:37:11+00:00"
+
+
+class _SessionBoundaryMemoryBroker(InMemoryBroker):
+    enforce_regular_session_order_boundary = True
+
+
+def test_real_broker_wrapper_chain_is_detected_for_order_time_recheck() -> None:
+    from app.live.order_time import broker_requires_order_time_recheck
+
+    class Wrapper:
+        def __init__(self, inner):
+            self.inner = inner
+
+    assert broker_requires_order_time_recheck(Wrapper(_SessionBoundaryMemoryBroker(100.0))) is True
+    assert broker_requires_order_time_recheck(InMemoryBroker(100.0)) is False
+
+
+def test_crossing_session_close_before_order_queues_instead_of_submitting(tmp_path, monkeypatch) -> None:
+    import app.live.executor as executor_module
+
+    broker = _SessionBoundaryMemoryBroker(1000.0, last_prices={"AAPL": 100.0})
+    monkeypatch.setattr(executor_module, "order_session_open_now", lambda: False)
+    queue = PendingIntentStore(tmp_path / "q.json")
+    result = execute_intent(
+        _intent(),
+        broker,
+        IdempotencyStore(tmp_path / "id.json"),
+        AuditLog(tmp_path / "a.jsonl"),
+        TradingMode.broker_paper,
+        True,
+        queue,
+    )
+    assert result.status == "queued"
+    assert broker.get_positions() == {}
+    assert len(queue.list_pending()) == 1
+
+
+def test_order_time_recheck_allows_submission_while_session_remains_open(tmp_path, monkeypatch) -> None:
+    import app.live.executor as executor_module
+
+    broker = _SessionBoundaryMemoryBroker(1000.0, last_prices={"AAPL": 100.0})
+    monkeypatch.setattr(executor_module, "order_session_open_now", lambda: True)
+    result = execute_intent(
+        _intent(),
+        broker,
+        IdempotencyStore(tmp_path / "id.json"),
+        AuditLog(tmp_path / "a.jsonl"),
+        TradingMode.broker_paper,
+        True,
+        PendingIntentStore(tmp_path / "q.json"),
+    )
+    assert result.status == "filled"
+    assert broker.get_positions()["AAPL"] == 1.0
