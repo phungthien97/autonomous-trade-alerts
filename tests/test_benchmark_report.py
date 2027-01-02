@@ -433,3 +433,16 @@ def test_missing_commission_makes_independent_endpoint_incomplete():
     assert endpoint["end_data_complete"] is False
     assert report["bot_valuation"]["endpoint_method"] == "worker_snapshot_fallback"
     assert report["comparison_preliminary"] is True
+
+
+def test_adjusted_close_rows_does_not_mislabel_adjusted_close_as_raw_close():
+    frame = pd.DataFrame(
+        {"Adj Close": [99.0], "Open": [50.0]},
+        index=pd.to_datetime(["2027-01-04"]),
+    )
+
+    rows = adjusted_close_rows(frame)
+
+    assert rows[0]["adj_close"] == 99.0
+    assert "close" not in rows[0]
+    assert rows[0]["adj_open"] == pytest.approx(50.0)

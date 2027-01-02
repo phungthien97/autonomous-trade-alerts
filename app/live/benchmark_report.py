@@ -131,17 +131,18 @@ def adjusted_close_rows(frame: pd.DataFrame, ticker: str = ZSP_TICKER) -> list[d
             continue
         row: dict[str, Any] = {"date": pd.Timestamp(index).date(), "adj_close": price}
         try:
-            unadjusted_close = float(raw_close.loc[index]) if raw_close is not None else price
+            unadjusted_close = float(raw_close.loc[index]) if raw_close is not None else None
             unadjusted_open = float(raw_open.loc[index]) if raw_open is not None else 0.0
         except (KeyError, TypeError, ValueError):
-            unadjusted_close = price
+            unadjusted_close = None
             unadjusted_open = 0.0
-        if unadjusted_close > 0:
+        close_factor = unadjusted_close if unadjusted_close and unadjusted_close > 0 else price
+        if unadjusted_close is not None and unadjusted_close > 0:
             row["close"] = unadjusted_close
         if unadjusted_open > 0:
             row["open"] = unadjusted_open
-        if unadjusted_close > 0 and unadjusted_open > 0:
-            row["adj_open"] = unadjusted_open * (price / unadjusted_close)
+        if close_factor > 0 and unadjusted_open > 0:
+            row["adj_open"] = unadjusted_open * (price / close_factor)
         rows.append(row)
     rows.sort(key=lambda row: row["date"])
     return rows
