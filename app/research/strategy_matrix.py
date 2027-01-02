@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -20,7 +20,7 @@ from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from app.data import download_hourly
-from app.fees import FeeSchedule, default_ibkr_us_stock_schedule
+from app.fees import FeeSchedule, default_ibkr_us_stock_schedule, ibkr_us_stock_schedule
 from app.live.config import load_live_config
 from app.picker.simulator import SEED_BAR_COUNT, _buy_quantity, _commission_fees
 from app.picker.windows import filter_regular_hours_hourly_closes
@@ -38,6 +38,8 @@ class StrategyVariant:
     entry_confirmations: int = 1
     min_holding_bars: int = 0
     cooldown_bars_after_sell: int = 0
+    hard_stop_from_entry: float | None = None
+    breakeven_stop_after_gain: float | None = None
 
 
 DEFAULT_VARIANTS = (
@@ -115,6 +117,8 @@ def simulate_controlled_strategy(
     entry_confirmations: int = 1,
     min_holding_bars: int = 0,
     cooldown_bars_after_sell: int = 0,
+    hard_stop_from_entry: float | None = None,
+    breakeven_stop_after_gain: float | None = None,
 ) -> ControlledSimulationResult:
     """Replay one symbol with optional entry timing/confirmation/cooldown controls."""
     fees = schedule or default_ibkr_us_stock_schedule()
@@ -128,6 +132,10 @@ def simulate_controlled_strategy(
         raise ValueError("simulation prices must be positive")
     if entry_confirmations < 1:
         raise ValueError("entry_confirmations must be >= 1")
+    if hard_stop_from_entry is not None and not 0 <= float(hard_stop_from_entry) < 1:
+        raise ValueError("hard_stop_from_entry must be in [0, 1)")
+    if breakeven_stop_after_gain is not None and not 0 <= float(breakeven_stop_after_gain) < 1:
+        raise ValueError("breakeven_stop_after_gain must be in [0, 1)")
 
     budget = max(0.0, float(budget_usd))
     cash = budget
@@ -156,6 +164,14 @@ def simulate_controlled_strategy(
             bars_held += 1
             peak = max(float(peak or reference_price), reference_price)
             trigger = peak * (1.0 - float(sell_drop))
+            if hard_stop_from_entry is not None and entry_fill_price:
+                trigger = max(trigger, float(entry_fill_price) * (1.0 - float(hard_stop_from_entry)))
+            if (
+                breakeven_stop_after_gain is not None
+                and entry_fill_price
+                and peak >= float(entry_fill_price) * (1.0 + float(breakeven_stop_after_gain))
+            ):
+                trigger = max(trigger, float(entry_fill_price))
             held_bars = index - int(entry_bar_index or 0)
             if reference_price <= trigger and held_bars >= max(0, int(min_holding_bars)):
                 sell_slippage = fees.sell_slippage_bps if fees.sell_slippage_bps is not None else fees.slippage_bps
@@ -198,6 +214,7 @@ def simulate_controlled_strategy(
                 entry_bar_index = None
                 entry_timestamp = None
                 entry_cost_basis = 0.0
+                entry_fill_price = None
                 last_sell_bar_index = index
                 confirmation_count = 0
             continue
@@ -235,6 +252,7 @@ def simulate_controlled_strategy(
         entry_bar_index = index
         entry_timestamp = ts if isinstance(ts, datetime) else None
         entry_cost_basis = cost
+        entry_fill_price = float(fill_price)
         confirmation_count = 0
         orders.append({
             "bar_index": index,
@@ -363,10 +381,12 @@ def run_strategy_matrix(
     budget_usd: float = 10_000.0,
     sleeve_count: int | None = None,
     include_orders: bool = False,
+    fee_schedule: FeeSchedule | None = None,
 ) -> dict[str, Any]:
     symbols = [str(symbol).upper() for symbol in bars_by_symbol]
     sleeves = int(sleeve_count or len(symbols) or 1)
     sleeve_budget = float(budget_usd) / max(1, sleeves)
+    fees = fee_schedule or default_ibkr_us_stock_schedule()
     rows: list[dict[str, Any]] = []
     for variant in variants:
         per_symbol: list[dict[str, Any]] = []
@@ -380,10 +400,13 @@ def run_strategy_matrix(
                 buy_rise=buy_rise,
                 sell_drop=sell_drop,
                 budget_usd=sleeve_budget,
+                schedule=fees,
                 entry_start_minutes_after_open=variant.entry_start_minutes_after_open,
                 entry_confirmations=variant.entry_confirmations,
                 min_holding_bars=variant.min_holding_bars,
                 cooldown_bars_after_sell=variant.cooldown_bars_after_sell,
+                hard_stop_from_entry=variant.hard_stop_from_entry,
+                breakeven_stop_after_gain=variant.breakeven_stop_after_gain,
             )
             row = _metrics_row(symbol, result)
             if include_orders:
@@ -429,7 +452,14 @@ def run_strategy_matrix(
         "sleeve_budget_usd": sleeve_budget,
         "symbols": symbols,
         "sizing_model": "independent equal-dollar whole-share sleeves; approximation of live fixed-target machinery",
-        "cost_model": "shared IBKR fee schedule plus configured slippage; hourly reference prices; no live queue/opening-gap model",
+        "cost_model": {
+            "description": "shared IBKR fee schedule plus configured slippage; hourly raw reference prices; no dividends/corporate-action cash flows, live queueing, or opening-gap model",
+            "commission_plan": fees.plan,
+            "commission_min_usd": fees.commission_min_usd,
+            "commission_per_share": fees.commission_per_share,
+            "buy_slippage_bps": fees.buy_slippage_bps if fees.buy_slippage_bps is not None else fees.slippage_bps,
+            "sell_slippage_bps": fees.sell_slippage_bps if fees.sell_slippage_bps is not None else fees.slippage_bps,
+        },
         "variants": rows,
     }
 
@@ -486,6 +516,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--variants", help="Comma-separated default variant names; default all plus custom spec")
     parser.add_argument("--budget-usd", type=float, default=10_000.0)
     parser.add_argument("--sleeve-count", type=int)
+    parser.add_argument("--commission-plan", choices=("fixed", "tiered"), help="Override commission plan instead of the calibrated/default schedule")
+    parser.add_argument("--buy-slippage-bps", type=float, help="Override adverse BUY slippage assumption")
+    parser.add_argument("--sell-slippage-bps", type=float, help="Override adverse SELL slippage assumption")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--csv", type=Path)
     parser.add_argument("--include-orders", action="store_true")
@@ -507,6 +540,14 @@ def main(argv: list[str] | None = None) -> int:
     bars = {symbol: load_yahoo_symbol_bars(symbol, start=args.start, end=args.end) for symbol in symbols}
     needs_settings = any(variant.use_symbol_settings for variant in variants)
     settings = load_symbol_settings(args.config, symbols) if needs_settings else {}
+    fee_schedule = None
+    if args.commission_plan or args.buy_slippage_bps is not None or args.sell_slippage_bps is not None:
+        base = ibkr_us_stock_schedule(args.commission_plan) if args.commission_plan else default_ibkr_us_stock_schedule()
+        fee_schedule = replace(
+            base,
+            buy_slippage_bps=args.buy_slippage_bps if args.buy_slippage_bps is not None else base.buy_slippage_bps,
+            sell_slippage_bps=args.sell_slippage_bps if args.sell_slippage_bps is not None else base.sell_slippage_bps,
+        )
     report = run_strategy_matrix(
         bars_by_symbol=bars,
         variants=variants,
@@ -514,6 +555,7 @@ def main(argv: list[str] | None = None) -> int:
         budget_usd=args.budget_usd,
         sleeve_count=args.sleeve_count,
         include_orders=args.include_orders,
+        fee_schedule=fee_schedule,
     )
     report["window"] = {"start": args.start.isoformat(), "end": args.end.isoformat()}
     report["generated_at_utc"] = datetime.now(ZoneInfo("UTC")).isoformat()

@@ -3,6 +3,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from app.fees import ibkr_pro_fixed_us_stock_schedule
 from app.picker.simulator import simulate_strategy
 from app.research.strategy_matrix import (
     StrategyVariant,
@@ -75,6 +76,124 @@ def test_two_entry_confirmations_delay_buy_until_second_qualifying_close():
     )
     assert len(result.orders) == 1
     assert result.orders[0]["timestamp"] == times[1].isoformat()
+
+
+def test_minimum_holding_bars_delay_exit():
+    seed = [100.0] * 20
+    times = [ts(4, 9), ts(4, 10), ts(4, 11)]
+    result = simulate_controlled_strategy(
+        times,
+        [101.5, 95.0, 95.0],
+        seed_closes=seed,
+        buy_rise=0.01,
+        sell_drop=0.02,
+        budget_usd=2_000,
+        min_holding_bars=2,
+    )
+    assert [order["side"] for order in result.orders] == ["BUY", "SELL"]
+    assert result.orders[1]["timestamp"] == times[2].isoformat()
+
+
+def test_hard_stop_from_entry_can_tighten_wide_trailing_exit():
+    seed = [100.0] * 20
+    times = [ts(4, 9), ts(4, 10), ts(4, 11)]
+    result = simulate_controlled_strategy(
+        times,
+        [101.5, 98.0, 98.0],
+        seed_closes=seed,
+        buy_rise=0.01,
+        sell_drop=0.05,
+        budget_usd=2_000,
+        hard_stop_from_entry=0.02,
+    )
+    assert [order["side"] for order in result.orders] == ["BUY", "SELL"]
+    assert result.orders[1]["timestamp"] == times[1].isoformat()
+
+    without_hard_stop = simulate_controlled_strategy(
+        times,
+        [101.5, 98.0, 98.0],
+        seed_closes=seed,
+        buy_rise=0.01,
+        sell_drop=0.05,
+        budget_usd=2_000,
+    )
+    assert [order["side"] for order in without_hard_stop.orders] == ["BUY"]
+
+
+def test_breakeven_stop_requires_gain_before_tightening_exit():
+    seed = [100.0] * 20
+    times = [ts(4, 9), ts(4, 10), ts(4, 11), ts(4, 12)]
+    result = simulate_controlled_strategy(
+        times,
+        [101.5, 104.0, 100.0, 100.0],
+        seed_closes=seed,
+        buy_rise=0.01,
+        sell_drop=0.05,
+        budget_usd=2_000,
+        breakeven_stop_after_gain=0.02,
+    )
+    assert [order["side"] for order in result.orders] == ["BUY", "SELL"]
+    assert result.orders[1]["timestamp"] == times[2].isoformat()
+
+    below_gain = simulate_controlled_strategy(
+        times,
+        [101.5, 102.0, 100.0, 100.0],
+        seed_closes=seed,
+        buy_rise=0.01,
+        sell_drop=0.05,
+        budget_usd=2_000,
+        breakeven_stop_after_gain=0.02,
+    )
+    assert [order["side"] for order in below_gain.orders] == ["BUY"]
+
+
+def test_cooldown_bars_delay_reentry_after_sell():
+    seed = [100.0] * 20
+    times = [ts(4, 9), ts(4, 10), ts(4, 11), ts(4, 12)]
+    result = simulate_controlled_strategy(
+        times,
+        [101.5, 95.0, 96.5, 96.5],
+        seed_closes=seed,
+        buy_rise=0.01,
+        sell_drop=0.02,
+        budget_usd=2_000,
+        cooldown_bars_after_sell=2,
+    )
+    buys = [order for order in result.orders if order["side"] == "BUY"]
+    assert len(buys) == 2
+    assert buys[1]["timestamp"] == times[3].isoformat()
+
+
+def test_explicit_fee_schedule_propagates_and_is_recorded():
+    seed = [100.0] * 20
+    times = [ts(4, 9), ts(4, 10), ts(4, 11)]
+    bars = {"AAA": SymbolBars(times, [101.5, 95.0, 96.5], seed)}
+    schedule = ibkr_pro_fixed_us_stock_schedule()
+    from dataclasses import replace
+
+    schedule = replace(schedule, buy_slippage_bps=6.7, sell_slippage_bps=50.0)
+    report = run_strategy_matrix(
+        bars_by_symbol=bars,
+        variants=[StrategyVariant("uniform_1_2", buy_rise=0.01, sell_drop=0.02)],
+        symbol_settings={},
+        budget_usd=2_000,
+        sleeve_count=1,
+        fee_schedule=schedule,
+    )
+    expected = simulate_controlled_strategy(
+        times,
+        [101.5, 95.0, 96.5],
+        seed_closes=seed,
+        buy_rise=0.01,
+        sell_drop=0.02,
+        budget_usd=2_000,
+        schedule=schedule,
+    )
+    row = report["variants"][0]["per_symbol"][0]
+    assert row["strategy_final_value"] == pytest.approx(expected.strategy_final_value)
+    assert report["cost_model"]["commission_plan"] == "fixed"
+    assert report["cost_model"]["buy_slippage_bps"] == pytest.approx(6.7)
+    assert report["cost_model"]["sell_slippage_bps"] == pytest.approx(50.0)
 
 
 def test_matrix_aggregates_variant_metrics():
