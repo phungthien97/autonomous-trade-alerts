@@ -91,6 +91,12 @@ def symbol_bars_snapshot(symbol: str, bars: SymbolBars, *, window: StudyWindow) 
             for day, ratio in sorted(bars.splits_by_date.items())
         },
         "corporate_actions_enabled": bool(bars.corporate_actions_enabled),
+        "estimated_shortened_session_dates": [
+            day.isoformat() for day in bars.estimated_shortened_session_dates
+        ],
+        "skipped_shortened_session_dates": [
+            day.isoformat() for day in bars.skipped_shortened_session_dates
+        ],
         "evaluation_bar_count": len(bars.closes),
         "seed_close_count": len(bars.seed_closes),
     }
@@ -140,6 +146,14 @@ def load_symbol_bars_snapshot(path: Path) -> tuple[tuple[str, str], SymbolBars]:
             for day, ratio in (data.get("splits_by_date") or {}).items()
         },
         corporate_actions_enabled=bool(data.get("corporate_actions_enabled")),
+        estimated_shortened_session_dates=[
+            date.fromisoformat(str(day))
+            for day in data.get("estimated_shortened_session_dates") or []
+        ],
+        skipped_shortened_session_dates=[
+            date.fromisoformat(str(day))
+            for day in data.get("skipped_shortened_session_dates") or []
+        ],
         opens=[float(value) for value in opens] if opens is not None else None,
         open_timestamps=(
             [datetime.fromisoformat(str(ts)) for ts in open_timestamps]
@@ -444,7 +458,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--buy-slippage-bps", type=float)
     parser.add_argument("--sell-slippage-bps", type=float)
     parser.add_argument("--include-orders", action="store_true")
-    parser.add_argument("--corporate-actions", action="store_true", help="Model ex-date cash dividends in Yahoo split-adjusted share units")
+    parser.add_argument("--corporate-actions", action="store_true", help="Model ex-date cash dividends in request-matched split units")
+    parser.add_argument("--complete-shortened-sessions", action="store_true", help="Estimate omitted final 12:30-13:00 early-close bars from daily closes")
     parser.add_argument("--use-input-snapshots", type=Path, help="Replay inputs from a prior study inputs/ directory instead of downloading Yahoo data")
     parser.add_argument("--outdir", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -462,7 +477,11 @@ def main(argv: list[str] | None = None) -> int:
         buy_slippage_bps=args.buy_slippage_bps,
         sell_slippage_bps=args.sell_slippage_bps,
     )
-    bars_loader = partial(load_yahoo_symbol_bars, include_corporate_actions=args.corporate_actions)
+    bars_loader = partial(
+        load_yahoo_symbol_bars,
+        include_corporate_actions=args.corporate_actions,
+        complete_shortened_sessions=args.complete_shortened_sessions,
+    )
     input_snapshots = None
     if args.use_input_snapshots is not None:
         try:

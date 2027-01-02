@@ -971,22 +971,36 @@ grouping/causality/outage presentation without disrupting the baseline.
     earlier wall-clock research accounting, especially for tight/high-turnover
     variants; returns and non-duration metrics are unchanged.
   - Data/model caveats: decisions use Yahoo regular-hours hourly closes only.
-    The Yahoo hourly closes used here were already split-adjusted (verified
-    around CRWD's 2026-07-02 4:1 split), while Yahoo's hourly `Adj Close` was
-    observed to equal `Close` and therefore cannot be used as a
-    dividend-sensitive intraday series. The corrected harness uses daily
-    corporate-action data to credit cash dividends on their ex-dates in
-    split-adjusted share units; it does not wait for payment dates, model
-    cash-in-lieu split residuals, or exactly reproduce pre-split whole-share
-    rounding. Yahoo bar-start labels are converted to inferred regular-session
-    bar-end decision times in the harness. Shortened sessions are a data
-    coverage limitation, not merely a timestamp approximation: in the tested
-    2026 early-close sessions Yahoo hourly data ended with the 11:30-start /
-    inferred 12:30-end bar and omitted the final 12:30-13:00 ET half hour.
-    Matrix reports expose per-symbol `session_bar_counts` and
-    `nonstandard_session_dates` under `input_data_quality` so those incomplete
-    sessions are visible. The primary same-close execution model remains a
-    research approximation. The report now also includes two next-open sensitivities:
+    Yahoo bar-start labels are converted to inferred regular-session bar-end
+    decision times in the harness. Yahoo hourly pre-split prices are
+    backward-adjusted when the split occurs inside that hourly request, but
+    not merely because a later split is known; this request-dependent behavior
+    was verified around CRWD's 2026-07-02 4:1 split. Daily bars remain
+    backward-adjusted through later splits. The corrected harness therefore
+    does not adjust hourly prices a second time and converts pre-split cash
+    dividends only for splits that are inside the hourly request. Yahoo's
+    hourly `Adj Close` was observed to equal `Close` and therefore cannot be
+    used as a dividend-sensitive intraday series. Daily corporate-action data
+    are used to credit cash dividends on their ex-dates in matching share
+    units; the harness does not wait for payment dates, model cash-in-lieu
+    split residuals, or exactly reproduce pre-split whole-share rounding.
+  - Shortened-session completion: raw Yahoo hourly data omit the final
+    12:30-13:00 ET half hour on the tested early-close sessions. The
+    production-cost results below use `--complete-shortened-sessions`, which
+    appends an estimated final bar whose close is the Yahoo daily close and
+    whose open is approximated by the prior hourly close. Before using the
+    daily close, the loader reconciles request-dependent split units by
+    reversing the effect of splits that occurred after the hourly request;
+    implausibly inconsistent daily/hourly prices are skipped instead of being
+    silently injected. Matrix reports expose `session_bar_counts`,
+    `nonstandard_session_dates`, `estimated_shortened_session_dates`, and
+    `skipped_shortened_session_dates` under `input_data_quality`. In the
+    five-window run every expected raw early-close session was completed:
+    three dates per symbol in 2025H2 and two per symbol in 2026Q4, with none
+    skipped. The open remains an approximation because
+    Yahoo hourly data do not provide the actual 12:30 opening print.
+  - Execution model: the primary same-close execution model remains a research
+    approximation. The report now also includes two next-open sensitivities:
     a first-order repricing of each logged close-mode order at the next hourly
     open, and a recursive simulation in which close-generated orders fill at
     the next hourly open and the resulting cash, share, cost-basis, exit, and
@@ -1025,7 +1039,7 @@ grouping/causality/outage presentation without disrupting the baseline.
       --variant-spec research/item7_variants.json \
       --budget-usd 10000 --sleeve-count 5 \
       --buy-slippage-bps 6.7276 --sell-slippage-bps 50 \
-      --corporate-actions \
+      --corporate-actions --complete-shortened-sessions \
       --outdir /tmp/item7-production-cost-study
     ```
 
@@ -1034,10 +1048,11 @@ grouping/causality/outage presentation without disrupting the baseline.
     `manifest.json`, and `inputs/<window>_<symbol>.json` snapshots. Each input
     snapshot records the complete effective model input consumed by the
     simulator: seed closes, evaluation closes/opens, raw Yahoo bar-start
-    timestamps, inferred bar-end decision timestamps, and the corporate-action
-    amounts in simulator units. The manifest records a SHA-256 hash for each
-    snapshot. Yahoo downloads are still external inputs on the original run,
-    but a study can be replayed without new downloads by adding
+    timestamps, inferred bar-end decision timestamps, shortened-session
+    estimated/skipped dates, and the corporate-action amounts in simulator
+    units. The manifest records a SHA-256 hash for each snapshot. Yahoo
+    downloads are still external inputs on the original run, but a study can
+    be replayed without new downloads by adding
     `--use-input-snapshots <prior-outdir>/inputs` while keeping the same
     symbols, windows, variants, budget, and cost arguments.
 
@@ -1045,12 +1060,12 @@ grouping/causality/outage presentation without disrupting the baseline.
 
   | Variant | Mean window return | Mean own-B/H edge | Round trips | Rapid whipsaws | Large losses | Portfolio drawdown mean/worst |
   |---|---:|---:|---:|---:|---:|---:|
-  | Current per-symbol settings | **-7.67%** | **-24.52%** | 801 | **107** | 88 | **22.0% / 30.7%** |
+  | Current per-symbol settings | **-7.73%** | **-24.57%** | 802 | **107** | 88 | **22.0% / 30.7%** |
   | Uniform 3% buy / 5% sell, 2 confirmations | **+9.22%** | -7.63% | 205 | 3 | 88 | 14.2% / 25.0% |
-  | Same + research-only 2% hard stop from entry | **+9.15%** | -7.70% | 241 | 15 | **59** | **12.6% / 23.3%** |
-  | Same + 2.25% hard stop | +8.93% | -7.92% | 235 | 14 | 73 | 13.1% / 23.6% |
+  | Same + research-only 2% hard stop from entry | **+9.13%** | -7.71% | 241 | 15 | **59** | **12.6% / 23.3%** |
+  | Same + 2.25% hard stop | +8.91% | -7.93% | 235 | 14 | 73 | 13.1% / 23.6% |
   | Same + 3% breakeven stop | +8.80% | -8.04% | 212 | 3 | 86 | 14.1% / 24.7% |
-  | Uniform 3% buy / 4% sell, 2 confirmations | +9.21% | -7.64% | 245 | 6 | 87 | 12.0% / 23.4% |
+  | Uniform 3% buy / 4% sell, 2 confirmations | +9.20% | -7.64% | 245 | 6 | 87 | 12.0% / 23.4% |
   | Own-symbol buy-and-hold | +16.84% | — | — | — | — | 17.2% / 28.5% |
 
   Recursive next-open execution sensitivity at the same production-cost
@@ -1059,25 +1074,26 @@ grouping/causality/outage presentation without disrupting the baseline.
 
   | Variant | Close mean return / edge | Recursive next-open mean return / edge | Delta | Recursive round trips | Recursive rapid whipsaws / large losses |
   |---|---:|---:|---:|---:|---:|
-  | Current per-symbol settings | -7.67% / -24.52% | **-7.93% / -24.77%** | -0.25 pp | 801 | **100 / 90** |
+  | Current per-symbol settings | -7.73% / -24.57% | **-7.98% / -24.83%** | -0.25 pp | 802 | **100 / 90** |
   | Uniform 3% buy / 5% sell, 2 confirmations | +9.22% / -7.63% | **+9.00% / -7.85%** | -0.22 pp | 205 | 3 / 89 |
-  | Same + research-only 2% hard stop from entry | +9.15% / -7.70% | **+9.07% / -7.78%** | -0.08 pp | 243 | **17 / 59** |
-  | Same + 2.25% hard stop | +8.93% / -7.92% | +9.20% / -7.65% | +0.27 pp | 236 | 16 / 70 |
-  | Same + 2.5% hard stop | +9.35% / -7.49% | +9.68% / -7.17% | +0.32 pp | 230 | 13 / 75 |
-  | Uniform 3% buy / 4% sell, 2 confirmations | +9.21% / -7.64% | +9.11% / -7.73% | -0.09 pp | 244 | 6 / 85 |
+  | Same + research-only 2% hard stop from entry | +9.13% / -7.71% | **+9.05% / -7.80%** | -0.08 pp | 243 | **17 / 59** |
+  | Same + 2.25% hard stop | +8.91% / -7.93% | +9.18% / -7.67% | +0.27 pp | 236 | 16 / 70 |
+  | Same + 2.5% hard stop | +9.34% / -7.51% | +9.66% / -7.18% | +0.32 pp | 230 | 13 / 75 |
+  | Uniform 3% buy / 4% sell, 2 confirmations | +9.20% / -7.64% | +9.12% / -7.73% | -0.08 pp | 244 | 6 / 85 |
 
-  One terminal unfilled order occurred across the five-window recursive run
-  for the 3%/4% confirm-2 variant; the headline variants otherwise ended with
-  no unfilled recursive orders. Terminal unfilled intents are reported
-  separately rather than silently treated as filled.
+  Two terminal unfilled orders occurred across the full 39-variant recursive
+  run: one for the 3%/4% confirm-2 variant and one for its 3% breakeven-stop
+  counterpart. The headline variants otherwise ended with no unfilled
+  recursive orders. Terminal unfilled intents are reported separately rather
+  than silently treated as filled.
 
   Cost sensitivity for the two main wide-band variants:
 
   | SELL slippage | 3%/5%+confirm2 mean return / large losses | +2% hard stop mean return / large losses |
   |---:|---:|---:|
-  | 5 bps | +12.66% / 82 | +12.97% / **42** |
-  | 25 bps | +10.98% / 86 | +11.16% / **49** |
-  | 50 bps | +9.22% / 88 | +9.15% / **59** |
+  | 5 bps | +12.66% / 82 | +12.95% / **42** |
+  | 25 bps | +10.98% / 86 | +11.15% / **49** |
+  | 50 bps | +9.22% / 88 | +9.13% / **59** |
 
   Interpretation:
 
@@ -1093,19 +1109,19 @@ grouping/causality/outage presentation without disrupting the baseline.
     three of five windows, so this is not regime-proof validation.
   - Recursive next-open execution changed mean returns only modestly, but it
     did change path-dependent risk counts slightly because fills alter later
-    state. Current settings moved from `-7.67%` to `-7.93%`; the 3%/5%
+    state. Current settings moved from `-7.73%` to `-7.98%`; the 3%/5%
     confirm-2 variant from `+9.22%` to `+9.00%`; and the 2% hard-stop variant
-    from `+9.15%` to `+9.07%`. Recursive next-open edge remained materially
-    negative: `-24.77%`, `-7.85%`, and `-7.78%`, respectively. Across all 39
+    from `+9.13%` to `+9.05%`. Recursive next-open edge remained materially
+    negative: `-24.83%`, `-7.85%`, and `-7.80%`, respectively. Across all 39
     tested variants, none had positive recursive mean own-buy-and-hold edge
     and none was positive in more than three of the five windows. Some wider
     hard-stop variants improved modestly under next-open fills (for example,
-    the 2.5% hard stop moved from `+9.35%` to `+9.68%`), but this is
+    the 2.5% hard stop moved from `+9.34%` to `+9.66%`), but this is
     regime/path noise rather than validation: even that variant's recursive
-    mean edge remained `-7.17%`.
+    mean edge remained `-7.18%`.
   - The older first-order estimate remains useful as a gross timing-exposure
     diagnostic and broadly agreed with the recursive means: it estimated
-    `-8.09%`, `+8.91%`, and `+9.33%` for the same three headline variants.
+    `-8.14%`, `+8.91%`, and `+9.31%` for the same three headline variants.
     The next-open cost was not uniformly adverse because prices sometimes
     rebound after sell-trigger bars, improving delayed sell fills. Net effects
     partly cancel: across the five windows, adverse/favorable next-open
@@ -1115,6 +1131,13 @@ grouping/causality/outage presentation without disrupting the baseline.
     exposure. The recursive simulation is the better path-dependent evidence,
     but still not an exact production execution model. The central
     negative-edge conclusion is unchanged.
+  - Completing the omitted early-close half hours changed the production-cost
+    results only modestly after correct split-unit reconciliation: current
+    settings moved from -7.67% to -7.73%, the 3%/5% confirm-2 variant was
+    unchanged at +9.22%, and the 2% hard-stop variant moved from +9.15% to
+    +9.13%. Round-trip and risk counts were almost unchanged. This improves
+    session coverage without altering the qualitative conclusions, but the
+    final early-close open remains estimated rather than observed hourly data.
   - The corrected bar-end timestamp semantics expose a separate limitation of
     the opening-exclusion variants: Yahoo's first regular-session hourly
     decision close is already about 10:30 ET, so a 30-minute opening exclusion

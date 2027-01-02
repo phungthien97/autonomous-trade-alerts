@@ -67,6 +67,8 @@ class SymbolBars:
     corporate_actions_enabled: bool = False
     opens: list[float] | None = None
     open_timestamps: list[datetime] | None = None
+    estimated_shortened_session_dates: list[date] = field(default_factory=list)
+    skipped_shortened_session_dates: list[date] = field(default_factory=list)
 
 
 @dataclass
@@ -892,21 +894,100 @@ def _infer_hourly_bar_end_timestamps(timestamps: Sequence[datetime]) -> list[dat
     return ends
 
 
+def _complete_shortened_session_rows(
+    raw_rows: Sequence[tuple[datetime, float, float]],
+    daily_closes: Mapping[date, float],
+) -> tuple[list[tuple[datetime, float, float]], list[date], list[date]]:
+    """Append estimated final early-close bars when Yahoo omits them.
+
+    Yahoo hourly data for tested NYSE early-close sessions stops at the
+    11:30-start bar (inferred 12:30 end), omitting 12:30-13:00. When enabled,
+    use the daily close as the final bar close and the prior bar close as the
+    final bar open estimate. Only the exact three-bar Yahoo early-close shape
+    is completed; other incomplete sessions are left untouched. Rows whose
+    daily close is implausibly far from the last hourly close are skipped as
+    inconsistent input units rather than silently introducing a bad price.
+    """
+    by_day: dict[date, list[tuple[datetime, float, float]]] = {}
+    for row in raw_rows:
+        ts = row[0]
+        day = _bar_local_date(ts)
+        by_day.setdefault(day, []).append(row)
+    completed = list(raw_rows)
+    estimated_dates: list[date] = []
+    skipped_dates: list[date] = []
+    expected_times = [time(9, 30), time(10, 30), time(11, 30)]
+    for day, rows in sorted(by_day.items()):
+        if len(rows) != 3 or day not in daily_closes:
+            continue
+        local_times = []
+        for ts, _close, _open in rows:
+            local = ts.astimezone(ET) if isinstance(ts, datetime) and ts.tzinfo else ts.replace(tzinfo=ET)
+            local_times.append(local.time().replace(tzinfo=None))
+        if local_times != expected_times:
+            continue
+        daily_close = float(daily_closes[day])
+        last_ts, last_close, _last_open = rows[-1]
+        if daily_close <= 0 or float(last_close) <= 0 or not (0.8 <= daily_close / float(last_close) <= 1.2):
+            skipped_dates.append(day)
+            continue
+        synthetic_local = datetime.combine(day, time(12, 30), tzinfo=ET)
+        if isinstance(last_ts, datetime) and last_ts.tzinfo:
+            synthetic_ts = synthetic_local.astimezone(last_ts.tzinfo)
+        else:
+            synthetic_ts = synthetic_local.replace(tzinfo=None)
+        completed.append((synthetic_ts, daily_close, float(last_close)))
+        estimated_dates.append(day)
+    completed.sort(key=lambda row: row[0])
+    return completed, estimated_dates, skipped_dates
+
+
+def _daily_closes_in_hourly_units(
+    daily_closes: Mapping[date, float],
+    raw_splits: Mapping[date, float],
+    *,
+    evaluation_end: date,
+) -> dict[date, float]:
+    """Convert backward-adjusted daily closes to the hourly series' split units.
+
+    Yahoo/yfinance backward-adjusts daily bars through all known splits. For
+    hourly requests, pre-split bars are backward-adjusted only when the split
+    occurs inside that hourly request. Therefore a split after the evaluation
+    window can leave daily closes scaled down relative to the loaded hourly
+    bars; multiply those daily closes back up by the outside-request split
+    factor. Splits inside the hourly request are already reflected in both
+    series and must not be applied again.
+    """
+    adjusted: dict[date, float] = {}
+    for day, close in daily_closes.items():
+        factor = 1.0
+        for split_day, ratio in raw_splits.items():
+            if split_day > day and split_day > evaluation_end:
+                factor *= float(ratio)
+        adjusted[day] = float(close) * factor
+    return adjusted
+
+
 def load_yahoo_symbol_bars(
     symbol: str,
     *,
     start: date,
     end: date,
     include_corporate_actions: bool = False,
+    complete_shortened_sessions: bool = False,
 ) -> SymbolBars:
     """Download RTH hourly bars plus the preceding 20-bar seed window.
 
-    Yahoo hourly closes are already split-adjusted. When
-    ``include_corporate_actions`` is enabled, split events are therefore used
-    only to express pre-split cash dividends in matching post-split share
-    units; prices are not adjusted a second time. Dividend cash is still
+    Yahoo hourly pre-split closes are backward-adjusted when the split occurs
+    inside the hourly request, but not merely because a later split is known.
+    When ``include_corporate_actions`` is enabled, split events inside that
+    request are therefore used to express pre-split cash dividends in matching
+    share units; prices are not adjusted a second time. Dividend cash is still
     credited on the ex-date rather than the payment date, and whole-share
-    sizing remains approximate across split boundaries.
+    sizing remains approximate across split boundaries. When
+    ``complete_shortened_sessions`` is enabled, the final omitted 12:30-13:00
+    early-close bar is estimated from the daily close plus the prior hourly
+    close as its open, after reconciling request-dependent split units.
     """
     fetch_start = start - timedelta(days=21)
     frame = download_hourly(symbol, start=fetch_start.isoformat(), end=(end + timedelta(days=1)).isoformat())
@@ -920,25 +1001,52 @@ def load_yahoo_symbol_bars(
     opens = [row[2] for row in raw_rows]
     dividends: dict[date, float] = {}
     splits: dict[date, float] = {}
-    if include_corporate_actions:
-        # Yahoo prices are split-adjusted using all splits known at download
-        # time. Fetch actions through the current date as well so pre-split
-        # dividend amounts can be expressed in those same share units even
-        # when the split occurred after the research window.
+    daily_closes: dict[date, float] = {}
+    action_frame = None
+    if include_corporate_actions or complete_shortened_sessions:
+        # Fetch actions through the current date as well so the loader can
+        # distinguish splits inside the hourly request from later splits that
+        # affect daily-bar units but not the downloaded hourly-bar units.
         action_frame = download_daily_actions(
             symbol,
             start=fetch_start.isoformat(),
             end=(max(end, date.today()) + timedelta(days=1)).isoformat(),
         )
-        raw_dividends, splits = _extract_corporate_actions(action_frame)
-        # Yahoo hourly OHLC closes are already backward-adjusted for splits.
-        # Do not adjust them again; only convert dividend cash amounts into
-        # the same post-split units when a later split is present.
-        dividends = _dividends_in_split_adjusted_units(raw_dividends, splits)
+        daily_closes = {
+            row["Date"]: float(row["Close"])
+            for row in action_frame.to_dict("records")
+            if isinstance(row.get("Date"), date) and _positive_number(row.get("Close")) > 0
+        }
+    raw_splits: dict[date, float] = {}
+    if action_frame is not None:
+        raw_dividends, raw_splits = _extract_corporate_actions(action_frame)
+    if include_corporate_actions and action_frame is not None:
+        splits = dict(raw_splits)
+        # Yahoo hourly OHLC closes are already backward-adjusted for splits
+        # when those splits fall inside the hourly request. Do not adjust them
+        # again; only convert dividend cash amounts into matching share units.
+        request_adjusted_splits = {
+            split_day: ratio for split_day, ratio in splits.items() if split_day <= end
+        }
+        dividends = _dividends_in_split_adjusted_units(raw_dividends, request_adjusted_splits)
+    estimated_dates: list[date] = []
+    skipped_dates: list[date] = []
+    if complete_shortened_sessions:
+        hourly_unit_daily_closes = _daily_closes_in_hourly_units(
+            daily_closes,
+            raw_splits,
+            evaluation_end=end,
+        )
+        raw_rows, estimated_dates, skipped_dates = _complete_shortened_session_rows(raw_rows, hourly_unit_daily_closes)
+        timestamps = [row[0] for row in raw_rows]
+        closes = [row[1] for row in raw_rows]
+        opens = [row[2] for row in raw_rows]
     seed: list[float] = []
     eval_ts: list[datetime] = []
     eval_closes: list[float] = []
     eval_opens: list[float] = []
+    eval_estimated_dates: list[date] = []
+    eval_skipped_dates: list[date] = []
     for ts, close, open_price in zip(timestamps, closes, opens, strict=True):
         local_day = ts.astimezone(ET).date() if isinstance(ts, datetime) and ts.tzinfo else ts.date()
         if local_day < start:
@@ -947,6 +1055,10 @@ def load_yahoo_symbol_bars(
             eval_ts.append(ts)
             eval_closes.append(float(close))
             eval_opens.append(float(open_price))
+            if local_day in estimated_dates and local_day not in eval_estimated_dates:
+                eval_estimated_dates.append(local_day)
+            if local_day in skipped_dates and local_day not in eval_skipped_dates:
+                eval_skipped_dates.append(local_day)
     if len(seed) < SEED_BAR_COUNT:
         raise ValueError(f"{symbol}: insufficient seed bars ({len(seed)} < {SEED_BAR_COUNT})")
     if len(eval_closes) < 2:
@@ -960,6 +1072,8 @@ def load_yahoo_symbol_bars(
         corporate_actions_enabled=include_corporate_actions,
         opens=eval_opens,
         open_timestamps=list(eval_ts),
+        estimated_shortened_session_dates=eval_estimated_dates,
+        skipped_shortened_session_dates=eval_skipped_dates,
     )
 
 
@@ -1035,6 +1149,12 @@ def _input_data_quality(bars_by_symbol: Mapping[str, SymbolBars]) -> dict[str, A
                 day.isoformat() for day in sorted(counts) if counts[day] != 7
             ],
             "open_timestamps_available": bars.open_timestamps is not None,
+            "estimated_shortened_session_dates": [
+                day.isoformat() for day in bars.estimated_shortened_session_dates
+            ],
+            "skipped_shortened_session_dates": [
+                day.isoformat() for day in bars.skipped_shortened_session_dates
+            ],
             "first_decision_timestamp": bars.timestamps[0].isoformat() if bars.timestamps else None,
             "last_decision_timestamp": bars.timestamps[-1].isoformat() if bars.timestamps else None,
         }
@@ -1322,7 +1442,7 @@ def run_strategy_matrix(
         "symbols": symbols,
         "input_data_quality": _input_data_quality(bars_by_symbol),
         "corporate_action_model": (
-            "Yahoo split-adjusted closes plus ex-date cash dividends in matching split-adjusted share units"
+            "Yahoo hourly closes plus ex-date cash dividends in request-matched split units"
             if corporate_actions_included else "not included"
         ),
         "sizing_model": "independent equal-dollar whole-share sleeves; approximation of live fixed-target machinery",
@@ -1458,7 +1578,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--csv", type=Path)
     parser.add_argument("--include-orders", action="store_true")
-    parser.add_argument("--corporate-actions", action="store_true", help="Model ex-date cash dividends in Yahoo split-adjusted share units")
+    parser.add_argument("--corporate-actions", action="store_true", help="Model ex-date cash dividends in request-matched split units")
+    parser.add_argument("--complete-shortened-sessions", action="store_true", help="Estimate omitted final 12:30-13:00 early-close bars from daily closes")
     args = parser.parse_args(argv)
 
     symbols = [part.strip().upper() for part in args.symbols.split(",") if part.strip()]
@@ -1478,6 +1599,7 @@ def main(argv: list[str] | None = None) -> int:
             start=args.start,
             end=args.end,
             include_corporate_actions=args.corporate_actions,
+            complete_shortened_sessions=args.complete_shortened_sessions,
         )
         for symbol in symbols
     }

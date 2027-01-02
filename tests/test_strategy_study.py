@@ -189,6 +189,8 @@ def test_write_strategy_study_outputs_writes_window_and_summary_files(tmp_path):
     assert len(snapshot["decision_timestamps"]) == 5
     assert snapshot["closes"] == [100.0] * 5
     assert snapshot["opens"] is None
+    assert snapshot["estimated_shortened_session_dates"] == []
+    assert snapshot["skipped_shortened_session_dates"] == []
     assert manifest["input_snapshots"] == [{
         "window": "sample",
         "symbol": "AAA",

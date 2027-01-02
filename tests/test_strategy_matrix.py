@@ -97,6 +97,153 @@ def test_load_yahoo_symbol_bars_converts_bar_starts_to_decision_bar_ends(monkeyp
     assert bars.open_timestamps[0].minute == 30
 
 
+def test_loader_can_complete_omitted_early_close_final_bar(monkeypatch):
+    rows = []
+    for day in (4, 5, 6):
+        for hour in (9, 10, 11, 12, 13, 14, 15):
+            rows.append({
+                "Datetime": datetime(2027, 1, day, hour, 30, tzinfo=ET),
+                "Open": 99.5,
+                "Close": 100.0,
+            })
+    early_day = datetime(2027, 1, 7).date()
+    for hour in (9, 10, 11):
+        rows.append({
+            "Datetime": datetime(2027, 1, 7, hour, 30, tzinfo=ET),
+            "Open": 99.5,
+            "Close": 100.0,
+        })
+    action_rows = [{
+        "Date": early_day,
+        "Close": 110.0,
+        "Adj Close": 110.0,
+        "Dividends": 0.0,
+        "Stock Splits": 0.0,
+    }]
+    monkeypatch.setattr("app.research.strategy_matrix.download_hourly", lambda symbol, *, start, end: pd.DataFrame(rows))
+    monkeypatch.setattr("app.research.strategy_matrix.download_daily_actions", lambda symbol, *, start, end: pd.DataFrame(action_rows))
+
+    plain = load_yahoo_symbol_bars("AAA", start=early_day, end=early_day)
+    assert len(plain.closes) == 3
+    assert plain.timestamps[-1].hour == 12
+    assert plain.estimated_shortened_session_dates == []
+
+    completed = load_yahoo_symbol_bars(
+        "AAA",
+        start=early_day,
+        end=early_day,
+        complete_shortened_sessions=True,
+    )
+    assert len(completed.closes) == 4
+    assert completed.closes[-1] == 110.0
+    assert completed.opens[-1] == 100.0
+    assert completed.timestamps[-1].hour == 13
+    assert completed.timestamps[-1].minute == 0
+    assert completed.estimated_shortened_session_dates == [early_day]
+
+
+def test_daily_closes_in_hourly_units_only_unwinds_splits_outside_request():
+    from app.research.strategy_matrix import _daily_closes_in_hourly_units
+
+    day = datetime(2027, 1, 7).date()
+    splits = {
+        datetime(2027, 1, 20).date(): 4.0,
+        datetime(2027, 3, 1).date(): 2.0,
+    }
+    inside = _daily_closes_in_hourly_units(
+        {day: 100.0}, splits, evaluation_end=datetime(2027, 1, 31).date()
+    )
+    outside = _daily_closes_in_hourly_units(
+        {day: 100.0}, splits, evaluation_end=datetime(2027, 1, 10).date()
+    )
+    assert inside[day] == pytest.approx(200.0)
+    assert outside[day] == pytest.approx(800.0)
+
+
+def test_loader_completion_converts_daily_close_to_hourly_split_units(monkeypatch):
+    rows = []
+    for day in (4, 5, 6):
+        for hour in (9, 10, 11, 12, 13, 14, 15):
+            rows.append({
+                "Datetime": datetime(2027, 1, day, hour, 30, tzinfo=ET),
+                "Open": 399.5,
+                "Close": 400.0,
+            })
+    early_day = datetime(2027, 1, 7).date()
+    for hour in (9, 10, 11):
+        rows.append({
+            "Datetime": datetime(2027, 1, 7, hour, 30, tzinfo=ET),
+            "Open": 399.5,
+            "Close": 400.0,
+        })
+    action_rows = [
+        {
+            "Date": early_day,
+            "Close": 110.0,
+            "Adj Close": 110.0,
+            "Dividends": 0.0,
+            "Stock Splits": 0.0,
+        },
+        {
+            "Date": datetime(2027, 2, 1).date(),
+            "Close": 105.0,
+            "Adj Close": 105.0,
+            "Dividends": 0.0,
+            "Stock Splits": 4.0,
+        },
+    ]
+    monkeypatch.setattr("app.research.strategy_matrix.download_hourly", lambda symbol, *, start, end: pd.DataFrame(rows))
+    monkeypatch.setattr("app.research.strategy_matrix.download_daily_actions", lambda symbol, *, start, end: pd.DataFrame(action_rows))
+
+    completed = load_yahoo_symbol_bars(
+        "AAA",
+        start=early_day,
+        end=early_day,
+        complete_shortened_sessions=True,
+    )
+    assert completed.closes[-1] == pytest.approx(440.0)
+    assert completed.opens[-1] == pytest.approx(400.0)
+    assert completed.estimated_shortened_session_dates == [early_day]
+    assert completed.skipped_shortened_session_dates == []
+
+
+def test_loader_completion_skips_implausibly_inconsistent_daily_close(monkeypatch):
+    rows = []
+    for day in (4, 5, 6):
+        for hour in (9, 10, 11, 12, 13, 14, 15):
+            rows.append({
+                "Datetime": datetime(2027, 1, day, hour, 30, tzinfo=ET),
+                "Open": 99.5,
+                "Close": 100.0,
+            })
+    early_day = datetime(2027, 1, 7).date()
+    for hour in (9, 10, 11):
+        rows.append({
+            "Datetime": datetime(2027, 1, 7, hour, 30, tzinfo=ET),
+            "Open": 99.5,
+            "Close": 100.0,
+        })
+    action_rows = [{
+        "Date": early_day,
+        "Close": 25.0,
+        "Adj Close": 25.0,
+        "Dividends": 0.0,
+        "Stock Splits": 0.0,
+    }]
+    monkeypatch.setattr("app.research.strategy_matrix.download_hourly", lambda symbol, *, start, end: pd.DataFrame(rows))
+    monkeypatch.setattr("app.research.strategy_matrix.download_daily_actions", lambda symbol, *, start, end: pd.DataFrame(action_rows))
+
+    completed = load_yahoo_symbol_bars(
+        "AAA",
+        start=early_day,
+        end=early_day,
+        complete_shortened_sessions=True,
+    )
+    assert len(completed.closes) == 3
+    assert completed.estimated_shortened_session_dates == []
+    assert completed.skipped_shortened_session_dates == [early_day]
+
+
 def test_corporate_action_helpers_convert_dividend_units():
     from app.research.strategy_matrix import _dividends_in_split_adjusted_units
 
@@ -138,6 +285,44 @@ def test_loader_does_not_double_adjust_split_prices_and_returns_dividend_events(
     assert bars.dividends_by_date == {datetime(2027, 1, 7).date(): 2.0}
     assert bars.splits_by_date == {datetime(2027, 1, 7).date(): 2.0}
     assert bars.corporate_actions_enabled is True
+
+
+def test_loader_does_not_split_convert_dividend_when_split_is_outside_hourly_request(monkeypatch):
+    rows = []
+    for day in (4, 5, 6, 7):
+        for hour in (9, 10, 11, 12, 13, 14, 15):
+            rows.append({
+                "Datetime": datetime(2027, 1, day, hour, 30, tzinfo=ET),
+                "Open": 99.5,
+                "Close": 100.0,
+            })
+    action_rows = [
+        {
+            "Date": datetime(2027, 1, 7).date(),
+            "Close": 100.0,
+            "Adj Close": 100.0,
+            "Dividends": 2.0,
+            "Stock Splits": 0.0,
+        },
+        {
+            "Date": datetime(2027, 2, 1).date(),
+            "Close": 100.0,
+            "Adj Close": 100.0,
+            "Dividends": 0.0,
+            "Stock Splits": 4.0,
+        },
+    ]
+    monkeypatch.setattr("app.research.strategy_matrix.download_hourly", lambda symbol, *, start, end: pd.DataFrame(rows))
+    monkeypatch.setattr("app.research.strategy_matrix.download_daily_actions", lambda symbol, *, start, end: pd.DataFrame(action_rows))
+
+    bars = load_yahoo_symbol_bars(
+        "AAA",
+        start=datetime(2027, 1, 7).date(),
+        end=datetime(2027, 1, 7).date(),
+        include_corporate_actions=True,
+    )
+    assert bars.dividends_by_date == {datetime(2027, 1, 7).date(): 2.0}
+    assert bars.splits_by_date == {datetime(2027, 2, 1).date(): 4.0}
 
 
 def test_cash_dividend_is_credited_to_held_strategy_and_buyhold():
@@ -722,6 +907,8 @@ def test_matrix_reports_nonstandard_session_coverage():
     assert quality["session_bar_counts"]["2027-01-04"] == 7
     assert quality["session_bar_counts"]["2027-01-05"] == 3
     assert quality["nonstandard_session_dates"] == ["2027-01-05"]
+    assert quality["estimated_shortened_session_dates"] == []
+    assert quality["skipped_shortened_session_dates"] == []
     assert quality["open_timestamps_available"] is True
 
 
