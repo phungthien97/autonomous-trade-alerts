@@ -963,21 +963,33 @@ grouping/causality/outage presentation without disrupting the baseline.
   - Cost model: IBKR Fixed commissions, production-calibrated adverse BUY
     slippage of 6.7276 bps, and a conservative 50 bps adverse SELL slippage
     assumption. Sensitivity was also run at 5 and 25 bps SELL slippage.
-  - Data/model caveats: Yahoo regular-hours hourly closes only; no queueing,
-    opening-gap model, or decision-to-fill market movement beyond the
-    configured slippage. The Yahoo hourly closes used here were already
-    split-adjusted (verified around CRWD's 2026-07-02 4:1 split), while
-    Yahoo's hourly `Adj Close` was observed to equal `Close` and therefore
-    cannot be used as a dividend-sensitive intraday series. The corrected
-    harness uses daily corporate-action data to credit cash dividends on their
-    ex-dates in split-adjusted share units; it does not wait for payment dates,
-    model cash-in-lieu split residuals, or exactly reproduce pre-split
-    whole-share rounding. Yahoo bar-start labels are converted to inferred
-    regular-session bar-end decision times in the harness; shortened-session
-    inference is approximate, and the same-bar close execution assumption
-    remains a research approximation. The report also includes a first-order
-    next-open sensitivity estimate: each logged order is valued at the next
-    hourly open, but state and signals are not recursively resimulated.
+  - Data/model caveats: decisions use Yahoo regular-hours hourly closes only.
+    The Yahoo hourly closes used here were already split-adjusted (verified
+    around CRWD's 2026-07-02 4:1 split), while Yahoo's hourly `Adj Close` was
+    observed to equal `Close` and therefore cannot be used as a
+    dividend-sensitive intraday series. The corrected harness uses daily
+    corporate-action data to credit cash dividends on their ex-dates in
+    split-adjusted share units; it does not wait for payment dates, model
+    cash-in-lieu split residuals, or exactly reproduce pre-split whole-share
+    rounding. Yahoo bar-start labels are converted to inferred regular-session
+    bar-end decision times in the harness; shortened-session inference is
+    approximate. The primary same-close execution model remains a research
+    approximation. The report now also includes two next-open sensitivities:
+    a first-order repricing of each logged close-mode order at the next hourly
+    open, and a recursive simulation in which close-generated orders fill at
+    the next hourly open and the resulting cash, share, cost-basis, exit, and
+    re-entry state evolves recursively. Recursive buy quantity is recomputed
+    from available cash at the fill open; peak/trough signal state remains
+    close-based; signals are not revalidated at the open; and an order signaled
+    at the final close of a session is assumed to fill at the next session's
+    first Yahoo hourly open. That is deliberately a sensitivity model, not an
+    exact production model: it does not reproduce live queue expiry and
+    recalculation, worker decision latency, intrabar movement after the open,
+    opening auctions, partial fills, liquidity constraints, or broker-specific
+    market-order behavior. For contiguous intraday bars, the inferred close
+    time and the next bar-open timestamp are effectively the same instant, so
+    the model mainly measures close-versus-next-print movement plus overnight
+    opening gaps rather than a multi-minute execution delay.
 
   Reproducibility artifacts:
 
@@ -1023,6 +1035,24 @@ grouping/causality/outage presentation without disrupting the baseline.
   | Uniform 3% buy / 4% sell, 2 confirmations | +9.21% | -7.64% | 245 | 1 | 87 | 12.0% / 23.4% |
   | Own-symbol buy-and-hold | +16.84% | — | — | — | — | 17.2% / 28.5% |
 
+  Recursive next-open execution sensitivity at the same production-cost
+  assumptions. “Delta” is the recursive mean window return minus the primary
+  same-close mean window return:
+
+  | Variant | Close mean return / edge | Recursive next-open mean return / edge | Delta | Recursive round trips | Recursive rapid whipsaws / large losses |
+  |---|---:|---:|---:|---:|---:|
+  | Current per-symbol settings | -7.67% / -24.52% | **-7.93% / -24.77%** | -0.25 pp | 801 | **86 / 90** |
+  | Uniform 3% buy / 5% sell, 2 confirmations | +9.22% / -7.63% | **+9.00% / -7.85%** | -0.22 pp | 205 | 0 / 89 |
+  | Same + research-only 2% hard stop from entry | +9.15% / -7.70% | **+9.07% / -7.78%** | -0.08 pp | 243 | **13 / 59** |
+  | Same + 2.25% hard stop | +8.93% / -7.92% | +9.20% / -7.65% | +0.27 pp | 236 | 12 / 70 |
+  | Same + 2.5% hard stop | +9.35% / -7.49% | +9.68% / -7.17% | +0.32 pp | 230 | 9 / 75 |
+  | Uniform 3% buy / 4% sell, 2 confirmations | +9.21% / -7.64% | +9.11% / -7.73% | -0.09 pp | 244 | 2 / 85 |
+
+  One terminal unfilled order occurred across the five-window recursive run
+  for the 3%/4% confirm-2 variant; the headline variants otherwise ended with
+  no unfilled recursive orders. Terminal unfilled intents are reported
+  separately rather than silently treated as filled.
+
   Cost sensitivity for the two main wide-band variants:
 
   | SELL slippage | 3%/5%+confirm2 mean return / large losses | +2% hard stop mean return / large losses |
@@ -1043,19 +1073,36 @@ grouping/causality/outage presentation without disrupting the baseline.
     still sacrifice raw upside: even the best wide variants have negative mean
     own-buy-and-hold edge. The main 3%/5%+confirm2 variant was positive in only
     three of five windows, so this is not regime-proof validation.
-  - First-order next-open execution sensitivity changed mean returns only
-    modestly: current settings moved from `-7.67%` to `-8.09%`; the 3%/5%
-    confirm-2 variant from `+9.22%` to `+8.91%`; and the 2% hard-stop variant
-    from `+9.15%` to `+9.33%`. Estimated next-open edge remained negative:
-    `-24.93%`, `-7.93%`, and `-7.52%`, respectively. The next-open cost was
-    not uniformly adverse because prices sometimes rebound after sell-trigger
-    bars, improving delayed sell fills. Net effects partly cancel: across the
-    five windows, adverse/favorable next-open movement was about
-    `$1,773/$1,566` for current settings, `$468/$315` for 3%/5% confirm-2,
-    and `$412/$501` for the 2% hard-stop variant. Lower-turnover variants
-    therefore also reduce gross execution-timing exposure. This is
-    timing-sensitivity evidence, not a full alternative simulation. The
-    central negative-edge conclusion is unchanged.
+  - Recursive next-open execution changed mean returns only modestly, but it
+    did change path-dependent risk counts slightly because fills alter later
+    state. Current settings moved from `-7.67%` to `-7.93%`; the 3%/5%
+    confirm-2 variant from `+9.22%` to `+9.00%`; and the 2% hard-stop variant
+    from `+9.15%` to `+9.07%`. Recursive next-open edge remained materially
+    negative: `-24.77%`, `-7.85%`, and `-7.78%`, respectively. Across all 39
+    tested variants, none had positive recursive mean own-buy-and-hold edge
+    and none was positive in more than three of the five windows. Some wider
+    hard-stop variants improved modestly under next-open fills (for example,
+    the 2.5% hard stop moved from `+9.35%` to `+9.68%`), but this is
+    regime/path noise rather than validation: even that variant's recursive
+    mean edge remained `-7.17%`.
+  - The older first-order estimate remains useful as a gross timing-exposure
+    diagnostic and broadly agreed with the recursive means: it estimated
+    `-8.09%`, `+8.91%`, and `+9.33%` for the same three headline variants.
+    The next-open cost was not uniformly adverse because prices sometimes
+    rebound after sell-trigger bars, improving delayed sell fills. Net effects
+    partly cancel: across the five windows, adverse/favorable next-open
+    movement was about `$1,773/$1,566` for current settings, `$468/$315` for
+    3%/5% confirm-2, and `$412/$501` for the 2% hard-stop variant.
+    Lower-turnover variants therefore also reduce gross execution-timing
+    exposure. The recursive simulation is the better path-dependent evidence,
+    but still not an exact production execution model. The central
+    negative-edge conclusion is unchanged.
+  - The corrected bar-end timestamp semantics expose a separate limitation of
+    the opening-exclusion variants: Yahoo's first regular-session hourly
+    decision close is already about 10:30 ET, so a 30-minute opening exclusion
+    does not bind in this hourly matrix. The `open30` rows should therefore be
+    interpreted as duplicates of their non-opening-exclusion counterparts in
+    this dataset, not as evidence about opening-range avoidance.
   - Correcting for cash dividends and split-adjusted price units had only a
     modest effect here: mean returns rose by roughly 0.05–0.13 percentage
     points for the headline variants, own-symbol buy-and-hold rose from
@@ -1174,8 +1221,10 @@ grouping/causality/outage presentation without disrupting the baseline.
     opening-entry exclusions, multi-close entry confirmation, minimum holding
     periods, and cooldowns using whole-share fee-aware sleeves. Its results are
     research evidence only: it uses hourly reference prices and the shared
-    fee/slippage model, but does not reproduce live queueing, opening gaps, or
-    episodic decision-to-fill market movement.
+    fee/slippage model. Its recursive next-open sensitivity approximates
+    close-versus-next-open execution, but does not reproduce live queueing,
+    exact opening auctions, worker latency, intrabar movement, or episodic
+    broker-specific decision-to-fill market movement.
   - No real-money enablement occurs without a passing forward-test review.
 
 ---

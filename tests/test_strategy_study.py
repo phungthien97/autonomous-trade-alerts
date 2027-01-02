@@ -79,9 +79,13 @@ def test_multi_window_study_runs_loader_per_window_and_summarizes():
     for key in (
         "portfolio_return", "mean_edge_vs_own_buyhold", "rapid_whipsaw_loss_count",
         "large_cycle_loss_count", "mean_max_drawdown", "portfolio_max_drawdown",
-        "portfolio_bh_max_drawdown",
+        "portfolio_bh_max_drawdown", "recursive_next_open_portfolio_return",
+        "mean_recursive_next_open_return", "mean_recursive_next_open_edge",
+        "recursive_next_open_round_trips", "recursive_next_open_unfilled_order_count",
     ):
         assert key in row
+    assert row["recursive_next_open_portfolio_return"] is None
+    assert row["mean_recursive_next_open_return"] is None
 
 
 def test_variant_summary_aggregates_robustness_across_windows():
@@ -89,6 +93,14 @@ def test_variant_summary_aggregates_robustness_across_windows():
         {
             "variant": "x", "portfolio_return": 0.10, "mean_edge_vs_own_buyhold": -0.01,
             "round_trips": 2, "orders": 4, "rapid_whipsaw_loss_count": 0,
+            "recursive_next_open_portfolio_return": 0.08,
+            "mean_recursive_next_open_return": 0.07,
+            "mean_recursive_next_open_edge": -0.02,
+            "mean_recursive_next_open_return_delta": -0.01,
+            "mean_recursive_next_open_edge_delta": -0.01,
+            "recursive_next_open_round_trips": 3,
+            "recursive_next_open_orders": 6,
+            "recursive_next_open_unfilled_order_count": 1,
             "large_cycle_loss_count": 1, "mean_time_in_market_pct": 50,
             "mean_max_drawdown": 0.10, "portfolio_max_drawdown": 0.12,
             "buyhold_return": 0.12, "portfolio_bh_max_drawdown": 0.15,
@@ -96,6 +108,14 @@ def test_variant_summary_aggregates_robustness_across_windows():
         {
             "variant": "x", "portfolio_return": -0.04, "mean_edge_vs_own_buyhold": -0.03,
             "round_trips": 3, "orders": 6, "rapid_whipsaw_loss_count": 1,
+            "recursive_next_open_portfolio_return": -0.05,
+            "mean_recursive_next_open_return": -0.06,
+            "mean_recursive_next_open_edge": -0.04,
+            "mean_recursive_next_open_return_delta": -0.02,
+            "mean_recursive_next_open_edge_delta": -0.01,
+            "recursive_next_open_round_trips": 4,
+            "recursive_next_open_orders": 8,
+            "recursive_next_open_unfilled_order_count": 2,
             "large_cycle_loss_count": 2, "mean_time_in_market_pct": 60,
             "mean_max_drawdown": 0.12, "portfolio_max_drawdown": 0.20,
             "buyhold_return": 0.02, "portfolio_bh_max_drawdown": 0.18,
@@ -117,6 +137,14 @@ def test_variant_summary_aggregates_robustness_across_windows():
     assert row["total_dividends_received"] == 0.0
     assert row["total_bh_dividends_received"] == 0.0
     assert row["total_next_open_net_market_cost"] == 0.0
+    assert row["mean_recursive_next_open_portfolio_return"] == pytest.approx(0.015)
+    assert row["mean_recursive_next_open_return"] == pytest.approx(0.005)
+    assert row["mean_recursive_next_open_edge"] == pytest.approx(-0.03)
+    assert row["mean_recursive_next_open_return_delta"] == pytest.approx(-0.015)
+    assert row["mean_recursive_next_open_edge_delta"] == pytest.approx(-0.01)
+    assert row["total_recursive_next_open_round_trips"] == 7.0
+    assert row["total_recursive_next_open_orders"] == 14.0
+    assert row["total_recursive_next_open_unfilled_orders"] == 3.0
     assert row["mean_time_in_market_pct"] == 55.0
     assert row["mean_max_drawdown"] == pytest.approx(0.11)
     assert row["mean_portfolio_max_drawdown"] == pytest.approx(0.16)

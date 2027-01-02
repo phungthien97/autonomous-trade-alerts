@@ -13,6 +13,7 @@ from app.research.strategy_matrix import (
     estimate_next_open_execution_cost,
     run_strategy_matrix,
     simulate_controlled_strategy,
+    simulate_controlled_strategy_next_open,
     load_yahoo_symbol_bars,
 )
 
@@ -91,6 +92,9 @@ def test_load_yahoo_symbol_bars_converts_bar_starts_to_decision_bar_ends(monkeyp
     assert bars.timestamps[-1].minute == 0
     assert len(bars.seed_closes) == 20
     assert bars.opens is not None and len(bars.opens) == len(bars.closes)
+    assert bars.open_timestamps is not None
+    assert bars.open_timestamps[0].hour == 9
+    assert bars.open_timestamps[0].minute == 30
 
 
 def test_corporate_action_helpers_convert_dividend_units():
@@ -467,3 +471,180 @@ def test_high_priced_stock_zero_quantity_signal_is_counted():
     )
     assert result.zero_quantity_signals == 2
     assert result.shares == 0
+
+
+def test_next_open_recursive_execution_delays_and_reprices_roundtrip():
+    close_times = [ts(4, 10), ts(4, 11), ts(4, 12)]
+    open_times = [ts(4, 9), ts(4, 10), ts(4, 11)]
+    result = simulate_controlled_strategy_next_open(
+        close_times,
+        [101.5, 95.0, 95.0],
+        opens=[100.0, 102.0, 94.0],
+        open_timestamps=open_times,
+        seed_closes=[100.0] * 20,
+        buy_rise=0.01,
+        sell_drop=0.02,
+        budget_usd=2_000,
+    )
+
+    assert [order["side"] for order in result.orders] == ["BUY", "SELL"]
+    buy, sell = result.orders
+    assert buy["bar_index"] == 1
+    assert buy["decision_bar_index"] == 0
+    assert buy["reference_price"] == pytest.approx(102.0)
+    assert buy["decision_reference_price"] == pytest.approx(101.5)
+    assert buy["next_open_market_cost"] == pytest.approx((102.0 - 101.5) * buy["quantity"])
+    assert sell["bar_index"] == 2
+    assert sell["decision_bar_index"] == 1
+    assert sell["reference_price"] == pytest.approx(94.0)
+    assert sell["decision_reference_price"] == pytest.approx(95.0)
+    assert sell["next_open_market_cost"] == pytest.approx((95.0 - 94.0) * sell["quantity"])
+    assert result.round_trips == 1
+    assert result.closed_roundtrip_pnls[0] < 0
+    assert result.equity_curve[-1] == pytest.approx(result.strategy_final_value)
+
+
+def test_next_open_recursive_credits_ex_date_dividend_before_open_fill():
+    day2 = datetime(2027, 1, 5, tzinfo=ET).date()
+    close_times = [
+        datetime(2027, 1, 4, 10, 30, tzinfo=ET),
+        datetime(2027, 1, 4, 11, 30, tzinfo=ET),
+        datetime(2027, 1, 5, 10, 30, tzinfo=ET),
+    ]
+    open_times = [
+        datetime(2027, 1, 4, 9, 30, tzinfo=ET),
+        datetime(2027, 1, 4, 10, 30, tzinfo=ET),
+        datetime(2027, 1, 5, 9, 30, tzinfo=ET),
+    ]
+    result = simulate_controlled_strategy_next_open(
+        close_times,
+        [101.0, 95.0, 95.0],
+        opens=[100.0, 101.0, 95.0],
+        open_timestamps=open_times,
+        seed_closes=[100.0] * 20,
+        buy_rise=0.01,
+        sell_drop=0.04,
+        budget_usd=2_000,
+        dividends_by_date={day2: 0.50},
+    )
+    assert [order["side"] for order in result.orders] == ["BUY", "SELL"]
+    quantity = result.orders[0]["quantity"]
+    assert result.dividends_received == pytest.approx(quantity * 0.50)
+    assert result.round_trips == 1
+
+
+def test_next_open_recursive_ex_date_buy_is_not_dividend_entitled():
+    day2 = datetime(2027, 1, 5, tzinfo=ET).date()
+    result = simulate_controlled_strategy_next_open(
+        [
+            datetime(2027, 1, 4, 15, 30, tzinfo=ET),
+            datetime(2027, 1, 5, 10, 30, tzinfo=ET),
+        ],
+        [101.0, 101.0],
+        opens=[100.0, 101.0],
+        open_timestamps=[
+            datetime(2027, 1, 4, 14, 30, tzinfo=ET),
+            datetime(2027, 1, 5, 9, 30, tzinfo=ET),
+        ],
+        seed_closes=[100.0] * 20,
+        buy_rise=0.01,
+        sell_drop=0.04,
+        budget_usd=2_000,
+        dividends_by_date={day2: 0.50},
+    )
+    assert [order["side"] for order in result.orders] == ["BUY"]
+    assert result.dividends_received == 0.0
+
+
+def test_next_open_final_bar_signal_remains_unfilled():
+    result = simulate_controlled_strategy_next_open(
+        [ts(4, 10), ts(4, 11)],
+        [101.5, 101.5],
+        opens=[100.0, 101.0],
+        open_timestamps=[ts(4, 9), ts(4, 10)],
+        seed_closes=[100.0] * 20,
+        buy_rise=0.01,
+        sell_drop=0.02,
+        budget_usd=2_000,
+        entry_confirmations=2,
+    )
+
+    assert result.orders == []
+    assert len(result.unfilled_orders) == 1
+    assert result.unfilled_orders[0]["side"] == "BUY"
+    assert result.unfilled_orders[0]["reason"] == "no next bar open"
+    assert result.shares == 0
+
+
+def test_next_open_buy_quantity_is_recomputed_at_fill_open():
+    result = simulate_controlled_strategy_next_open(
+        [ts(4, 10), ts(4, 11)],
+        [101.5, 101.5],
+        opens=[100.0, 101.0],
+        open_timestamps=[ts(4, 9), ts(4, 10)],
+        seed_closes=[100.0] * 20,
+        buy_rise=0.01,
+        sell_drop=0.02,
+        budget_usd=90.0,
+    )
+
+    assert result.orders == []
+    assert result.zero_quantity_signals == 1
+    assert len(result.unfilled_orders) == 1
+    assert result.cash == pytest.approx(90.0)
+
+
+def test_matrix_reports_recursive_next_open_metrics():
+    close_times = [ts(4, 10), ts(4, 11), ts(4, 12)]
+    open_times = [ts(4, 9), ts(4, 10), ts(4, 11)]
+    bars = {
+        "AAA": SymbolBars(
+            close_times,
+            [101.5, 95.0, 95.0],
+            [100.0] * 20,
+            opens=[100.0, 102.0, 94.0],
+            open_timestamps=open_times,
+        )
+    }
+
+    report = run_strategy_matrix(
+        bars_by_symbol=bars,
+        variants=[StrategyVariant("uniform_1_2", buy_rise=0.01, sell_drop=0.02)],
+        symbol_settings={},
+        budget_usd=2_000,
+        sleeve_count=1,
+    )
+
+    variant = report["variants"][0]
+    row = variant["per_symbol"][0]
+    assert row["recursive_next_open_round_trips"] == 1
+    assert row["recursive_next_open_orders"] == 2
+    assert row["recursive_next_open_unfilled_order_count"] == 0
+    assert row["recursive_next_open_return"] != pytest.approx(row["strategy_return"])
+    assert row["recursive_next_open_return_delta"] == pytest.approx(
+        row["recursive_next_open_return"] - row["strategy_return"]
+    )
+    assert row["recursive_next_open"]["round_trips"] == 1
+    assert variant["recursive_next_open_round_trips"] == 1
+    assert variant["recursive_next_open_orders"] == 2
+    assert variant["recursive_next_open_portfolio_return"] is not None
+    assert variant["mean_recursive_next_open_edge_delta"] is not None
+    assert "recursive next-open simulation" in report["execution_model"]
+
+
+def test_recursive_next_open_metrics_are_absent_without_open_prices():
+    times = [ts(4, 10), ts(4, 11), ts(4, 12)]
+    bars = {"AAA": SymbolBars(times, [101.5, 101.5, 101.5], [100.0] * 20)}
+
+    report = run_strategy_matrix(
+        bars_by_symbol=bars,
+        variants=[StrategyVariant("uniform_1_2", buy_rise=0.01, sell_drop=0.02)],
+        symbol_settings={},
+        budget_usd=2_000,
+    )
+
+    variant = report["variants"][0]
+    assert "recursive_next_open" not in variant["per_symbol"][0]
+    assert variant["recursive_next_open_symbol_count"] == 0
+    assert variant["recursive_next_open_portfolio_return"] is None
+    assert variant["mean_recursive_next_open_return"] is None

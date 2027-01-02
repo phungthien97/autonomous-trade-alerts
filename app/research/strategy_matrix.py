@@ -65,6 +65,7 @@ class SymbolBars:
     splits_by_date: Mapping[date, float] = field(default_factory=dict)
     corporate_actions_enabled: bool = False
     opens: list[float] | None = None
+    open_timestamps: list[datetime] | None = None
 
 
 @dataclass
@@ -94,6 +95,7 @@ class ControlledSimulationResult:
     bh_max_drawdown: float = 0.0
     equity_curve: list[float] = field(default_factory=list)
     bh_equity_curve: list[float] = field(default_factory=list)
+    unfilled_orders: list[dict] = field(default_factory=list)
 
     @property
     def time_in_market_pct(self) -> float:
@@ -492,6 +494,315 @@ def simulate_controlled_strategy(
     )
 
 
+def simulate_controlled_strategy_next_open(
+    timestamps: Sequence[datetime],
+    prices: Sequence[float],
+    *,
+    opens: Sequence[float],
+    open_timestamps: Sequence[datetime] | None = None,
+    seed_closes: Sequence[float],
+    buy_rise: float,
+    sell_drop: float,
+    budget_usd: float,
+    schedule: FeeSchedule | None = None,
+    entry_start_minutes_after_open: int = 0,
+    entry_confirmations: int = 1,
+    min_holding_bars: int = 0,
+    cooldown_bars_after_sell: int = 0,
+    hard_stop_from_entry: float | None = None,
+    breakeven_stop_after_gain: float | None = None,
+    dividends_by_date: Mapping[date, float] | None = None,
+) -> ControlledSimulationResult:
+    """Replay close-generated signals with fills at the next hourly bar open.
+
+    This is a recursive sensitivity model: fills alter cash, quantity, cost
+    basis, future exits, and later re-entries. Signals are still generated only
+    from completed-bar closes and are not revalidated at the open. Buy quantity
+    is recomputed from available cash at the fill open, approximating live
+    execution-time sizing. Peak/trough signal state remains close-based; the
+    open fill affects accounting and hard-stop entry price, not the close-only
+    trailing reference. Orders signaled after the final available close remain
+    unfilled and are reported separately.
+    """
+    fees = schedule or default_ibkr_us_stock_schedule()
+    seed = [float(x) for x in seed_closes]
+    values = [float(x) for x in prices]
+    open_values = [float(x) for x in opens]
+    if len(seed) < SEED_BAR_COUNT:
+        raise ValueError(f"need {SEED_BAR_COUNT} prior RTH hourly closes")
+    if len(timestamps) != len(values):
+        raise ValueError("timestamps and prices must have the same length")
+    if len(open_values) != len(values):
+        raise ValueError("opens and prices must have the same length")
+    if open_timestamps is not None and len(open_timestamps) != len(values):
+        raise ValueError("open timestamps and prices must have the same length")
+    if any(x <= 0 for x in seed + values + open_values):
+        raise ValueError("simulation prices must be positive")
+    if entry_confirmations < 1:
+        raise ValueError("entry_confirmations must be >= 1")
+    if hard_stop_from_entry is not None and not 0 <= float(hard_stop_from_entry) < 1:
+        raise ValueError("hard_stop_from_entry must be in [0, 1)")
+    if breakeven_stop_after_gain is not None and not 0 <= float(breakeven_stop_after_gain) < 1:
+        raise ValueError("breakeven_stop_after_gain must be in [0, 1)")
+
+    budget = max(0.0, float(budget_usd))
+    cash = budget
+    shares = 0
+    peak: float | None = None
+    trough: float | None = min(seed[-SEED_BAR_COUNT:])
+    parked_profit = 0.0
+    fees_paid = 0.0
+    slippage_paid = 0.0
+    dividends_received = 0.0
+    round_trips = 0
+    zero_quantity_signals = 0
+    orders: list[dict] = []
+    unfilled_orders: list[dict] = []
+    closed_pnls: list[float] = []
+    closed_hours: list[float] = []
+    rapid_whipsaws = 0
+    large_losses = 0
+    bars_held = 0
+    confirmation_count = 0
+    entry_bar_index: int | None = None
+    entry_timestamp: datetime | None = None
+    entry_cost_basis = 0.0
+    entry_fill_price: float | None = None
+    last_sell_bar_index: int | None = None
+    pending_order: dict[str, Any] | None = None
+
+    dividends = dividends_by_date or {}
+    credited_dividends: set[date] = set()
+    for index, (ts, reference_price) in enumerate(zip(timestamps, values, strict=True)):
+        day = _bar_local_date(ts)
+        dividend = float(dividends.get(day, 0.0))
+        if dividend and day not in credited_dividends:
+            # Ex-date entitlement is determined before any same-day open fill.
+            if shares > 0:
+                dividend_cash = shares * dividend
+                cash += dividend_cash
+                dividends_received += dividend_cash
+            credited_dividends.add(day)
+
+        if pending_order is not None and int(pending_order["fill_bar_index"]) == index:
+            reference_open = open_values[index]
+            execution_ts = open_timestamps[index] if open_timestamps is not None else ts
+            decision_reference = float(pending_order["decision_reference_price"])
+            if pending_order["side"] == "BUY":
+                quantity, fee, fill_price = _buy_quantity(cash, reference_open, fees)
+                if quantity <= 0:
+                    zero_quantity_signals += 1
+                else:
+                    slippage = (fill_price - reference_open) * quantity
+                    cost = quantity * fill_price + fee
+                    cash -= cost
+                    shares = quantity
+                    peak = decision_reference
+                    trough = None
+                    fees_paid += fee
+                    slippage_paid += slippage
+                    entry_bar_index = index
+                    entry_timestamp = execution_ts if isinstance(execution_ts, datetime) else None
+                    entry_cost_basis = cost
+                    entry_fill_price = float(fill_price)
+                    market_cost = (reference_open - decision_reference) * quantity
+                    orders.append({
+                        "bar_index": index,
+                        "timestamp": execution_ts.isoformat() if isinstance(execution_ts, datetime) else str(execution_ts),
+                        "side": "BUY",
+                        "quantity": quantity,
+                        "reference_price": reference_open,
+                        "fill_price": fill_price,
+                        "fees": fee,
+                        "slippage": slippage,
+                        "parked_profit": 0.0,
+                        "decision_bar_index": pending_order["decision_bar_index"],
+                        "decision_timestamp": pending_order["decision_timestamp"],
+                        "decision_reference_price": decision_reference,
+                        "next_open_market_cost": market_cost,
+                        "reason": (
+                            f"next-open fill after price bounced to/above "
+                            f"{pending_order['trigger']:.8f} from seeded low"
+                        ),
+                    })
+            else:
+                quantity = shares
+                if quantity > 0:
+                    sell_slippage = fees.sell_slippage_bps if fees.sell_slippage_bps is not None else fees.slippage_bps
+                    fill_price = reference_open * (1.0 - sell_slippage / 10_000.0)
+                    fee = _commission_fees("SELL", quantity, fill_price, fees)
+                    slippage = (reference_open - fill_price) * quantity
+                    proceeds = max(0.0, quantity * fill_price - fee)
+                    total_cash = cash + proceeds
+                    parked = max(0.0, total_cash - budget)
+                    cash = min(budget, total_cash)
+                    parked_profit += parked
+                    fees_paid += fee
+                    slippage_paid += slippage
+                    cycle_pnl = proceeds - entry_cost_basis
+                    closed_pnls.append(cycle_pnl)
+                    hours = _duration_hours(entry_timestamp, execution_ts)
+                    if hours is not None:
+                        closed_hours.append(hours)
+                        if hours <= 2.0 and cycle_pnl < -0.01 * budget:
+                            rapid_whipsaws += 1
+                    if cycle_pnl < -0.03 * budget:
+                        large_losses += 1
+                    market_cost = (decision_reference - reference_open) * quantity
+                    orders.append({
+                        "bar_index": index,
+                        "timestamp": execution_ts.isoformat() if isinstance(execution_ts, datetime) else str(execution_ts),
+                        "side": "SELL",
+                        "quantity": quantity,
+                        "reference_price": reference_open,
+                        "fill_price": fill_price,
+                        "fees": fee,
+                        "slippage": slippage,
+                        "parked_profit": parked,
+                        "cycle_net_pnl": cycle_pnl,
+                        "decision_bar_index": pending_order["decision_bar_index"],
+                        "decision_timestamp": pending_order["decision_timestamp"],
+                        "decision_reference_price": decision_reference,
+                        "next_open_market_cost": market_cost,
+                        "reason": (
+                            f"next-open fill after price fell to/below "
+                            f"{pending_order['trigger']:.8f} from peak {pending_order['peak']:.8f}"
+                        ),
+                    })
+                    shares = 0
+                    peak = None
+                    trough = decision_reference
+                    round_trips += 1
+                    entry_bar_index = None
+                    entry_timestamp = None
+                    entry_cost_basis = 0.0
+                    entry_fill_price = None
+                    last_sell_bar_index = index
+                    confirmation_count = 0
+            pending_order = None
+
+        if shares > 0:
+            bars_held += 1
+            peak = max(float(peak or reference_price), reference_price)
+            trigger = peak * (1.0 - float(sell_drop))
+            if hard_stop_from_entry is not None and entry_fill_price:
+                trigger = max(trigger, float(entry_fill_price) * (1.0 - float(hard_stop_from_entry)))
+            if (
+                breakeven_stop_after_gain is not None
+                and entry_fill_price
+                and peak >= float(entry_fill_price) * (1.0 + float(breakeven_stop_after_gain))
+            ):
+                trigger = max(trigger, float(entry_fill_price))
+            held_bars = index - int(entry_bar_index or 0)
+            if reference_price <= trigger and held_bars >= max(0, int(min_holding_bars)):
+                decision = {
+                    "side": "SELL",
+                    "decision_bar_index": index,
+                    "decision_timestamp": ts.isoformat() if isinstance(ts, datetime) else str(ts),
+                    "decision_reference_price": reference_price,
+                    "trigger": trigger,
+                    "peak": peak,
+                }
+                if index + 1 < len(values):
+                    pending_order = {**decision, "fill_bar_index": index + 1}
+                else:
+                    unfilled_orders.append({**decision, "reason": "no next bar open"})
+                confirmation_count = 0
+            continue
+
+        if last_sell_bar_index is not None and index - last_sell_bar_index < max(0, int(cooldown_bars_after_sell)):
+            continue
+        trough = min(float(trough or reference_price), reference_price)
+        trigger = trough * (1.0 + float(buy_rise))
+        minutes_after_open = _minutes_after_open(ts)
+        if (
+            entry_start_minutes_after_open > 0
+            and minutes_after_open is not None
+            and minutes_after_open < entry_start_minutes_after_open
+        ):
+            confirmation_count = 0
+            continue
+        if reference_price < trigger:
+            confirmation_count = 0
+            continue
+        confirmation_count += 1
+        if confirmation_count < entry_confirmations:
+            continue
+        decision = {
+            "side": "BUY",
+            "decision_bar_index": index,
+            "decision_timestamp": ts.isoformat() if isinstance(ts, datetime) else str(ts),
+            "decision_reference_price": reference_price,
+            "trigger": trigger,
+        }
+        if index + 1 < len(values):
+            pending_order = {**decision, "fill_bar_index": index + 1}
+        else:
+            unfilled_orders.append({**decision, "reason": "no next bar open"})
+        confirmation_count = 0
+
+    equity_curve = _strategy_equity_curve(
+        timestamps,
+        values,
+        budget_usd=budget,
+        orders=orders,
+        dividends_by_date=dividends,
+    )
+    bh_shares, bh_fee, bh_fill = _buy_quantity(budget, values[0], fees) if values else (0, 0.0, 0.0)
+    bh_cash = max(0.0, budget - bh_shares * bh_fill - bh_fee) if values else budget
+    bh_dividends_received = 0.0
+    bh_credited_dividends: set[date] = set()
+    bh_equity_curve: list[float] = []
+    bh_entry_day = _bar_local_date(timestamps[0]) if timestamps else None
+    for ts, price in zip(timestamps, values, strict=True):
+        day = _bar_local_date(ts)
+        dividend = float(dividends.get(day, 0.0))
+        # Keep the buy-and-hold benchmark identical to the primary close-based
+        # comparison; the next-open mode is a strategy execution sensitivity.
+        if dividend and day != bh_entry_day and bh_shares > 0 and day not in bh_credited_dividends:
+            dividend_cash = bh_shares * dividend
+            bh_cash += dividend_cash
+            bh_dividends_received += dividend_cash
+            bh_credited_dividends.add(day)
+        bh_equity_curve.append(bh_cash + bh_shares * price)
+    max_drawdown = _max_drawdown(equity_curve)
+    bh_max_drawdown = _max_drawdown(bh_equity_curve)
+    mark = values[-1] if values else (seed[-1] if seed else 0.0)
+    strategy_final = cash + shares * mark + parked_profit
+    bh_final = bh_cash + bh_shares * mark
+    denom = budget if budget > 0 else 1.0
+    strategy_return = strategy_final / denom - 1.0 if budget > 0 else 0.0
+    bh_return = bh_final / denom - 1.0 if budget > 0 else 0.0
+    return ControlledSimulationResult(
+        strategy_final_value=strategy_final,
+        bh_final_value=bh_final,
+        strategy_return=strategy_return,
+        bh_return=bh_return,
+        edge=strategy_return - bh_return,
+        round_trips=round_trips,
+        orders=orders,
+        fees_paid=fees_paid,
+        slippage_paid=slippage_paid,
+        parked_profit=parked_profit,
+        cash=cash,
+        shares=shares,
+        zero_quantity_signals=zero_quantity_signals,
+        rapid_whipsaw_loss_count=rapid_whipsaws,
+        large_cycle_loss_count=large_losses,
+        closed_roundtrip_pnls=closed_pnls,
+        closed_roundtrip_hours=closed_hours,
+        bars_held=bars_held,
+        bars_total=len(values),
+        dividends_received=dividends_received,
+        bh_dividends_received=bh_dividends_received,
+        max_drawdown=max_drawdown,
+        bh_max_drawdown=bh_max_drawdown,
+        equity_curve=equity_curve,
+        bh_equity_curve=bh_equity_curve,
+        unfilled_orders=unfilled_orders,
+    )
+
+
 def _positive_number(value: object) -> float:
     try:
         number = float(value)  # type: ignore[arg-type]
@@ -641,6 +952,7 @@ def load_yahoo_symbol_bars(
         splits_by_date=splits,
         corporate_actions_enabled=include_corporate_actions,
         opens=eval_opens,
+        open_timestamps=list(eval_ts),
     )
 
 
@@ -717,6 +1029,7 @@ def run_strategy_matrix(
     for variant in variants:
         per_symbol: list[dict[str, Any]] = []
         simulations: list[tuple[SymbolBars, ControlledSimulationResult]] = []
+        recursive_simulations: list[tuple[SymbolBars, ControlledSimulationResult]] = []
         for symbol in symbols:
             bars = bars_by_symbol[symbol]
             buy_rise, sell_drop = _variant_parameters(variant, symbol, symbol_settings)
@@ -736,6 +1049,27 @@ def run_strategy_matrix(
                 breakeven_stop_after_gain=variant.breakeven_stop_after_gain,
                 dividends_by_date=bars.dividends_by_date,
             )
+            recursive_result = None
+            if bars.opens is not None:
+                recursive_result = simulate_controlled_strategy_next_open(
+                    bars.timestamps,
+                    bars.closes,
+                    opens=bars.opens,
+                    open_timestamps=bars.open_timestamps,
+                    seed_closes=bars.seed_closes,
+                    buy_rise=buy_rise,
+                    sell_drop=sell_drop,
+                    budget_usd=sleeve_budget,
+                    schedule=fees,
+                    entry_start_minutes_after_open=variant.entry_start_minutes_after_open,
+                    entry_confirmations=variant.entry_confirmations,
+                    min_holding_bars=variant.min_holding_bars,
+                    cooldown_bars_after_sell=variant.cooldown_bars_after_sell,
+                    hard_stop_from_entry=variant.hard_stop_from_entry,
+                    breakeven_stop_after_gain=variant.breakeven_stop_after_gain,
+                    dividends_by_date=bars.dividends_by_date,
+                )
+                recursive_simulations.append((bars, recursive_result))
             simulations.append((bars, result))
             row = _metrics_row(symbol, result)
             row.update(estimate_next_open_execution_cost(
@@ -752,10 +1086,31 @@ def run_strategy_matrix(
                 float(row["estimated_next_open_return"]) - float(row["bh_return"])
                 if row.get("estimated_next_open_return") is not None else None
             )
+            if recursive_result is not None:
+                recursive_metrics = _metrics_row(symbol, recursive_result)
+                recursive_metrics.pop("symbol", None)
+                row["recursive_next_open"] = recursive_metrics
+                row["recursive_next_open_return"] = recursive_result.strategy_return
+                row["recursive_next_open_edge"] = recursive_result.edge
+                row["recursive_next_open_return_delta"] = recursive_result.strategy_return - result.strategy_return
+                row["recursive_next_open_edge_delta"] = recursive_result.edge - result.edge
+                row["recursive_next_open_round_trips"] = recursive_result.round_trips
+                row["recursive_next_open_orders"] = len(recursive_result.orders)
+                row["recursive_next_open_unfilled_order_count"] = len(recursive_result.unfilled_orders)
+                row["recursive_next_open_zero_quantity_signals"] = recursive_result.zero_quantity_signals
+                row["recursive_next_open_rapid_whipsaw_loss_count"] = recursive_result.rapid_whipsaw_loss_count
+                row["recursive_next_open_large_cycle_loss_count"] = recursive_result.large_cycle_loss_count
+                row["recursive_next_open_fees_paid"] = recursive_result.fees_paid
+                row["recursive_next_open_slippage_paid"] = recursive_result.slippage_paid
+                row["recursive_next_open_time_in_market_pct"] = recursive_result.time_in_market_pct
+                row["recursive_next_open_max_drawdown"] = recursive_result.max_drawdown
             if include_orders:
                 row["order_log"] = result.orders
                 row["closed_roundtrip_pnls"] = result.closed_roundtrip_pnls
                 row["closed_roundtrip_hours"] = result.closed_roundtrip_hours
+                if recursive_result is not None:
+                    row["recursive_next_open_order_log"] = recursive_result.orders
+                    row["recursive_next_open_unfilled_orders"] = recursive_result.unfilled_orders
             per_symbol.append(row)
         invested_symbols = len(per_symbol)
         final_total = sum(float(row["strategy_final_value"]) for row in per_symbol)
@@ -793,6 +1148,34 @@ def run_strategy_matrix(
                     portfolio_bh_curve = [total + value for total, value in zip(portfolio_bh_curve, aligned_bh, strict=True)]
                 portfolio_max_drawdown = _max_drawdown(portfolio_curve)
                 portfolio_bh_max_drawdown = _max_drawdown(portfolio_bh_curve)
+        recursive_portfolio_max_drawdown = None
+        if recursive_simulations:
+            all_recursive_timestamps = sorted({
+                ts
+                for bars, _result in recursive_simulations
+                for ts in bars.timestamps
+            })
+            if all_recursive_timestamps:
+                recursive_curve = [float(unassigned_cash)] * len(all_recursive_timestamps)
+                for bars, result in recursive_simulations:
+                    aligned = _forward_aligned_curve(
+                        bars.timestamps,
+                        result.equity_curve,
+                        all_recursive_timestamps,
+                        initial_value=sleeve_budget,
+                    )
+                    recursive_curve = [total + value for total, value in zip(recursive_curve, aligned, strict=True)]
+                recursive_portfolio_max_drawdown = _max_drawdown(recursive_curve)
+        recursive_rows = [row for row in per_symbol if isinstance(row.get("recursive_next_open"), dict)]
+        recursive_returns = [float(row["recursive_next_open_return"]) for row in recursive_rows]
+        recursive_edges = [float(row["recursive_next_open_edge"]) for row in recursive_rows]
+        recursive_return_deltas = [float(row["recursive_next_open_return_delta"]) for row in recursive_rows]
+        recursive_edge_deltas = [float(row["recursive_next_open_edge_delta"]) for row in recursive_rows]
+        recursive_complete = bool(per_symbol) and len(recursive_rows) == len(per_symbol)
+        recursive_final_total = (
+            sum(float(row["recursive_next_open"]["strategy_final_value"]) for row in recursive_rows) + unassigned_cash
+            if recursive_complete else None
+        )
         estimated_nextopen_returns = [
             float(row["estimated_next_open_return"])
             for row in per_symbol
@@ -833,6 +1216,45 @@ def run_strategy_matrix(
                 sum(estimated_nextopen_edges) / len(estimated_nextopen_edges)
                 if estimated_nextopen_edges else None
             ),
+            "recursive_next_open_portfolio_final_value": recursive_final_total,
+            "recursive_next_open_portfolio_return": (
+                recursive_final_total / capital_total - 1.0
+                if recursive_final_total is not None and capital_total > 0 else None
+            ),
+            "mean_recursive_next_open_return": (
+                sum(recursive_returns) / len(recursive_returns)
+                if recursive_returns else None
+            ),
+            "mean_recursive_next_open_edge": (
+                sum(recursive_edges) / len(recursive_edges)
+                if recursive_edges else None
+            ),
+            "mean_recursive_next_open_return_delta": (
+                sum(recursive_return_deltas) / len(recursive_return_deltas)
+                if recursive_return_deltas else None
+            ),
+            "mean_recursive_next_open_edge_delta": (
+                sum(recursive_edge_deltas) / len(recursive_edge_deltas)
+                if recursive_edge_deltas else None
+            ),
+            "recursive_next_open_round_trips": sum(int(row.get("recursive_next_open_round_trips") or 0) for row in per_symbol),
+            "recursive_next_open_orders": sum(int(row.get("recursive_next_open_orders") or 0) for row in per_symbol),
+            "recursive_next_open_unfilled_order_count": sum(int(row.get("recursive_next_open_unfilled_order_count") or 0) for row in per_symbol),
+            "recursive_next_open_zero_quantity_signals": sum(int(row.get("recursive_next_open_zero_quantity_signals") or 0) for row in per_symbol),
+            "recursive_next_open_rapid_whipsaw_loss_count": sum(int(row.get("recursive_next_open_rapid_whipsaw_loss_count") or 0) for row in per_symbol),
+            "recursive_next_open_large_cycle_loss_count": sum(int(row.get("recursive_next_open_large_cycle_loss_count") or 0) for row in per_symbol),
+            "recursive_next_open_fees_paid": sum(float(row.get("recursive_next_open_fees_paid") or 0.0) for row in per_symbol),
+            "recursive_next_open_slippage_paid": sum(float(row.get("recursive_next_open_slippage_paid") or 0.0) for row in per_symbol),
+            "mean_recursive_next_open_time_in_market_pct": (
+                sum(float(row["recursive_next_open"]["time_in_market_pct"]) for row in recursive_rows) / len(recursive_rows)
+                if recursive_rows else None
+            ),
+            "mean_recursive_next_open_max_drawdown": (
+                sum(float(row["recursive_next_open"]["max_drawdown"]) for row in recursive_rows) / len(recursive_rows)
+                if recursive_rows else None
+            ),
+            "recursive_next_open_portfolio_max_drawdown": recursive_portfolio_max_drawdown if recursive_complete else None,
+            "recursive_next_open_symbol_count": len(recursive_rows),
             "zero_quantity_signals": sum(int(row["zero_quantity_signals"]) for row in per_symbol),
             "rapid_whipsaw_loss_count": sum(int(row["rapid_whipsaw_loss_count"]) for row in per_symbol),
             "large_cycle_loss_count": sum(int(row["large_cycle_loss_count"]) for row in per_symbol),
@@ -865,13 +1287,18 @@ def run_strategy_matrix(
         "sizing_model": "independent equal-dollar whole-share sleeves; approximation of live fixed-target machinery",
         "execution_model": (
             "primary fills use the same completed-bar close plus configured slippage; "
-            "next-open metrics are first-order sensitivity estimates and do not recursively resimulate state"
+            "next-open metrics include both first-order order repricing and a recursive next-open "
+            "simulation. Recursive fills use the next hourly open, recompute whole-share buy quantity "
+            "from cash at that open, do not revalidate the close-generated signal, keep peak/trough "
+            "signal state close-based, and leave final-bar signals unfilled"
         ),
         "cost_model": {
             "description": (
                 "shared IBKR fee schedule plus configured slippage; hourly reference prices at inferred "
-                "bar-end decision times; no live queueing or opening-gap model. Dividend cash is "
-                "credited on ex-dates when corporate actions are enabled, not on payment dates."
+                "bar-end decision times. Primary close fills have no opening-gap model; recursive "
+                "next-open rows approximate hourly open execution but still omit live queueing, "
+                "minute-oracle timing, partial fills, and intrabar risk. Dividend cash is credited "
+                "on ex-dates when corporate actions are enabled, not on payment dates."
             ),
             "commission_plan": fees.plan,
             "commission_min_usd": fees.commission_min_usd,
@@ -896,7 +1323,15 @@ def flatten_matrix_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "orders", "fees_paid", "slippage_paid", "zero_quantity_signals",
                 "rapid_whipsaw_loss_count", "large_cycle_loss_count", "dividends_received",
                 "bh_dividends_received", "next_open_net_market_cost",
-                "estimated_next_open_return", "estimated_next_open_edge", "time_in_market_pct",
+                "estimated_next_open_return", "estimated_next_open_edge",
+                "recursive_next_open_return", "recursive_next_open_edge",
+                "recursive_next_open_return_delta", "recursive_next_open_edge_delta",
+                "recursive_next_open_round_trips", "recursive_next_open_orders",
+                "recursive_next_open_unfilled_order_count",
+                "recursive_next_open_rapid_whipsaw_loss_count",
+                "recursive_next_open_large_cycle_loss_count",
+                "recursive_next_open_time_in_market_pct", "recursive_next_open_max_drawdown",
+                "time_in_market_pct",
                 "max_drawdown", "bh_max_drawdown", "mean_closed_roundtrip_pnl",
                 "strategy_final_value", "bh_final_value",
             ):
