@@ -1273,6 +1273,23 @@ grouping/causality/outage presentation without disrupting the baseline.
     production thresholds during the active controlled baseline. They are
     evidence for the post-baseline operator review.
 
+  Remaining research-harness assessment after the intrabar refresh:
+
+  - No additional hourly-only refinement can resolve exact opening-range
+    exclusion, worker decision latency, opening auctions, intrabar sequencing,
+    liquidity/partial fills, or trailing-stop path behavior. Those questions
+    need finer-resolution data or forward production evidence, not more hourly
+    curve fitting.
+  - The matrix remains an independent equal-dollar sleeve approximation rather
+    than a full reproduction of live shared-cash, allocation-target, queue,
+    and worker orchestration. Use it for controlled parameter sensitivity, not
+    as an exact prediction of the forward baseline.
+  - Yahoo input revisions/adjustments, corporate-action approximations,
+    synthetic early-close bars, the short in-sample window set, and multiple
+    variant comparisons remain important caveats. The next decisive evidence
+    is therefore the controlled forward baseline rather than additional
+    offline parameter expansion.
+
   **Measured baseline plan.**
 
   - Reset the Paper experiment before the next regular session after
