@@ -103,6 +103,7 @@ class ControlledSimulationResult:
     intrabar_hard_stop_exit_count: int = 0
     intrabar_hard_stop_close_confirmed_exit_count: int = 0
     intrabar_hard_stop_intraday_recovery_exit_count: int = 0
+    intrabar_hard_stop_gap_through_exit_count: int = 0
     unfilled_orders: list[dict] = field(default_factory=list)
 
     @property
@@ -647,6 +648,7 @@ def simulate_controlled_strategy_next_open(
     intrabar_hard_stop_exits = 0
     intrabar_close_confirmed_exits = 0
     intrabar_recovery_exits = 0
+    intrabar_gap_through_exits = 0
     bars_held = 0
     confirmation_count = 0
     entry_bar_index: int | None = None
@@ -823,6 +825,7 @@ def simulate_controlled_strategy_next_open(
                         "hard_stop_trigger": hard_trigger,
                         "bar_close_reference_price": reference_price,
                         "close_confirmed_stop": reference_price <= hard_trigger,
+                        "gap_through_open": reference_execution < hard_trigger,
                         "reason": f"intrabar low {bar_low:.8f} reached hard stop {hard_trigger:.8f}",
                     })
                     shares = 0
@@ -840,6 +843,8 @@ def simulate_controlled_strategy_next_open(
                         intrabar_close_confirmed_exits += 1
                     else:
                         intrabar_recovery_exits += 1
+                    if reference_execution < hard_trigger:
+                        intrabar_gap_through_exits += 1
 
         if shares > 0:
             peak = max(float(peak or reference_price), reference_price)
@@ -961,6 +966,7 @@ def simulate_controlled_strategy_next_open(
         intrabar_hard_stop_exit_count=intrabar_hard_stop_exits,
         intrabar_hard_stop_close_confirmed_exit_count=intrabar_close_confirmed_exits,
         intrabar_hard_stop_intraday_recovery_exit_count=intrabar_recovery_exits,
+        intrabar_hard_stop_gap_through_exit_count=intrabar_gap_through_exits,
         unfilled_orders=unfilled_orders,
     )
 
@@ -1299,6 +1305,7 @@ def _metrics_row(symbol: str, result: ControlledSimulationResult) -> dict[str, A
         "intrabar_hard_stop_exit_count": result.intrabar_hard_stop_exit_count,
         "intrabar_hard_stop_close_confirmed_exit_count": result.intrabar_hard_stop_close_confirmed_exit_count,
         "intrabar_hard_stop_intraday_recovery_exit_count": result.intrabar_hard_stop_intraday_recovery_exit_count,
+        "intrabar_hard_stop_gap_through_exit_count": result.intrabar_hard_stop_gap_through_exit_count,
         "dividends_received": result.dividends_received,
         "bh_dividends_received": result.bh_dividends_received,
         "time_in_market_pct": result.time_in_market_pct,
@@ -1445,6 +1452,7 @@ def run_strategy_matrix(
                 row["recursive_next_open_intrabar_hard_stop_exit_count"] = recursive_result.intrabar_hard_stop_exit_count
                 row["recursive_next_open_intrabar_hard_stop_close_confirmed_exit_count"] = recursive_result.intrabar_hard_stop_close_confirmed_exit_count
                 row["recursive_next_open_intrabar_hard_stop_intraday_recovery_exit_count"] = recursive_result.intrabar_hard_stop_intraday_recovery_exit_count
+                row["recursive_next_open_intrabar_hard_stop_gap_through_exit_count"] = recursive_result.intrabar_hard_stop_gap_through_exit_count
                 row["recursive_next_open_fees_paid"] = recursive_result.fees_paid
                 row["recursive_next_open_slippage_paid"] = recursive_result.slippage_paid
                 row["recursive_next_open_time_in_market_pct"] = recursive_result.time_in_market_pct
@@ -1591,6 +1599,7 @@ def run_strategy_matrix(
             "recursive_next_open_intrabar_hard_stop_exit_count": sum(int(row.get("recursive_next_open_intrabar_hard_stop_exit_count") or 0) for row in per_symbol),
             "recursive_next_open_intrabar_hard_stop_close_confirmed_exit_count": sum(int(row.get("recursive_next_open_intrabar_hard_stop_close_confirmed_exit_count") or 0) for row in per_symbol),
             "recursive_next_open_intrabar_hard_stop_intraday_recovery_exit_count": sum(int(row.get("recursive_next_open_intrabar_hard_stop_intraday_recovery_exit_count") or 0) for row in per_symbol),
+            "recursive_next_open_intrabar_hard_stop_gap_through_exit_count": sum(int(row.get("recursive_next_open_intrabar_hard_stop_gap_through_exit_count") or 0) for row in per_symbol),
             "recursive_next_open_fees_paid": sum(float(row.get("recursive_next_open_fees_paid") or 0.0) for row in per_symbol),
             "recursive_next_open_slippage_paid": sum(float(row.get("recursive_next_open_slippage_paid") or 0.0) for row in per_symbol),
             "mean_recursive_next_open_time_in_market_pct": (

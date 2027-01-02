@@ -911,6 +911,7 @@ def test_intrabar_hard_stop_exits_before_unfilled_close_signal():
     assert intrabar.intrabar_hard_stop_exit_count == 1
     assert intrabar.intrabar_hard_stop_close_confirmed_exit_count == 1
     assert intrabar.intrabar_hard_stop_intraday_recovery_exit_count == 0
+    assert intrabar.intrabar_hard_stop_gap_through_exit_count == 0
     assert [order["side"] for order in intrabar.orders] == ["BUY", "SELL"]
     stop_order = intrabar.orders[-1]
     assert stop_order["intrabar"] is True
@@ -943,6 +944,8 @@ def test_intrabar_hard_stop_uses_open_when_next_bar_gaps_through_stop():
     assert stop_order["intrabar"] is True
     assert stop_order["reference_price"] == pytest.approx(98.0)
     assert stop_order["reference_price"] < stop_order["hard_stop_trigger"]
+    assert stop_order["gap_through_open"] is True
+    assert result.intrabar_hard_stop_gap_through_exit_count == 1
 
 
 def test_intrabar_hard_stop_can_fire_when_close_recovers_above_trigger():

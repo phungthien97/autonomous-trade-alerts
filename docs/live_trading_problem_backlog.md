@@ -1028,7 +1028,9 @@ grouping/causality/outage presentation without disrupting the baseline.
     entry as a resting intraday stop-market order: a bar low at or below the
     stop triggers it, a gap-through open uses the open as the reference fill,
     and otherwise the stop price is used before applying adverse slippage and
-    commissions. This is still not a full intraday-path simulation. Hourly
+    commissions. Reports count close-confirmed, intraday-recovery, and
+    gap-through-open stop exits separately. This is still not a full
+    intraday-path simulation. Hourly
     bars do not reveal exact event times, so the recorded stop timestamp is the
     bar end (an upper-bound duration) and rapid-whipsaw counts involving those
     stops are lower-bound classifications, and time-in-market for a stopped
@@ -1203,11 +1205,18 @@ grouping/causality/outage presentation without disrupting the baseline.
     churn cost but still lost several points of mean recursive return and
     remained materially negative versus own-symbol buy-and-hold. Worst
     recursive portfolio drawdown improved modestly (for example, 23.1% to
-    21.3% for the 2% stop), while mean drawdown was roughly unchanged. In this
-    sample the stops therefore behaved like costly partial insurance rather
-    than a source of positive active-trading edge. The same directional cost
-    persisted at 5 and 25 bps SELL slippage, so it is not an artifact of the
-    conservative 50 bps assumption.
+    21.3% for the 2% stop), while mean drawdown was roughly unchanged. Order-log
+    detail at the 50 bps production-cost assumption shows why the protection is
+    expensive and still incomplete: all 213 intrabar stop cycles were losses,
+    with median/average losses of about `$46/$50` on a `$2,000` sleeve; 33
+    stops filled at a bar open already through the stop; and all 20 remaining
+    large-loss cycles were themselves stop exits, with the worst about `$207`
+    after a severe gap-through open. In this sample the stops therefore behaved
+    like costly partial insurance rather than a source of positive
+    active-trading edge, and they cannot enforce the 3% large-loss boundary
+    through gaps. The same directional churn cost persisted at 5 and 25 bps
+    SELL slippage, so it is not an artifact of the conservative 50 bps
+    assumption.
   - Completing the omitted early-close half hours changed the production-cost
     results only modestly after correct split-unit reconciliation: current
     settings moved from -7.67% to -7.73%, the 3%/5% confirm-2 variant was
