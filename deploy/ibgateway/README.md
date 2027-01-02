@@ -104,6 +104,16 @@ The cron entry invokes `run_state_backup.sh`, retains the newest 30 tool-created
 
 These are same-host recovery snapshots. They help with accidental deletion, corruption, or a bad state mutation, but they do not by themselves protect against loss of the VPS or its disk. Off-host/provider backup coverage remains a separate operator decision.
 
+Restore is an incident operation, not a routine command. First extract to a review directory and inspect; do not unpack over active state:
+
+```bash
+mkdir -p /home/ubuntu/state-restore-review
+tar -xzf /home/ubuntu/autonomous-trade-backups/state-snapshots/paper-state-<UTC>.tar.gz \
+  -C /home/ubuntu/state-restore-review
+```
+
+Compare the reviewed files under `/home/ubuntu/state-restore-review/state/` with active state. Because the archive is point-in-time-per-file rather than transactional across files, do not assume every file came from exactly the same worker instant. If replacement is necessary, pause/stop the worker under the normal maintenance controls, replace only the specific reviewed files needed for recovery, preserve pre-repair copies, and inspect audit/risk/queue/open-order consistency before restarting. A whole-tree restore is usually wrong when only one file is corrupt.
+
 ## Rollback
 
 For normal application rollback, deploy a previous commit explicitly:
