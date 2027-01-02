@@ -130,6 +130,15 @@ def filter_hourly_closes(
     return out_ts, out_px
 
 
+def is_regular_hours_hourly_timestamp(ts: date | datetime) -> bool:
+    """Whether an hourly timestamp belongs to the 09:30–16:00 ET regular session."""
+    if not isinstance(ts, datetime):
+        return True
+    eastern = ts.astimezone(ET) if ts.tzinfo else ts
+    local_time = eastern.time().replace(tzinfo=None)
+    return eastern.weekday() < 5 and time(9, 30) <= local_time <= time(16, 0)
+
+
 def filter_regular_hours_hourly_closes(
     timestamps: Sequence[date | datetime],
     closes: Sequence[float],
@@ -140,11 +149,8 @@ def filter_regular_hours_hourly_closes(
     out_ts: list[datetime | date] = []
     out_px: list[float] = []
     for ts, price in zip(timestamps, closes):
-        if isinstance(ts, datetime):
-            eastern = ts.astimezone(ET) if ts.tzinfo else ts
-            local_time = eastern.time().replace(tzinfo=None)
-            if eastern.weekday() >= 5 or not time(9, 30) <= local_time <= time(16, 0):
-                continue
+        if not is_regular_hours_hourly_timestamp(ts):
+            continue
         out_ts.append(ts)
         out_px.append(float(price))
     return out_ts, out_px

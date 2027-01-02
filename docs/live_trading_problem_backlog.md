@@ -974,7 +974,9 @@ grouping/causality/outage presentation without disrupting the baseline.
     whole-share rounding. Yahoo bar-start labels are converted to inferred
     regular-session bar-end decision times in the harness; shortened-session
     inference is approximate, and the same-bar close execution assumption
-    remains a research approximation.
+    remains a research approximation. The report also includes a first-order
+    next-open sensitivity estimate: each logged order is valued at the next
+    hourly open, but state and signals are not recursively resimulated.
 
   Reproducibility artifacts:
 
@@ -1040,6 +1042,19 @@ grouping/causality/outage presentation without disrupting the baseline.
     still sacrifice raw upside: even the best wide variants have negative mean
     own-buy-and-hold edge. The main 3%/5%+confirm2 variant was positive in only
     three of five windows, so this is not regime-proof validation.
+  - First-order next-open execution sensitivity changed mean returns only
+    modestly: current settings moved from `-7.67%` to `-8.09%`; the 3%/5%
+    confirm-2 variant from `+9.22%` to `+8.91%`; and the 2% hard-stop variant
+    from `+9.15%` to `+9.33%`. Estimated next-open edge remained negative:
+    `-24.93%`, `-7.93%`, and `-7.52%`, respectively. The next-open cost was
+    not uniformly adverse because prices sometimes rebound after sell-trigger
+    bars, improving delayed sell fills. Net effects partly cancel: across the
+    five windows, adverse/favorable next-open movement was about
+    `$1,773/$1,566` for current settings, `$468/$315` for 3%/5% confirm-2,
+    and `$412/$501` for the 2% hard-stop variant. Lower-turnover variants
+    therefore also reduce gross execution-timing exposure. This is
+    timing-sensitivity evidence, not a full alternative simulation. The
+    central negative-edge conclusion is unchanged.
   - Correcting for cash dividends and split-adjusted price units had only a
     modest effect here: mean returns rose by roughly 0.05–0.13 percentage
     points for the headline variants, own-symbol buy-and-hold rose from

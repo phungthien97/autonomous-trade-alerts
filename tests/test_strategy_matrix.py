@@ -10,6 +10,7 @@ from app.research.strategy_matrix import (
     StrategyVariant,
     SymbolBars,
     _infer_hourly_bar_end_timestamps,
+    estimate_next_open_execution_cost,
     run_strategy_matrix,
     simulate_controlled_strategy,
     load_yahoo_symbol_bars,
@@ -74,6 +75,7 @@ def test_load_yahoo_symbol_bars_converts_bar_starts_to_decision_bar_ends(monkeyp
         for hour in (9, 10, 11, 12, 13, 14, 15):
             rows.append({
                 "Datetime": datetime(2027, 1, day, hour, 30, tzinfo=ET),
+                "Open": 99.5,
                 "Close": 100.0,
             })
 
@@ -88,6 +90,7 @@ def test_load_yahoo_symbol_bars_converts_bar_starts_to_decision_bar_ends(monkeyp
     assert bars.timestamps[-1].hour == 16
     assert bars.timestamps[-1].minute == 0
     assert len(bars.seed_closes) == 20
+    assert bars.opens is not None and len(bars.opens) == len(bars.closes)
 
 
 def test_corporate_action_helpers_convert_dividend_units():
@@ -107,6 +110,7 @@ def test_loader_does_not_double_adjust_split_prices_and_returns_dividend_events(
         for hour in (9, 10, 11, 12, 13, 14, 15):
             rows.append({
                 "Datetime": datetime(2027, 1, day, hour, 30, tzinfo=ET),
+                "Open": 99.5,
                 "Close": 100.0,
             })
     action_rows = [{
@@ -178,6 +182,53 @@ def test_cash_dividend_is_not_credited_to_entries_on_ex_date():
     assert result.orders and result.orders[0]["side"] == "BUY"
     assert result.dividends_received == 0
     assert result.bh_dividends_received == 0
+
+
+def test_next_open_cost_estimate_uses_order_side_signed_market_movement():
+    orders = [
+        {"bar_index": 0, "side": "BUY", "quantity": 10},
+        {"bar_index": 0, "side": "SELL", "quantity": 10},
+        {"bar_index": 1, "side": "BUY", "quantity": 5},
+    ]
+    estimate = estimate_next_open_execution_cost(
+        [100.0, 104.0],
+        [99.0, 102.0],
+        orders,
+        budget_usd=1_000,
+    )
+    # BUY loses $20 when the next open rises to 102; SELL gains $20.
+    # They cancel in net cost but are visible in adverse/favorable totals.
+    assert estimate["next_open_order_count"] == 2
+    assert estimate["next_open_missing_count"] == 1
+    assert estimate["next_open_net_market_cost"] == pytest.approx(0.0)
+    assert estimate["next_open_adverse_market_cost"] == pytest.approx(20.0)
+    assert estimate["next_open_favorable_market_offset"] == pytest.approx(20.0)
+    assert estimate["estimated_next_open_return_delta"] == pytest.approx(0.0)
+
+
+def test_matrix_reports_first_order_next_open_execution_sensitivity():
+    seed = [100.0] * 20
+    times = [ts(4, 9), ts(4, 10), ts(4, 11)]
+    bars = {
+        "AAA": SymbolBars(
+            times,
+            [101.5, 101.5, 101.5],
+            seed,
+            opens=[101.5, 102.5, 101.5],
+        )
+    }
+    report = run_strategy_matrix(
+        bars_by_symbol=bars,
+        variants=[StrategyVariant("buy", 0.01, 0.02)],
+        symbol_settings={},
+        budget_usd=2_000,
+    )
+    row = report["variants"][0]["per_symbol"][0]
+    assert row["next_open_order_count"] == 1
+    assert row["next_open_net_market_cost"] > 0
+    assert row["estimated_next_open_return"] < row["strategy_return"]
+    assert report["variants"][0]["next_open_net_market_cost"] == row["next_open_net_market_cost"]
+    assert report["variants"][0]["mean_estimated_next_open_edge"] is not None
 
 
 def test_opening_exclusion_skips_first_regular_hour_entry():

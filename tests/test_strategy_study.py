@@ -116,6 +116,7 @@ def test_variant_summary_aggregates_robustness_across_windows():
     assert row["total_large_cycle_losses"] == 3.0
     assert row["total_dividends_received"] == 0.0
     assert row["total_bh_dividends_received"] == 0.0
+    assert row["total_next_open_net_market_cost"] == 0.0
     assert row["mean_time_in_market_pct"] == 55.0
     assert row["mean_max_drawdown"] == pytest.approx(0.11)
     assert row["mean_portfolio_max_drawdown"] == pytest.approx(0.16)

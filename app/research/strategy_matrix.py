@@ -23,7 +23,7 @@ from app.data import download_daily_actions, download_hourly
 from app.fees import FeeSchedule, default_ibkr_us_stock_schedule, ibkr_us_stock_schedule
 from app.live.config import load_live_config
 from app.picker.simulator import SEED_BAR_COUNT, _buy_quantity, _commission_fees
-from app.picker.windows import filter_regular_hours_hourly_closes
+from app.picker.windows import is_regular_hours_hourly_timestamp
 
 ET = ZoneInfo("America/New_York")
 
@@ -64,6 +64,7 @@ class SymbolBars:
     dividends_by_date: Mapping[date, float] = field(default_factory=dict)
     splits_by_date: Mapping[date, float] = field(default_factory=dict)
     corporate_actions_enabled: bool = False
+    opens: list[float] | None = None
 
 
 @dataclass
@@ -189,6 +190,69 @@ def _duration_hours(start: object, end: object) -> float | None:
     if not isinstance(start, datetime) or not isinstance(end, datetime):
         return None
     return max(0.0, (end - start).total_seconds() / 3600.0)
+
+
+def estimate_next_open_execution_cost(
+    closes: Sequence[float],
+    opens: Sequence[float] | None,
+    orders: Sequence[Mapping[str, Any]],
+    *,
+    budget_usd: float,
+) -> dict[str, float | int | None]:
+    """First-order estimate of moving same-close fills to the next bar open.
+
+    This does not recursively resimulate state or signals. It values each
+    logged order at the next hourly open and reports signed market movement
+    cost: positive means adverse, negative means favorable.
+    """
+    if opens is None:
+        return {
+            "next_open_order_count": 0,
+            "next_open_missing_count": 0,
+            "next_open_net_market_cost": 0.0,
+            "next_open_adverse_market_cost": 0.0,
+            "next_open_favorable_market_offset": 0.0,
+            "estimated_next_open_return_delta": None,
+        }
+    net_cost = 0.0
+    adverse_cost = 0.0
+    favorable_offset = 0.0
+    counted = 0
+    missing = 0
+    for order in orders:
+        try:
+            index = int(order.get("bar_index"))
+            quantity = float(order.get("quantity") or 0.0)
+        except (TypeError, ValueError):
+            missing += 1
+            continue
+        if index < 0 or index + 1 >= len(closes) or index + 1 >= len(opens) or quantity <= 0:
+            missing += 1
+            continue
+        close_price = float(closes[index])
+        next_open = float(opens[index + 1])
+        if order.get("side") == "BUY":
+            signed_cost = (next_open - close_price) * quantity
+        elif order.get("side") == "SELL":
+            signed_cost = (close_price - next_open) * quantity
+        else:
+            missing += 1
+            continue
+        counted += 1
+        net_cost += signed_cost
+        if signed_cost >= 0:
+            adverse_cost += signed_cost
+        else:
+            favorable_offset += -signed_cost
+    budget = float(budget_usd)
+    return {
+        "next_open_order_count": counted,
+        "next_open_missing_count": missing,
+        "next_open_net_market_cost": net_cost,
+        "next_open_adverse_market_cost": adverse_cost,
+        "next_open_favorable_market_offset": favorable_offset,
+        "estimated_next_open_return_delta": -net_cost / budget if budget > 0 else None,
+    }
 
 
 def simulate_controlled_strategy(
@@ -528,9 +592,14 @@ def load_yahoo_symbol_bars(
     """
     fetch_start = start - timedelta(days=21)
     frame = download_hourly(symbol, start=fetch_start.isoformat(), end=(end + timedelta(days=1)).isoformat())
-    timestamps = list(frame["Datetime"])
-    closes = [float(value) for value in frame["Close"]]
-    timestamps, closes = filter_regular_hours_hourly_closes(timestamps, closes)
+    raw_rows = [
+        (ts, float(close), float(open_price))
+        for ts, close, open_price in zip(frame["Datetime"], frame["Close"], frame["Open"], strict=True)
+        if is_regular_hours_hourly_timestamp(ts)
+    ]
+    timestamps = [row[0] for row in raw_rows]
+    closes = [row[1] for row in raw_rows]
+    opens = [row[2] for row in raw_rows]
     dividends: dict[date, float] = {}
     splits: dict[date, float] = {}
     if include_corporate_actions:
@@ -551,13 +620,15 @@ def load_yahoo_symbol_bars(
     seed: list[float] = []
     eval_ts: list[datetime] = []
     eval_closes: list[float] = []
-    for ts, close in zip(timestamps, closes, strict=True):
+    eval_opens: list[float] = []
+    for ts, close, open_price in zip(timestamps, closes, opens, strict=True):
         local_day = ts.astimezone(ET).date() if isinstance(ts, datetime) and ts.tzinfo else ts.date()
         if local_day < start:
             seed.append(float(close))
         elif start <= local_day <= end:
             eval_ts.append(ts)
             eval_closes.append(float(close))
+            eval_opens.append(float(open_price))
     if len(seed) < SEED_BAR_COUNT:
         raise ValueError(f"{symbol}: insufficient seed bars ({len(seed)} < {SEED_BAR_COUNT})")
     if len(eval_closes) < 2:
@@ -569,6 +640,7 @@ def load_yahoo_symbol_bars(
         dividends_by_date=dividends,
         splits_by_date=splits,
         corporate_actions_enabled=include_corporate_actions,
+        opens=eval_opens,
     )
 
 
@@ -666,6 +738,20 @@ def run_strategy_matrix(
             )
             simulations.append((bars, result))
             row = _metrics_row(symbol, result)
+            row.update(estimate_next_open_execution_cost(
+                bars.closes,
+                bars.opens,
+                result.orders,
+                budget_usd=sleeve_budget,
+            ))
+            row["estimated_next_open_return"] = (
+                float(row["strategy_return"]) + float(row["estimated_next_open_return_delta"])
+                if row.get("estimated_next_open_return_delta") is not None else None
+            )
+            row["estimated_next_open_edge"] = (
+                float(row["estimated_next_open_return"]) - float(row["bh_return"])
+                if row.get("estimated_next_open_return") is not None else None
+            )
             if include_orders:
                 row["order_log"] = result.orders
                 row["closed_roundtrip_pnls"] = result.closed_roundtrip_pnls
@@ -707,6 +793,16 @@ def run_strategy_matrix(
                     portfolio_bh_curve = [total + value for total, value in zip(portfolio_bh_curve, aligned_bh, strict=True)]
                 portfolio_max_drawdown = _max_drawdown(portfolio_curve)
                 portfolio_bh_max_drawdown = _max_drawdown(portfolio_bh_curve)
+        estimated_nextopen_returns = [
+            float(row["estimated_next_open_return"])
+            for row in per_symbol
+            if row.get("estimated_next_open_return") is not None
+        ]
+        estimated_nextopen_edges = [
+            float(row["estimated_next_open_edge"])
+            for row in per_symbol
+            if row.get("estimated_next_open_edge") is not None
+        ]
         rows.append({
             "variant": variant.name,
             "parameters": {key: value for key, value in asdict(variant).items() if key != "name"},
@@ -724,6 +820,19 @@ def run_strategy_matrix(
             "slippage_paid": sum(float(row["slippage_paid"]) for row in per_symbol),
             "dividends_received": sum(float(row.get("dividends_received") or 0.0) for row in per_symbol),
             "bh_dividends_received": sum(float(row.get("bh_dividends_received") or 0.0) for row in per_symbol),
+            "next_open_order_count": sum(int(row.get("next_open_order_count") or 0) for row in per_symbol),
+            "next_open_missing_count": sum(int(row.get("next_open_missing_count") or 0) for row in per_symbol),
+            "next_open_net_market_cost": sum(float(row.get("next_open_net_market_cost") or 0.0) for row in per_symbol),
+            "next_open_adverse_market_cost": sum(float(row.get("next_open_adverse_market_cost") or 0.0) for row in per_symbol),
+            "next_open_favorable_market_offset": sum(float(row.get("next_open_favorable_market_offset") or 0.0) for row in per_symbol),
+            "mean_estimated_next_open_return": (
+                sum(estimated_nextopen_returns) / len(estimated_nextopen_returns)
+                if estimated_nextopen_returns else None
+            ),
+            "mean_estimated_next_open_edge": (
+                sum(estimated_nextopen_edges) / len(estimated_nextopen_edges)
+                if estimated_nextopen_edges else None
+            ),
             "zero_quantity_signals": sum(int(row["zero_quantity_signals"]) for row in per_symbol),
             "rapid_whipsaw_loss_count": sum(int(row["rapid_whipsaw_loss_count"]) for row in per_symbol),
             "large_cycle_loss_count": sum(int(row["large_cycle_loss_count"]) for row in per_symbol),
@@ -754,6 +863,10 @@ def run_strategy_matrix(
             if corporate_actions_included else "not included"
         ),
         "sizing_model": "independent equal-dollar whole-share sleeves; approximation of live fixed-target machinery",
+        "execution_model": (
+            "primary fills use the same completed-bar close plus configured slippage; "
+            "next-open metrics are first-order sensitivity estimates and do not recursively resimulate state"
+        ),
         "cost_model": {
             "description": (
                 "shared IBKR fee schedule plus configured slippage; hourly reference prices at inferred "
@@ -782,7 +895,8 @@ def flatten_matrix_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "strategy_return", "bh_return", "edge_vs_own_buyhold", "round_trips",
                 "orders", "fees_paid", "slippage_paid", "zero_quantity_signals",
                 "rapid_whipsaw_loss_count", "large_cycle_loss_count", "dividends_received",
-                "bh_dividends_received", "time_in_market_pct",
+                "bh_dividends_received", "next_open_net_market_cost",
+                "estimated_next_open_return", "estimated_next_open_edge", "time_in_market_pct",
                 "max_drawdown", "bh_max_drawdown", "mean_closed_roundtrip_pnl",
                 "strategy_final_value", "bh_final_value",
             ):
