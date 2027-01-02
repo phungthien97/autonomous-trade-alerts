@@ -11,6 +11,7 @@ from app.live.state_backup import (
     manifest_path_for,
     prune_state_backups,
 )
+import scripts.backup_paper_state as backup_script
 from scripts.backup_paper_state import main as backup_main
 
 
@@ -114,3 +115,22 @@ def test_backup_paper_state_cli_writes_archive(tmp_path) -> None:
     assert backup_main(["--state-root", str(root), "--output-dir", str(out_dir)]) == 0
     assert list(out_dir.glob("paper-state-*.tar.gz"))
     assert (out_dir / "latest-manifest.json").exists()
+
+
+def test_backup_paper_state_failure_attempts_operator_email(monkeypatch, capsys, tmp_path) -> None:
+    calls = []
+
+    def send(subject, body):
+        calls.append((subject, body))
+        return True
+
+    monkeypatch.setattr(backup_script, "send_signal_email", send)
+    missing = tmp_path / "missing-state-root"
+
+    assert backup_main(["--state-root", str(missing)]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["alert_email_sent"] is True
+    assert calls and calls[0][0] == "[PAPER] State backup failed"
+    assert "operational-state backup failed" in calls[0][1]
+    assert str(missing) in calls[0][1]

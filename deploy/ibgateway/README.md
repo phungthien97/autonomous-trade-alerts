@@ -100,7 +100,7 @@ Install or refresh the ubuntu user's daily 06:24 UTC cron entry with:
 bash /opt/autonomous-trade-alerts/deploy/ibgateway/install_state_backup_cron.sh
 ```
 
-The cron entry retains the newest 30 tool-created archives and writes cron output to `cron.log` in the backup directory. Retention deletes only files matching this tool's `paper-state-*.tar.gz` naming contract in that dedicated directory; unrelated migration/incident backups under `/home/ubuntu/autonomous-trade-backups/` are not managed.
+The cron entry invokes `run_state_backup.sh`, retains the newest 30 tool-created archives, and writes cron output to `cron.log` in the backup directory. The runner sources `paper.env` without printing it so a backup failure can send the existing operator email alert; successful backups do not send email. Retention deletes only files matching this tool's `paper-state-*.tar.gz` naming contract in that dedicated directory; unrelated migration/incident backups under `/home/ubuntu/autonomous-trade-backups/` are not managed.
 
 These are same-host recovery snapshots. They help with accidental deletion, corruption, or a bad state mutation, but they do not by themselves protect against loss of the VPS or its disk. Off-host/provider backup coverage remains a separate operator decision.
 

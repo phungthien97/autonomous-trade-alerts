@@ -29,6 +29,7 @@ from app.live.state_backup import (  # noqa: E402
     DEFAULT_RETENTION_COUNT,
     create_state_backup,
 )
+from app.notifier import send_signal_email  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -49,7 +50,25 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
         )
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))
+        error = str(exc)
+        alert_email_sent = False
+        alert_error = None
+        body = (
+            "The recurring Paper operational-state backup failed.\n\n"
+            f"State root: {args.state_root}\n"
+            f"Output directory: {args.output_dir or '(default)'}\n"
+            f"Error: {error[:1200]}\n\n"
+            "The backup tool does not intentionally modify active live state. "
+            "Inspect cron.log and latest-manifest.json in the backup directory."
+        )
+        try:
+            alert_email_sent = bool(send_signal_email("[PAPER] State backup failed", body))
+        except Exception as alert_exc:  # alert failure must not hide the backup failure
+            alert_error = str(alert_exc)
+        payload = {"ok": False, "error": error, "alert_email_sent": alert_email_sent}
+        if alert_error:
+            payload["alert_error"] = alert_error
+        print(json.dumps(payload, sort_keys=True))
         return 1
     print(json.dumps({"ok": True, "manifest": manifest}, sort_keys=True))
     return 0

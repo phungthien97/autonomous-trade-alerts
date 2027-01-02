@@ -27,7 +27,7 @@ trap 'rm -f "$TMP"' EXIT
 crontab -l 2>/dev/null | sed '/# BEGIN autonomous-trade-alerts-state-backup/,/# END autonomous-trade-alerts-state-backup/d' >"$TMP" || true
 cat >>"$TMP" <<EOF
 $BEGIN_MARKER
-24 6 * * * $VENV_PYTHON $APP_ROOT/scripts/backup_paper_state.py --state-root $STATE_ROOT --output-dir $OUT_DIR --retention-count $RETENTION_COUNT >> $LOG_FILE 2>&1
+24 6 * * * STATE_ROOT=$STATE_ROOT BACKUP_OUTPUT_DIR=$OUT_DIR RETENTION_COUNT=$RETENTION_COUNT bash $APP_ROOT/deploy/ibgateway/run_state_backup.sh >> $LOG_FILE 2>&1
 $END_MARKER
 EOF
 crontab "$TMP"

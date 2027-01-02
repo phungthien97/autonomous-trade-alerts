@@ -16,6 +16,7 @@ def test_gateway_templates_exist() -> None:
         "apply_ibc_incoming_api_hardening.sh",
         "deploy_paper.sh",
         "install_state_backup_cron.sh",
+        "run_state_backup.sh",
         "migrate_paper_layout.sh",
     ):
         assert (DEPLOY / name).is_file()
@@ -51,10 +52,21 @@ def test_state_backup_cron_installer_is_private_deduplicated_and_outside_state()
     assert "# BEGIN autonomous-trade-alerts-state-backup" in installer
     assert "# END autonomous-trade-alerts-state-backup" in installer
     assert "sed '/# BEGIN autonomous-trade-alerts-state-backup/,/# END autonomous-trade-alerts-state-backup/d'" in installer
-    assert "--output-dir $OUT_DIR" in installer
-    assert "--retention-count $RETENTION_COUNT" in installer
-    assert "--state-root $STATE_ROOT" in installer
+    assert "BACKUP_OUTPUT_DIR=$OUT_DIR" in installer
+    assert "RETENTION_COUNT=$RETENTION_COUNT" in installer
+    assert "STATE_ROOT=$STATE_ROOT" in installer
+    assert "bash $APP_ROOT/deploy/ibgateway/run_state_backup.sh" in installer
     assert "paper.env" not in installer
+
+    runner = (DEPLOY / "run_state_backup.sh").read_text(encoding="utf-8")
+    assert '/etc/autonomous-trade-alerts/paper.env' in runner
+    assert 'set -a' in runner
+    assert '. "$ENV_FILE"' in runner
+    assert "never printed" in runner
+    assert "backup_paper_state.py" in runner
+    assert '--state-root "$STATE_ROOT"' in runner
+    assert '--output-dir "$OUT_DIR"' in runner
+    assert '--retention-count "$RETENTION_COUNT"' in runner
 
 
 def test_monday_summary_has_only_the_nine_am_attempt() -> None:
