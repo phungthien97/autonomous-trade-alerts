@@ -36,7 +36,7 @@ Priority meanings:
 | 4 | P1 | In progress | Allocation first-entry vs top-up bounce logic | Live first-entry path verified; a real top-up deficit has not yet occurred for final validation. |
 | 5 | P1 | Done | Capital-plan order counting/cap semantics | Live allocation orders now share the daily counter/cap; queued-order cap bypass is tracked in item 18. |
 | 6 | P1 | Done | Remote deployment not reproducible from git | Split source/state/secrets layout deployed from clean git; exact-commit rollback tested. |
-| 7 | P1 | In progress | Strategy economics/whipsaw losses | Controlled $10k whole-share Paper baseline is active; forward validation and operator review are pending. |
+| 7 | P1 | In progress | Strategy economics/whipsaw losses | Controlled $10k whole-share Paper baseline is active; offline multi-window matrix evidence is documented; forward validation and operator review are pending. |
 | 8 | P1 | Done | Dollar targets conflict with share targets | Fixed-share 800k CAD Paper allocation completed with aligned targets; queue bypass and market-order slippage limits are tracked in items 18 and 27. |
 | 9 | P1 | Done | Mixed allocation price-source freshness | Confirmed hourly/minute oracles are separated for normal allocation sizing; queued orders bypass that guard as tracked in item 18. |
 | 10 | P2 | Done | Bounce gate before zero-quantity completion | Fixed, deployed, verified, and closed. |
@@ -945,6 +945,83 @@ grouping/causality/outage presentation without disrupting the baseline.
   - Baseline policy: analyze the current strategy and current five-position
     structure first. Do not change thresholds or picker rules merely because
     preliminary offline analysis suggests wider bands may help.
+
+  **Offline controlled-matrix refresh — 2027-01-01.**
+
+  Method and limitations:
+
+  - Research-only harness: `app/research/strategy_matrix.py`; no production
+    trading behavior was changed.
+  - Symbols: current baseline slate `SN`, `CRWD`, `FTNT`, `ACN`, `PANW`.
+  - Windows: 2025-02-03..2025-06-30, 2025H2, 2026H1, 2026Q3, and 2026Q4.
+    Reported trip/loss counts are totals across all five windows and all five
+    symbols; returns are unweighted means of the five portfolio-window returns.
+  - Capital model: independent equal-dollar whole-share sleeves, $10,000 total
+    ($2,000 per symbol), with profits parked rather than compounded. This is an
+    approximation of the live fixed-target machinery.
+  - Cost model: IBKR Fixed commissions, production-calibrated adverse BUY
+    slippage of 6.7276 bps, and a conservative 50 bps adverse SELL slippage
+    assumption. Sensitivity was also run at 5 and 25 bps SELL slippage.
+  - Data/model caveats: Yahoo regular-hours hourly raw closes only; no
+    dividends/corporate-action cash flows, queueing, opening-gap model, or
+    decision-to-fill market movement beyond the configured slippage. Yahoo
+    timestamps are bar-start labels, so opening-exclusion and exact duration
+    measurements are approximate; the core close-to-close comparisons above do
+    not depend on those optional opening exclusions.
+
+  Production-cost results:
+
+  | Variant | Mean window return | Mean own-B/H edge | Round trips | Rapid whipsaws | Large losses | Portfolio drawdown mean/worst |
+  |---|---:|---:|---:|---:|---:|---:|
+  | Current per-symbol settings | **-7.72%** | **-24.44%** | 801 | 78 | 88 | **22.0% / 30.7%** |
+  | Uniform 3% buy / 5% sell, 2 confirmations | **+9.09%** | -7.63% | 205 | 0 | 88 | 14.2% / 25.1% |
+  | Same + research-only 2% hard stop from entry | **+9.05%** | -7.66% | 241 | 10 | **59** | **12.7% / 23.3%** |
+  | Same + 2.25% hard stop | +8.81% | -7.91% | 235 | 9 | 73 | 13.1% / 23.7% |
+  | Same + 3% breakeven stop | +8.67% | -8.04% | 212 | 0 | 86 | 14.2% / 24.7% |
+  | Uniform 3% buy / 4% sell, 2 confirmations | +9.13% | -7.58% | 245 | 1 | 87 | 12.0% / 23.4% |
+  | Own-symbol buy-and-hold | +16.71% | — | — | — | — | 17.3% / 28.5% |
+
+  Cost sensitivity for the two main wide-band variants:
+
+  | SELL slippage | 3%/5%+confirm2 mean return / large losses | +2% hard stop mean return / large losses |
+  |---:|---:|---:|
+  | 5 bps | +12.51% / 82 | +12.87% / **42** |
+  | 25 bps | +10.84% / 86 | +11.07% / **49** |
+  | 50 bps | +9.09% / 88 | +9.05% / **59** |
+
+  Interpretation:
+
+  - The current mixed/tight production settings are dominated in this sample:
+    much lower return than both buy-and-hold and wide-band variants, higher
+    portfolio drawdown than buy-and-hold, roughly four times the round trips of
+    the wide-band variant, and repeated rapid whipsaws.
+  - Wider bands robustly reduce turnover and rapid whipsaws and improve
+    absolute research returns, confirming the earlier directional evidence.
+    They also reduce portfolio drawdown versus own-symbol buy-and-hold, but
+    still sacrifice raw upside: even the best wide variants have negative mean
+    own-buy-and-hold edge. The main 3%/5%+confirm2 variant was positive in only
+    three of five windows, so this is not regime-proof validation.
+  - The research-only 2% hard stop from entry is the most promising loss-control
+    mechanism tested. Across the production-cost assumption it reduced large
+    losses from 88 to 59 and portfolio drawdown from 14.2%/25.1% to 12.7%/23.3%
+    without materially reducing mean return. The cost is a small number of
+    rapid controlled losses (10 across all windows). A 2.25% stop is an
+    intermediate tradeoff. This is **not** live behavior and would require a
+    carefully reviewed design, implementation, and operator approval after the
+    controlled baseline.
+  - Breakeven-stop and tighter trailing-exit variants did not provide a free
+    improvement: breakeven stops changed large-loss counts little, while tight
+    trailing exits reduced some large losses only at the cost of materially
+    higher turnover/whipsaws and lower returns.
+  - No tested parameter family satisfies the strict Stage-1 loss constraints
+    or proves positive active-trading edge. In particular, hourly close-only
+    exits cannot reliably bound losses through opening gaps or fast intraday
+    moves. Any future hard-stop design must therefore consider broker-native
+    or more timely intraday exit mechanisms rather than merely adding another
+    hourly close condition.
+  - Per the agreed baseline policy, these results do **not** authorize changing
+    production thresholds during the active controlled baseline. They are
+    evidence for the post-baseline operator review.
 
   **Measured baseline plan.**
 
