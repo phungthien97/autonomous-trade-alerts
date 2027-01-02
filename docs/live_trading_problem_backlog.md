@@ -64,8 +64,9 @@ Priority meanings:
 | 32 | P0 | Done | Manual order pause invisible to Gateway health | Manual maintenance now writes/restores worker pause coordination correctly; production smoke verified. |
 | 33 | P0 | Done | Unverified cancellation reported as cancelled | Cancel uses original order object, preserves truthful submitted state, and keeps broker-reported unfilled quantity. |
 | 34 | P0 | Done | Manual/capital loops missed mid-execution disable | Manual/capital order submissions now re-read the atomic trading gate immediately before each order. |
-| 35 | P2 | Open | Manual-order state persistence uses full-object writes | Deferred design item; order-disable bypass is closed, but concurrent non-order operator edits can still be lost. |
-| 36 | P3 | Open | Gateway-health restart not serialized with manual maintenance | Design question; do not block Gateway recovery blindly without an explicit outage/recovery policy. |
+| 35 | P2 | Done | Manual-order state persistence uses merge-based writes | Manual/capital state publication now uses lock-serialized three-way merges, conflict audit evidence, and immediately durable order counters. |
+| 36 | P3 | Done | Gateway-health restart serialized with manual maintenance | Recovery confirms zombie probes, defers behind live order maintenance, and uses an explicit bounded breakglass rather than blindly blocking or racing. |
+| 37 | P2 | Done | Deployment validation probed Gateway startup too early | Deployment validation now waits for port 4002 during an already-started Gateway recovery instead of immediately failing and pausing the worker. |
 
 Keep this table synchronized whenever a numbered item changes state.
 
@@ -2764,20 +2765,62 @@ are numbered here so future audits do not lose them.
     regression suite plus service/worker health, not a claim that a real
     concurrent manual order has already occurred.
 
-- [ ] **36. P3 — Gateway-health automatic restart is not serialized with manual maintenance**
+- [x] **36. P3 — Gateway-health automatic restart is not serialized with manual maintenance — CLOSED**
 
-  **Finding.** `gateway-health.sh` honors the worker pause file when deciding
-  whether to restart the worker, but it does not acquire the shared
-  maintenance lock before restarting an unhealthy Gateway. In principle it can
-  restart Gateway while a manual order action is using a broker connection.
+  **Finding.** `gateway-health.sh` honored the worker pause file when deciding
+  whether to restart the worker, but it did not acquire the shared
+  maintenance lock before restarting an unhealthy Gateway. In principle it
+  could restart Gateway while a manual order action was using a broker
+  connection.
 
-  **Design caveat.** This is not automatically wrong: the health path only
-  restarts when its API probe indicates Gateway is already unhealthy, and
-  delaying recovery behind a long maintenance lock could prolong a real
-  outage. A correct design must distinguish a truly dead Gateway from a false
-  or transient probe failure and decide whether health recovery should wait
-  briefly for order-capable maintenance to finish. Do not “fix” this by
-  blindly blocking Gateway recovery without an explicit operational design.
+  **Design resolution.** Automatic recovery should neither blindly ignore
+  order-capable maintenance nor block forever behind it. Commit `b47ac80`
+  (`Serialize Gateway recovery with manual maintenance`) implements the
+  bounded policy:
+
+  - A port-up API failure is confirmed with a second probe before it is
+    treated as restart-worthy, reducing the chance that a transient busy
+    probe kills a useful Gateway/manual broker session.
+  - Before restarting, health attempts a nonblocking acquisition of the same
+    deployment maintenance lock used by dashboard manual order actions,
+    deployment, baseline reset, and IBC hardening.
+  - If the lock is free, health holds it through restart and reverification,
+    so manual order maintenance cannot begin halfway through Gateway
+    recovery.
+  - If the lock is held, restart is deferred and the health log/operator
+    email explicitly report `restart_skipped_maintenance=1`. A live lock
+    holder means an actual process is still in maintenance because POSIX
+    locks release on process death.
+  - If maintenance remains locked beyond the bounded 30-minute grace, health
+    treats it as potentially wedged and proceeds as an explicit breakglass,
+    reported as `restart_forced_after_maintenance_grace=1`. This preserves
+    eventual unattended recovery without immediately disrupting a normal
+    broker-order sequence.
+
+  **Validation and production evidence.**
+
+  - Local full suite: `707 passed in 22.25s`.
+  - POSIX shell/flock semantics were verified on the VPS: a lock acquired
+    through the same `exec 9<>file; flock -n 9` pattern blocks a Python
+    `fcntl` lock attempt while the shell is alive and releases afterward.
+  - A non-production harness copied the candidate script on the VPS, replaced
+    service/API/sleep commands with fakes, and held the real maintenance
+    lock. First run produced `restart_skipped_maintenance=1` and did not
+    request `restart ibgateway.service`; with zero grace it produced
+    `restart_forced_after_maintenance_grace=1` and did request the fake
+    restart. This exercised the new branch without touching production
+    Gateway, worker, or orders.
+  - Deployment commit `b47ac800951f08e2319b800b2af4250b3d59bf42`; VPS suite:
+    `707 passed in 19.82s`; checkout clean at the exact commit.
+  - A real post-deployment healthy-path manual run exited 0 and logged
+    `status=OK port4002=1 api_ok=1 ... restart_skipped_maintenance=0
+    restart_forced_after_maintenance_grace=0` at `2027-01-01 19:16:19 EST`.
+    Gateway, worker timer, dashboard, Xvfb, and health timer were active;
+    no worker pause file existed.
+  - No natural overlap of an unhealthy Gateway and manual order maintenance
+    has occurred in production. The close evidence is therefore the isolated
+    branch harness plus healthy production operation, not a claim that the
+    breakglass has been naturally exercised.
 
 - [x] **37. P2 — Deployment validation treated recoverable Gateway startup as immediate failure — CLOSED**
 
@@ -2833,10 +2876,9 @@ are numbered here so future audits do not lose them.
 ## Suggested first implementation order
 
 The original repair order has been completed through item 30. The fresh
-2027-01-01 independent audit added items 31-36; items 31-35 are closed and
-deployed, item 36 is a Gateway-recovery design question rather than a
-confirmed defect, and the deployment-validation follow-up item 37 is closed.
-The practical order is now:
+2027-01-01 independent audit added items 31-36, and the deployment incident
+added item 37; all of items 31-37 are now closed and deployed. There are no
+remaining open coding items from that audit. The practical order is now:
 
 1. Verify the deployed conservative queued-order expiry behavior (item 18) at
    the next regular-session open; treat any queue-originated fill as an
