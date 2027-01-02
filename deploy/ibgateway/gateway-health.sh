@@ -18,6 +18,9 @@ RESTART_COOLDOWN_SECS=21600  # 6 hours after successful restart
 RESTART_RETRY_SECS=1800      # 30 minutes after a failed restart attempt
 RESTART_RESULT=/home/ubuntu/ibc/logs/gateway-health.last-restart-ok
 WORKER_PAUSE_FILE=${WORKER_PAUSE_FILE:-/var/lib/autonomous-trade-alerts/paper/live-worker.pause}
+MAINTENANCE_LOCK=${MAINTENANCE_LOCK:-/var/lib/autonomous-trade-alerts/paper/.maintenance.lock}
+MAINTENANCE_DEFER_STAMP=/home/ubuntu/ibc/logs/gateway-health.maintenance-defer
+MAINTENANCE_DEFER_GRACE_SECS=${MAINTENANCE_DEFER_GRACE_SECS:-1800}
 STAMP=$(TZ=America/Toronto date +"%Y-%m-%d %I:%M:%S %p %Z")
 mkdir -p "$(dirname "$LOG")"
 
@@ -81,36 +84,86 @@ else
   can_restart=1
 fi
 
+# A zombie probe can be transient while Gateway or a manual broker action is
+# busy. Confirm port-up API failure once before treating it as restart-worthy.
+if [ "$api_ok" -eq 0 ] && [ "$unit_ok" -eq 1 ] && [ "$port_ok" -eq 1 ] && [ -x "$VENV/bin/python" ]; then
+  sleep 5
+  if probe_api 68 10; then
+    api_ok=1
+    echo "$STAMP transient API probe failure cleared on confirmation probe" | tee -a "$LOG"
+  fi
+fi
+
 # Unhealthy: unit up but API dead — zombie OR port-down after failed token AutoRestart.
 # Full systemd restart uses saved paper username/password (not the nightly token).
+# Do not restart underneath live order-capable maintenance. If maintenance is
+# genuinely wedged, the bounded grace is a deliberate breakglass rather than an
+# immediate disruption of a broker-order sequence.
 restarted=0
 restart_skipped_cooldown=0
+restart_skipped_maintenance=0
+restart_forced_after_maintenance_grace=0
 if [ "$api_ok" -eq 0 ] && [ "$unit_ok" -eq 1 ]; then
   if [ "$can_restart" -eq 1 ]; then
-    reason="port_down"
-    if [ "$port_ok" -eq 1 ]; then
-      reason="zombie_gateway"
+    restart_allowed=0
+    mkdir -p "$(dirname "$MAINTENANCE_LOCK")"
+    touch "$MAINTENANCE_LOCK"
+    exec 9<>"$MAINTENANCE_LOCK"
+    if flock -n 9; then
+      restart_allowed=1
+      rm -f "$MAINTENANCE_DEFER_STAMP"
+    else
+      now=$(date +%s)
+      first=$(cat "$MAINTENANCE_DEFER_STAMP" 2>/dev/null || echo "")
+      case "$first" in
+        ''|*[!0-9]*)
+          first="$now"
+          echo "$first" >"$MAINTENANCE_DEFER_STAMP"
+          ;;
+      esac
+      elapsed=$((now - first))
+      if [ "$elapsed" -lt 0 ]; then
+        first="$now"
+        elapsed=0
+        echo "$first" >"$MAINTENANCE_DEFER_STAMP"
+      fi
+      if [ "$elapsed" -lt "$MAINTENANCE_DEFER_GRACE_SECS" ]; then
+        restart_skipped_maintenance=1
+        echo "$STAMP unhealthy but restart deferred; order-capable maintenance holds the maintenance lock (${elapsed}s elapsed)" | tee -a "$LOG"
+      else
+        restart_allowed=1
+        restart_forced_after_maintenance_grace=1
+        rm -f "$MAINTENANCE_DEFER_STAMP"
+        echo "$STAMP unhealthy; restarting despite maintenance lock after ${elapsed}s deferred grace" | tee -a "$LOG"
+      fi
     fi
-    echo "$STAMP $reason detected; restarting ibgateway (password-path login)" | tee -a "$LOG"
-    systemctl stop live-worker.timer || true
-    systemctl restart ibgateway.service || true
-    date +%s >"$RESTART_STAMP"
-    echo 0 >"$RESTART_RESULT"
-    restarted=1
-    sleep 50
-    port_ok=0
-    api_ok=0
-    java_ok=0
-    pgrep -c java >/dev/null && java_ok=1
-    ss -ltn | grep -q ':4002' && port_ok=1
-    if [ "$port_ok" -eq 1 ] && [ -x "$VENV/bin/python" ]; then
-      if probe_api 67 15; then
-        api_ok=1
-        echo 1 >"$RESTART_RESULT"
-        if [ ! -f "$WORKER_PAUSE_FILE" ]; then
-          systemctl start live-worker.timer || true
-        else
-          echo "$STAMP worker pause file present; not starting live-worker.timer after gateway restart" | tee -a "$LOG"
+
+    if [ "$restart_allowed" -eq 1 ]; then
+      reason="port_down"
+      if [ "$port_ok" -eq 1 ]; then
+        reason="zombie_gateway"
+      fi
+      echo "$STAMP $reason detected; restarting ibgateway (password-path login)" | tee -a "$LOG"
+      systemctl stop live-worker.timer || true
+      systemctl restart ibgateway.service || true
+      date +%s >"$RESTART_STAMP"
+      echo 0 >"$RESTART_RESULT"
+      restarted=1
+      sleep 50
+      port_ok=0
+      api_ok=0
+      java_ok=0
+      pgrep -c java >/dev/null && java_ok=1
+      ss -ltn | grep -q ':4002' && port_ok=1
+      if [ "$port_ok" -eq 1 ] && [ -x "$VENV/bin/python" ]; then
+        if probe_api 67 15; then
+          api_ok=1
+          echo 1 >"$RESTART_RESULT"
+          if [ ! -f "$WORKER_PAUSE_FILE" ]; then
+            systemctl start live-worker.timer || true
+          else
+            echo "$STAMP worker pause file present; not starting live-worker.timer after gateway restart" | tee -a "$LOG"
+          fi
         fi
       fi
     fi
@@ -161,7 +214,7 @@ elif ! systemctl is-active --quiet live-worker.timer 2>/dev/null; then
   fi
 fi
 
-line="$STAMP status=$status port4002=$port_ok api_ok=$api_ok java=$java_ok ibgateway_unit=$unit_ok restarted=$restarted restart_skipped_cooldown=$restart_skipped_cooldown twofa_suspect=$twofa_hit bad_login=$bad_login"
+line="$STAMP status=$status port4002=$port_ok api_ok=$api_ok java=$java_ok ibgateway_unit=$unit_ok restarted=$restarted restart_skipped_cooldown=$restart_skipped_cooldown restart_skipped_maintenance=$restart_skipped_maintenance restart_forced_after_maintenance_grace=$restart_forced_after_maintenance_grace twofa_suspect=$twofa_hit bad_login=$bad_login"
 echo "$line" | tee -a "$LOG"
 
 cd "$APP"
@@ -175,6 +228,8 @@ if [ -n "${GMAIL_USER:-}" ] && [ -n "${GMAIL_APP_PASSWORD:-}" ] && [ -n "${ALERT
   export TWOFA_HIT="$twofa_hit"
   export BAD_LOGIN="$bad_login"
   export RESTARTED="$restarted"
+  export RESTART_SKIPPED_MAINTENANCE="$restart_skipped_maintenance"
+  export RESTART_FORCED_MAINTENANCE_GRACE="$restart_forced_after_maintenance_grace"
   "$VENV/bin/python" - <<'PY'
 import os
 from app.notifier import notify_live_event, notify_weekly_2fa_required, send_signal_email
@@ -184,6 +239,8 @@ line = os.environ["HEALTH_LINE"]
 twofa = os.environ.get("TWOFA_HIT") == "1"
 bad_login = os.environ.get("BAD_LOGIN") == "1"
 restarted = os.environ.get("RESTARTED") == "1"
+maintenance_deferred = os.environ.get("RESTART_SKIPPED_MAINTENANCE") == "1"
+forced_after_maintenance_grace = os.environ.get("RESTART_FORCED_MAINTENANCE_GRACE") == "1"
 
 if status == "OK" and restarted:
     print(
@@ -218,6 +275,14 @@ elif status != "OK":
     body = line + "\n\nGateway API unhealthy.\n"
     if restarted:
         body += "Attempted automatic ibgateway restart (password-path login).\n"
+    if maintenance_deferred:
+        body += (
+            "Automatic restart is temporarily deferred because order-capable maintenance "
+            "holds the deployment maintenance lock. It will retry after maintenance finishes; "
+            "a bounded breakglass applies if maintenance appears wedged.\n"
+        )
+    if forced_after_maintenance_grace:
+        body += "Maintenance-lock deferral exceeded its bounded grace, so recovery proceeded as a breakglass.\n"
     body += "If still down: systemctl restart ibgateway.service\n"
     print("email_sent" if notify_live_event("disconnect", body) else "email_skipped")
 elif status == "OK" and not twofa and not bad_login:

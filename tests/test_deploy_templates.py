@@ -184,6 +184,22 @@ def test_scoped_polkit_service_control_is_exact() -> None:
     assert "live-worker.service" not in rule
 
 
+def test_gateway_health_serializes_restart_with_manual_maintenance() -> None:
+    health = (DEPLOY / "gateway-health.sh").read_text(encoding="utf-8")
+    assert 'MAINTENANCE_LOCK=${MAINTENANCE_LOCK:-/var/lib/autonomous-trade-alerts/paper/.maintenance.lock}' in health
+    assert "MAINTENANCE_DEFER_GRACE_SECS=${MAINTENANCE_DEFER_GRACE_SECS:-1800}" in health
+    assert "probe_api 68 10" in health
+    assert 'exec 9<>"$MAINTENANCE_LOCK"' in health
+    assert "flock -n 9" in health
+    assert "restart_skipped_maintenance=1" in health
+    assert "restart_forced_after_maintenance_grace=1" in health
+    assert "order-capable maintenance holds the maintenance lock" in health
+    assert "restarting despite maintenance lock" in health
+    assert "restart_skipped_maintenance=$restart_skipped_maintenance" in health
+    assert "restart_forced_after_maintenance_grace=$restart_forced_after_maintenance_grace" in health
+    assert "bounded breakglass" in health
+
+
 def test_polkit_controllable_services_run_as_ubuntu() -> None:
     for name in (
         "ibgateway.service",
