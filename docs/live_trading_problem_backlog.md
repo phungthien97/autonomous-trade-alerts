@@ -2699,31 +2699,70 @@ are numbered here so future audits do not lose them.
   submitted orders visible in audit. Regression coverage proves a reduce that
   becomes disabled after its first fill does not submit the second order.
 
-- [ ] **35. P2 — Manual-order state persistence still uses full-object writes**
+- [x] **35. P2 — Manual-order state persistence still uses full-object writes — CLOSED**
 
-  **Finding.** Several manual/capital control paths still persist accumulated
+  **Finding.** Several manual/capital control paths persisted accumulated
   `state.json` objects through `_write_state()` rather than patch-based
-  transactions or a three-way merge. The critical trading-disable bypass is
-  now closed in item 34, and the maintenance lock plus worker drain prevents
-  concurrent worker/manual order execution. Remaining exposure is narrower:
-  overlapping dashboard/control edits during a long manual action can lose
-  non-order state edits such as allocation-target approval metadata. Most such
-  losses fail closed rather than creating order permission, and this system is
-  currently operated as a single-operator deployment.
+  transactions or a three-way merge. The critical trading-disable bypass was
+  already closed in item 34, and the maintenance lock plus worker drain
+  prevents concurrent worker/manual order execution. Remaining exposure was
+  narrower: overlapping dashboard/control edits during a long manual action
+  could lose non-order state edits such as allocation-target approval
+  metadata, and manual order counters were not necessarily durable until the
+  action finished.
 
-  **Defer rationale.** Correctly fixing this requires separating worker-owned
-  runtime fields from operator-owned control fields in manual-action state or
-  implementing a second three-way merge with an explicit base snapshot. That
-  is broader than the emergency order-gate fix and should not be conflated
-  with it. Before implementation, write concurrent mutation tests around
-  allocation approval, order counters, target-set updates, and final manual
-  synchronization.
+  **Resolution.** Commits `fef6f59` (`Merge manual-order state writes with
+  concurrent controls`) and `09eb7c0` (`Serialize first-entry repair state
+  writes`) are deployed as part of production commit
+  `07aa8af647e9303c2cd92ecaddd2b4c177839a6e`.
 
-  **Acceptance criteria.** Concurrent non-order operator edits either survive
-  manual maintenance or produce explicit conflict audit evidence; order
-  counters remain immediately durable if the process crashes mid-action; no
-  stale full-object write can silently overwrite a newer operator control
-  field.
+  - Manual rebalance/reduce paths now create a `MergedStateWriter` from an
+    explicit base snapshot before order execution.
+  - Every manual state publication serializes on the account control-plane
+    lock, re-reads current disk state, performs a recursive three-way merge,
+    and writes only the merged result. Independent operator edits survive;
+    same-leaf conflicts have explicit operator/worker precedence and are
+    audited as `control_plane_write_conflict` rather than silently dropped.
+  - The merged result is folded back into the long-lived in-memory state and
+    becomes the next checkpoint, so repeated publications during a long manual
+    action do not reintroduce already-resolved stale fields.
+  - Worker final-state publication uses the same three-way merge and writes
+    worker-side `control_plane_write_conflict` audit evidence when true leaf
+    conflicts occur.
+  - Counted manual order statuses publish the order counter immediately after
+    each broker result rather than waiting for final manual synchronization.
+    Regression coverage proves the counter is already present on disk at that
+    point, so a later process crash does not erase the fact that an order
+    reached the wire.
+  - The allocation first-entry repair path now uses the same lock/merge
+    protocol instead of a standalone full-object write. The merge helper also
+    correctly treats keys deleted by the worker as deletions rather than
+    resurrecting stale keys such as `allocation_target_error`.
+  - Manual budget mirroring uses a transactional state patch, and direct
+    full-object manual-order state writes were removed from the active
+    rebalance/reduce paths.
+
+  **Validation and production evidence.**
+
+  - Local targeted concurrency/first-entry/deployment tests passed, including
+    concurrent worker/operator mutation, deletion semantics, true-conflict
+    audit evidence, repeated manual publication, immediate order-counter
+    durability, and serialized first-entry repair.
+  - VPS deployment suite at `07aa8af`: `704 passed in 19.77s`.
+  - VPS checkout was clean at exact commit
+    `07aa8af647e9303c2cd92ecaddd2b4c177839a6e`; the deployment marker advanced
+    to that commit.
+  - Gateway and worker/dashboard/picker/Gateway-health timers were active;
+    the worker pause file was absent; the Streamlit dashboard process was
+    active. No positions or orders were changed by deployment.
+  - The first post-deployment worker activation reached the IBKR path but
+    exited with `no_prices` during the overnight/weekend data-unavailable
+    window. This is the already-classified expected non-RTH behavior, not a
+    manual-state regression; no order was submitted.
+  - No natural production manual rebalance/reduce has occurred since this
+    deployment. Production behavioral evidence is therefore the deployed
+    regression suite plus service/worker health, not a claim that a real
+    concurrent manual order has already occurred.
 
 - [ ] **36. P3 — Gateway-health automatic restart is not serialized with manual maintenance**
 
@@ -2739,6 +2778,40 @@ are numbered here so future audits do not lose them.
   or transient probe failure and decide whether health recovery should wait
   briefly for order-capable maintenance to finish. Do not “fix” this by
   blindly blocking Gateway recovery without an explicit operational design.
+
+- [x] **37. P2 — Deployment validation treated recoverable Gateway startup as immediate failure — CLOSED**
+
+  **Finding.** During the item-35 deployment, Gateway health was already
+  restarting Gateway after the hourly IBKR interruption. The pre-fix
+  deployment validator checked port 4002 only once. Because the restarted
+  Gateway had not finished opening its API port, validation failed even
+  though this was a recoverable startup window. The failure path then kept
+  the worker timer paused until operator intervention.
+
+  **Resolution.** Commit `f20a961` (`Wait for Gateway startup during
+  deployment validation`) is deployed as part of production commit
+  `07aa8af647e9303c2cd92ecaddd2b4c177839a6e`. Validation now waits up to
+  three minutes for port 4002, with regression coverage preventing a return
+  to a single immediate probe. Existing deployment serialization still
+  drains the Gateway-health service before application mutation and stops the
+  health timer during deployment, so this wait only tolerates an already
+  in-progress restart; it does not allow health recovery to race the
+  deployment. The paper-credential helper was also hardened in `07aa8af` to
+  reject control-character credentials and write `config.ini` atomically
+  with restrictive permissions after the incident revealed that operational
+  weakness.
+
+  **Production evidence.** Gateway health automatically restarted Gateway at
+  `2027-01-02T00:00:08Z`; the health log immediately returned to
+  `status=OK port4002=1 api_ok=1`, the launcher recorded
+  `authenticated=true`, and the worker timer was re-enabled. The follow-on
+  deployment to `07aa8af` completed successfully with `704 passed in
+  19.77s`, a clean exact-commit checkout, active timers/Gateway/dashboard,
+  and no worker pause file. The wait loop was not naturally re-exercised in
+  that follow-on deployment because Gateway had already recovered before
+  validation; its presence is covered by deployment-template regression
+  tests rather than overstated as a production restart drill.
+
 
 ---
 
@@ -2760,9 +2833,9 @@ are numbered here so future audits do not lose them.
 ## Suggested first implementation order
 
 The original repair order has been completed through item 30. The fresh
-2027-01-01 independent audit added items 31-36; items 31-34 are already closed
-and deployed, item 35 is a deferred manual-state persistence design item, and
-item 36 is a Gateway-recovery design question rather than a confirmed defect.
+2027-01-01 independent audit added items 31-36; items 31-35 are closed and
+deployed, item 36 is a Gateway-recovery design question rather than a
+confirmed defect, and the deployment-validation follow-up item 37 is closed.
 The practical order is now:
 
 1. Verify the deployed conservative queued-order expiry behavior (item 18) at

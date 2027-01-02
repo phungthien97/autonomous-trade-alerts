@@ -86,6 +86,17 @@ def test_deployment_stops_controlled_units_fail_closed_and_drains_gateway_health
     assert "|| true" not in stop_services
 
 
+def test_deployment_validation_waits_for_gateway_port_startup() -> None:
+    deploy = (DEPLOY / "deploy_paper.sh").read_text(encoding="utf-8")
+    validation = deploy.split('systemctl is-active --quiet gateway-health.timer || fail "gateway-health.timer is not active"', 1)[1]
+    validation = validation.split('dashboard_ok=0', 1)[0]
+    assert "gateway_port_ok=0" in validation
+    assert "for _ in $(seq 1 36); do" in validation
+    assert 'log "waiting for Gateway API port 4002"' in validation
+    assert "sleep 5" in validation
+    assert 'fail "Gateway API port 4002 is not listening"' in validation
+
+
 def test_deployment_enforces_the_sudo_reduction_boundary() -> None:
     deploy = (DEPLOY / "deploy_paper.sh").read_text(encoding="utf-8")
     assert "SUDO_REDUCTION_BOUNDARY=feec71bb20bb15b20877bfeb431259bc2c6d7d27" in deploy

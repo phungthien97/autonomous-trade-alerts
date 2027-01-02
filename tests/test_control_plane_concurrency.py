@@ -8,7 +8,7 @@ from app.atomic import FileLock
 from app.audit.log import AuditLog
 from app.broker import InMemoryBroker
 from app.live.config import LiveConfig, SymbolParams, load_live_config, save_live_config, update_live_config
-from app.live.control import _publish_state, disable_trading, set_daily_order_cap, set_trading_budget_usd
+from app.live.control import _publish_state, _record_counted_control_order, disable_trading, set_daily_order_cap, set_trading_budget_usd
 from app.live.modes import TradingMode
 from app.live.state_merge import MergedStateWriter, merge_state_three_way
 from app.live_worker import run_live_once
@@ -206,6 +206,31 @@ def test_merged_state_writer_uses_worker_base_for_preexisting_operator_edits(tmp
     disk = json.loads(paths.state_path.read_text(encoding="utf-8"))
     assert disk["orders_today"] == 1
     assert disk["allocation_target_set"]["drift_status"] == "approved_over_budget"
+
+
+def test_counted_manual_order_is_durable_before_action_completion(tmp_path):
+    paths = _paths(tmp_path)
+    memory = {"assets": {}}
+    writer = MergedStateWriter(paths, memory)
+    now = datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc)
+
+    count = _record_counted_control_order(
+        paths,
+        memory,
+        symbol="AAA",
+        status="filled",
+        order_cap=10,
+        now=now,
+        state_writer=writer,
+        actor="user",
+        cause="test_manual_order",
+    )
+
+    assert count == 1
+    disk = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert disk["orders_today"] == 1
+    assert disk["orders_today_by_symbol"] == {"AAA": 1}
+    assert disk["orders_day"] == "2026-09-23"
 
 
 def test_config_risk_divergence_fails_closed_and_is_audited(tmp_path):
