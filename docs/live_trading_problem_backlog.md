@@ -3789,6 +3789,29 @@ are numbered here so future audits do not lose them.
     metadata was absent because no current-session hourly decision prices
     exist outside the session, as expected.
 
+  **Completeness amendment — 2027-01-02.** A pre-open audit found one bypass
+  in the original atomicity wiring: the validator was called only with
+  symbols that returned a price. If the broker returned a fresh partial
+  snapshot for AAA while requested symbol BBB had no current-session confirmed
+  bar at all, BBB was absent from the validator input and the partial snapshot
+  could still drive ordinary decisions for AAA. That contradicted the stated
+  atomic fresh/unproven policy. Commit
+  `c7470945a1e33b33fc2b7afec3be3ed4a3f8a3d4` now validates the requested
+  decision-symbol universe, so a missing symbol is explicitly unproven and
+  rejects the whole hourly snapshot before ordinary trailing use. Completed
+  history remains diagnostic input, and early-session warmup/allocation-only
+  behavior is unchanged. Regression coverage proves the partial snapshot is
+  rejected with `missing_or_invalid_bar_end` on the absent symbol while the
+  present symbol remains marked fresh. Local full suite: `820 passed`; VPS
+  deployment suite: `820 passed`. Post-deploy production evidence at the same
+  commit showed a clean exact checkout, dashboard HTTP 200, Gateway/dashboard/
+  worker/Gateway-health units active, both tmux evidence sessions present,
+  date-guarded cron entries present, positions unchanged (`CRWD=7`, `FTNT=9`,
+  other controlled symbols zero), queue empty, `orders_today=2`, no worker
+  pause file, and the weekend worker path still `ok=true` /
+  `skipped=expected_non_rth_data_unavailable` with no freshness metadata, as
+  expected outside the session.
+
   **Production acceptance evidence still required.** The first post-deploy
   regular-session cycles must be inspected before this item is marked Done.
   In particular, verify that normal delayed Paper bars are accepted at the
