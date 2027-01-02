@@ -452,6 +452,7 @@ def build_baseline_status_report(
         "valuation_measurement_methodology": {
             "raw_rows": "append_only_not_rewritten",
             "current_snapshot_method": "end-of-cycle timestamp; confirmed minute-oracle marks preferred with hourly/saved-mark fallback",
+            "benchmark_endpoint_method": "when exact independent Yahoo raw closes are complete, the benchmark comparison revalues audit-reconstructed positions at session close and uses worker snapshots only as fallback/path evidence",
             "pre_97bb73a_rows": "may be backdated to worker-cycle start and may use hourly decision-price marks",
             "delay_limitation": "Paper minute-oracle marks can still be delayed; they are validated measurement marks, not exact real-time closing prices",
         },

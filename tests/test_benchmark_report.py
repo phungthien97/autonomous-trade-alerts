@@ -18,6 +18,8 @@ def test_adjusted_close_rows_prefers_adjusted_close():
     rows = adjusted_close_rows(frame)
     assert rows[0]["adj_close"] == 99.0
     assert rows[1]["adj_close"] == 102.0
+    assert rows[0]["close"] == 100.0
+    assert rows[1]["close"] == 101.0
 
 
 def test_adjusted_close_rows_scales_open_by_distribution_adjustment():
@@ -290,3 +292,144 @@ def test_non_rth_snapshots_do_not_move_benchmark_end_to_holiday():
     assert report["fx"]["end_as_of_date"] == "2026-12-31"
     assert report["valuation_snapshot_selection"]["excluded_non_regular_session_row_count"] == 1
     assert report["comparison_preliminary"] is False
+
+
+def _fill_event(ts, side, qty, price, commission=1.0, symbol="AAA"):
+    return {
+        "ts": ts,
+        "event_type": "fill",
+        "payload": {
+            "symbol": symbol,
+            "side": side,
+            "filled_qty": qty,
+            "avg_price": price,
+            "commission": commission,
+        },
+    }
+
+
+def test_independent_session_close_revaluation_replaces_stale_worker_endpoint():
+    metadata = {
+        "start_at_utc": "2027-01-04T14:00:00+00:00",
+        "initial_capital_usd": 10_000,
+    }
+    values = [
+        {"at_utc": "2027-01-04T21:00:00+00:00", "baseline_value_usd": 10_000, "usd_cad_rate": 1.4},
+        {"at_utc": "2027-01-08T20:58:00+00:00", "baseline_value_usd": 10_000, "usd_cad_rate": 1.4},
+    ]
+    events = [_fill_event("2027-01-05T15:00:00+00:00", "BUY", 10, 100.0)]
+    zsp = [
+        {"date": pd.Timestamp("2027-01-04").date(), "adj_close": 100.0},
+        {"date": pd.Timestamp("2027-01-08").date(), "adj_close": 100.0},
+    ]
+    fx = [
+        {"date": pd.Timestamp("2027-01-04").date(), "adj_close": 1.4},
+        {"date": pd.Timestamp("2027-01-08").date(), "adj_close": 1.4},
+    ]
+    closes = {"AAA": [{"date": pd.Timestamp("2027-01-08").date(), "close": 110.0}]}
+
+    report = compare_baseline_to_zsp(
+        metadata=metadata,
+        value_rows=values,
+        zsp_rows=zsp,
+        fx_rows=fx,
+        audit_events=events,
+        symbol_close_rows=closes,
+        as_of_utc=datetime(2027, 1, 9, tzinfo=timezone.utc),
+    )
+
+    endpoint = report["bot_valuation"]["independent_endpoint"]
+    assert report["bot_valuation"]["endpoint_method"] == "independent_yfinance_raw_session_close_revaluation"
+    assert endpoint["cash_basis_usd"] == pytest.approx(8_999.0)
+    assert endpoint["marked_position_value_usd"] == pytest.approx(1_100.0)
+    assert endpoint["value_usd"] == pytest.approx(10_099.0)
+    assert report["latest_value_usd"] == pytest.approx(10_099.0)
+    assert report["latest_worker_snapshot_value_usd"] == pytest.approx(10_000.0)
+    assert report["bot_valuation"]["worker_minus_endpoint_usd"] == pytest.approx(-99.0)
+    assert report["bot_usd_return"] == pytest.approx(0.0099)
+    assert report["comparison_preliminary"] is False
+
+    before_close = compare_baseline_to_zsp(
+        metadata=metadata,
+        value_rows=values,
+        zsp_rows=zsp,
+        fx_rows=fx,
+        audit_events=events,
+        symbol_close_rows=closes,
+        as_of_utc=datetime(2027, 1, 8, 20, 0, tzinfo=timezone.utc),
+    )
+    assert before_close["bot_valuation"]["endpoint_method"] == "worker_snapshot_fallback"
+    assert before_close["comparison_preliminary"] is True
+
+
+def test_missing_independent_close_uses_worker_fallback_and_is_preliminary():
+    metadata = {
+        "start_at_utc": "2027-01-04T14:00:00+00:00",
+        "initial_capital_usd": 10_000,
+    }
+    values = [
+        {"at_utc": "2027-01-04T21:00:00+00:00", "baseline_value_usd": 10_000, "usd_cad_rate": 1.4},
+        {"at_utc": "2027-01-08T20:58:00+00:00", "baseline_value_usd": 10_100, "usd_cad_rate": 1.4},
+    ]
+    events = [_fill_event("2027-01-05T15:00:00+00:00", "BUY", 10, 100.0)]
+    zsp = [
+        {"date": pd.Timestamp("2027-01-04").date(), "adj_close": 100.0},
+        {"date": pd.Timestamp("2027-01-08").date(), "adj_close": 100.0},
+    ]
+    fx = [
+        {"date": pd.Timestamp("2027-01-04").date(), "adj_close": 1.4},
+        {"date": pd.Timestamp("2027-01-08").date(), "adj_close": 1.4},
+    ]
+
+    report = compare_baseline_to_zsp(
+        metadata=metadata,
+        value_rows=values,
+        zsp_rows=zsp,
+        fx_rows=fx,
+        audit_events=events,
+        symbol_close_rows={"AAA": []},
+        as_of_utc=datetime(2027, 1, 9, tzinfo=timezone.utc),
+    )
+
+    assert report["bot_valuation"]["endpoint_method"] == "worker_snapshot_fallback"
+    assert report["bot_valuation"]["independent_endpoint"]["missing_close_symbols"] == ["AAA"]
+    assert report["latest_value_usd"] == pytest.approx(10_100.0)
+    assert report["comparison_preliminary"] is True
+    assert any("independent endpoint valuation incomplete" in row for row in report["preliminary_reasons"])
+
+
+def test_missing_commission_makes_independent_endpoint_incomplete():
+    metadata = {
+        "start_at_utc": "2027-01-04T14:00:00+00:00",
+        "initial_capital_usd": 10_000,
+    }
+    values = [
+        {"at_utc": "2027-01-04T21:00:00+00:00", "baseline_value_usd": 10_000, "usd_cad_rate": 1.4},
+        {"at_utc": "2027-01-08T20:58:00+00:00", "baseline_value_usd": 10_100, "usd_cad_rate": 1.4},
+    ]
+    events = [_fill_event("2027-01-05T15:00:00+00:00", "BUY", 10, 100.0, commission=None)]
+    zsp = [
+        {"date": pd.Timestamp("2027-01-04").date(), "adj_close": 100.0},
+        {"date": pd.Timestamp("2027-01-08").date(), "adj_close": 100.0},
+    ]
+    fx = [
+        {"date": pd.Timestamp("2027-01-04").date(), "adj_close": 1.4},
+        {"date": pd.Timestamp("2027-01-08").date(), "adj_close": 1.4},
+    ]
+    closes = {"AAA": [{"date": pd.Timestamp("2027-01-08").date(), "close": 110.0}]}
+
+    report = compare_baseline_to_zsp(
+        metadata=metadata,
+        value_rows=values,
+        zsp_rows=zsp,
+        fx_rows=fx,
+        audit_events=events,
+        symbol_close_rows=closes,
+        as_of_utc=datetime(2027, 1, 9, tzinfo=timezone.utc),
+    )
+
+    endpoint = report["bot_valuation"]["independent_endpoint"]
+    assert endpoint["commission_data_complete"] is False
+    assert endpoint["end_data_complete"] is False
+    assert report["bot_valuation"]["endpoint_method"] == "worker_snapshot_fallback"
+    assert report["comparison_preliminary"] is True

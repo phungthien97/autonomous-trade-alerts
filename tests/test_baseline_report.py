@@ -136,6 +136,7 @@ def test_baseline_status_report_has_stage_calendar_and_progress(tmp_path):
     methodology = report["valuation_measurement_methodology"]
     assert methodology["raw_rows"] == "append_only_not_rewritten"
     assert "minute-oracle" in methodology["current_snapshot_method"]
+    assert "independent Yahoo raw closes" in methodology["benchmark_endpoint_method"]
     assert report["whole_share_efficiency"]["zero_quantity_buy_signal_count"] == 0
 
 
