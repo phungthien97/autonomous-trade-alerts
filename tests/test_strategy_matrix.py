@@ -779,11 +779,67 @@ def test_next_open_recursive_ex_date_buy_is_not_dividend_entitled():
     assert result.dividends_received == 0.0
 
 
+def test_modeled_session_duration_bridges_missing_intermediate_bars():
+    from app.research.strategy_matrix import _modeled_session_duration_hours
+
+    close_times = [
+        datetime(2027, 1, 4, 10, 30, tzinfo=ET),
+        datetime(2027, 1, 4, 16, 0, tzinfo=ET),
+    ]
+    open_times = [
+        datetime(2027, 1, 4, 9, 30, tzinfo=ET),
+        datetime(2027, 1, 4, 15, 30, tzinfo=ET),
+    ]
+    measured = _modeled_session_duration_hours(
+        datetime(2027, 1, 4, 10, 30, tzinfo=ET),
+        datetime(2027, 1, 4, 16, 0, tzinfo=ET),
+        close_times,
+        open_times,
+    )
+    assert measured == pytest.approx(5.5)
+
+
+def test_close_mode_rapid_whipsaw_uses_actual_early_close_bar_duration():
+    close_times = [
+        datetime(2027, 1, 4, 10, 30, tzinfo=ET),
+        datetime(2027, 1, 4, 11, 30, tzinfo=ET),
+        datetime(2027, 1, 4, 12, 30, tzinfo=ET),
+        datetime(2027, 1, 4, 13, 0, tzinfo=ET),
+        datetime(2027, 1, 5, 10, 30, tzinfo=ET),
+    ]
+    open_times = [
+        datetime(2027, 1, 4, 9, 30, tzinfo=ET),
+        datetime(2027, 1, 4, 10, 30, tzinfo=ET),
+        datetime(2027, 1, 4, 11, 30, tzinfo=ET),
+        datetime(2027, 1, 4, 12, 30, tzinfo=ET),
+        datetime(2027, 1, 5, 9, 30, tzinfo=ET),
+    ]
+    kwargs = dict(
+        seed_closes=[100.0] * 20,
+        buy_rise=0.01,
+        sell_drop=0.02,
+        budget_usd=2_000,
+    )
+
+    session_fallback = simulate_controlled_strategy(close_times, [99.0, 99.5, 99.5, 100.0, 97.0], **kwargs)
+    bar_measured = simulate_controlled_strategy(
+        close_times,
+        [99.0, 99.5, 99.5, 100.0, 97.0],
+        **kwargs,
+        bar_open_timestamps=open_times,
+    )
+
+    assert session_fallback.closed_roundtrip_hours == pytest.approx([4.0])
+    assert session_fallback.rapid_whipsaw_loss_count == 0
+    assert bar_measured.closed_roundtrip_hours == pytest.approx([1.0])
+    assert bar_measured.rapid_whipsaw_loss_count == 1
+
+
 def test_next_open_rapid_whipsaw_uses_trading_hours_across_overnight_gap():
     result = simulate_controlled_strategy_next_open(
         [
             datetime(2027, 1, 4, 14, 30, tzinfo=ET),
-            datetime(2027, 1, 4, 15, 30, tzinfo=ET),
+            datetime(2027, 1, 4, 16, 0, tzinfo=ET),
             datetime(2027, 1, 5, 10, 30, tzinfo=ET),
         ],
         [101.0, 95.0, 95.0],

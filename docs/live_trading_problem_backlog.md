@@ -963,13 +963,18 @@ grouping/causality/outage presentation without disrupting the baseline.
   - Cost model: IBKR Fixed commissions, production-calibrated adverse BUY
     slippage of 6.7276 bps, and a conservative 50 bps adverse SELL slippage
     assumption. Sensitivity was also run at 5 and 25 bps SELL slippage.
-  - Rapid-whipsaw duration uses regular-session trading hours, consistent with
-    the live round-trip report: overnight, weekend, and full-day holiday closure
-    time is not counted as time in market. Early-close sessions are still
-    approximated as full sessions, matching that live reporting limitation.
-    This correction materially increases rapid-whipsaw counts versus the
-    earlier wall-clock research accounting, especially for tight/high-turnover
-    variants; returns and non-duration metrics are unchanged.
+  - Rapid-whipsaw duration uses market exposure time inferred from the actual
+    session intervals available to the research model: overnight, weekend, and
+    full-day holiday closure time is not counted, and shortened sessions end at
+    their inferred early close rather than being approximated as 16:00 ET
+    sessions. Missing intermediate bars do not close the inferred session,
+    although missing first/last bars can still distort session boundaries.
+    When bar-open inputs are unavailable, the harness falls back to the live
+    round-trip report's regular-session trading-time approximation. Headline
+    rapid-whipsaw counts were unchanged by the shortened-session-aware
+    correction; across the full grid only one non-headline variant increased
+    by one rapid whipsaw in both execution models. Returns and non-duration
+    metrics are unchanged.
   - Data/model caveats: decisions use Yahoo regular-hours hourly closes only.
     Yahoo bar-start labels are converted to inferred regular-session bar-end
     decision times in the harness. Yahoo hourly pre-split prices are

@@ -203,6 +203,56 @@ def _trading_duration_hours(start: object, end: object) -> float | None:
     return seconds / 3600.0 if seconds is not None else None
 
 
+def _modeled_session_duration_hours(
+    start: object,
+    end: object,
+    timestamps: Sequence[datetime],
+    open_timestamps: Sequence[datetime] | None,
+) -> float | None:
+    """Time in market measured from the actual bars available to the model.
+
+    Entry and exit times are bar-close decision times in the primary model and
+    bar-open execution times in the recursive model. In both cases, overlap
+    with the inferred session intervals gives the intended exposure time. This naturally
+    excludes overnight/holiday time, preserves shortened-session end times, and
+    does not treat a missing intermediate bar as market closure. The inference
+    still depends on the first/last available bars being present.
+    """
+    if not isinstance(start, datetime) or not isinstance(end, datetime):
+        return None
+    if open_timestamps is None or len(open_timestamps) != len(timestamps):
+        return None
+    sessions: dict[date, list[tuple[datetime, datetime]]] = {}
+    for open_ts, end_ts in zip(open_timestamps, timestamps, strict=True):
+        if not isinstance(open_ts, datetime) or not isinstance(end_ts, datetime):
+            return None
+        sessions.setdefault(_bar_local_date(end_ts), []).append((open_ts, end_ts))
+    total = 0.0
+    try:
+        for rows in sessions.values():
+            session_start = min(row[0] for row in rows)
+            session_end = max(row[1] for row in rows)
+            overlap_start = max(start, session_start)
+            overlap_end = min(end, session_end)
+            if overlap_start < overlap_end:
+                total += (overlap_end - overlap_start).total_seconds()
+    except TypeError:
+        return None
+    return total / 3600.0
+
+
+def _simulation_duration_hours(
+    start: object,
+    end: object,
+    timestamps: Sequence[datetime],
+    open_timestamps: Sequence[datetime] | None,
+) -> float | None:
+    measured = _modeled_session_duration_hours(start, end, timestamps, open_timestamps)
+    if measured is not None:
+        return measured
+    return _trading_duration_hours(start, end)
+
+
 def estimate_next_open_execution_cost(
     closes: Sequence[float],
     opens: Sequence[float] | None,
@@ -282,6 +332,7 @@ def simulate_controlled_strategy(
     hard_stop_from_entry: float | None = None,
     breakeven_stop_after_gain: float | None = None,
     dividends_by_date: Mapping[date, float] | None = None,
+    bar_open_timestamps: Sequence[datetime] | None = None,
 ) -> ControlledSimulationResult:
     """Replay one symbol with optional entry timing/confirmation/cooldown controls."""
     fees = schedule or default_ibkr_us_stock_schedule()
@@ -291,6 +342,8 @@ def simulate_controlled_strategy(
         raise ValueError(f"need {SEED_BAR_COUNT} prior RTH hourly closes")
     if len(timestamps) != len(values):
         raise ValueError("timestamps and prices must have the same length")
+    if bar_open_timestamps is not None and len(bar_open_timestamps) != len(values):
+        raise ValueError("bar open timestamps and prices must have the same length")
     if any(x <= 0 for x in seed + values):
         raise ValueError("simulation prices must be positive")
     if entry_confirmations < 1:
@@ -362,7 +415,7 @@ def simulate_controlled_strategy(
                 slippage_paid += slippage
                 cycle_pnl = proceeds - entry_cost_basis
                 closed_pnls.append(cycle_pnl)
-                hours = _trading_duration_hours(entry_timestamp, ts)
+                hours = _simulation_duration_hours(entry_timestamp, ts, timestamps, bar_open_timestamps)
                 if hours is not None:
                     closed_hours.append(hours)
                     if hours <= 2.0 and cycle_pnl < -0.01 * budget:
@@ -650,7 +703,7 @@ def simulate_controlled_strategy_next_open(
                     slippage_paid += slippage
                     cycle_pnl = proceeds - entry_cost_basis
                     closed_pnls.append(cycle_pnl)
-                    hours = _trading_duration_hours(entry_timestamp, execution_ts)
+                    hours = _simulation_duration_hours(entry_timestamp, execution_ts, timestamps, open_timestamps)
                     if hours is not None:
                         closed_hours.append(hours)
                         if hours <= 2.0 and cycle_pnl < -0.01 * budget:
@@ -1198,6 +1251,7 @@ def run_strategy_matrix(
                 hard_stop_from_entry=variant.hard_stop_from_entry,
                 breakeven_stop_after_gain=variant.breakeven_stop_after_gain,
                 dividends_by_date=bars.dividends_by_date,
+                bar_open_timestamps=bars.open_timestamps,
             )
             recursive_result = None
             if bars.opens is not None:
@@ -1459,8 +1513,8 @@ def run_strategy_matrix(
                 "bar-end decision times. Primary close fills have no opening-gap model; recursive "
                 "next-open rows approximate hourly open execution but still omit live queueing, "
                 "minute-oracle timing, partial fills, and intrabar risk. Rapid-whipsaw duration "
-                "uses regular-session trading hours, with early-close sessions approximated as "
-                "full sessions. Dividend cash is credited on ex-dates when corporate actions "
+                "uses modeled session intervals when bar opens are available, otherwise "
+                "regular-session trading hours. Dividend cash is credited on ex-dates when corporate actions "
                 "are enabled, not on payment dates."
             ),
             "commission_plan": fees.plan,
