@@ -3951,6 +3951,17 @@ are numbered here so future audits do not lose them.
   intentionally not rerun on the healthy production host because reinstalling
   Gateway/IBC is a host-level operation and no runtime reinstall was needed.
 
+  **Deployment evidence.** Commit
+  `43f41875e9d9ca538aa27007aac55d91a5e208e1` deployed to the production
+  checkout with a clean exact-commit working tree. The VPS suite passed `819
+  passed`; `bash -n` accepted the deployed bootstrap script; dashboard,
+  Gateway, worker timer, and Gateway-health timer were active; dashboard HTTP
+  was `200`; both Monday evidence tmux sessions remained present. Post-deploy
+  controlled-state evidence remained unchanged: `CRWD=7`, `FTNT=9`, other
+  controlled symbols zero, queue empty, `orders_day=2026-12-31`,
+  `orders_today=2`, no worker pause file, and the latest weekend worker cycle
+  remained `ok=true` / `skipped=expected_non_rth_data_unavailable`.
+
   **Boundary.** This is not a full bare-metal machine image or proof that a
   new host can be rebuilt without operator involvement. OS installation, host
   root access, IBKR credentials/2FA, SSH/Tailscale provisioning, email
