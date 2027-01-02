@@ -71,7 +71,7 @@ Priority meanings:
 | 39 | P1 | Done | Forward baseline measurement evidence was non-causal/incomplete | Valuation snapshots now use end-of-cycle timestamps and fresher minute marks without changing trading inputs; open-entry costs and correct account-source provenance are exposed. |
 | 40 | P1 | Done | Benchmark endpoint valuation relied on delayed worker marks | Complete independent raw-close endpoint revaluation is now preferred, with transparent worker fallback and explicit non-fill cash limitations. |
 | 41 | P1 | In progress | Hourly decision bars lacked freshness enforcement | Feed-lag-aware Paper/Live fail-closed validation is implemented and deployed; regular-session production evidence is pending. |
-| 42 | P1 | Open | Early-close sessions are treated as full regular sessions | Identified during item-41 review; a safe shortened-session calendar/feed contract is still needed. |
+| 42 | P1 | Done | Early-close sessions are treated as full regular sessions | Reviewed NYSE early-close calendar now drives session gates, measurement close times, freshness expectations, and last-moment real-order checks. |
 
 Keep this table synchronized whenever a numbered item changes state.
 
@@ -3742,37 +3742,93 @@ are numbered here so future audits do not lose them.
 
 ---
 
-- [ ] **42. P1 — Early-close sessions are treated as full regular sessions**
+- [x] **42. P1 — Early-close sessions are treated as full regular sessions — CLOSED**
 
-  **Finding.** `app/live/session.py` models full-day NYSE holidays but treats
-  every non-holiday weekday regular session as ending at 16:00 ET. It does
-  not model NYSE early closes such as the day after Thanksgiving or the
-  relevant pre-holiday 13:00 ET sessions. On those days the final confirmed
-  hourly bar can remain a current-session bar after the actual close, and the
-  worker may continue evaluating ordinary trailing decisions while the market
-  is already closed. The item-41 freshness gate eventually rejects the stale
-  final bar, but Paper's conservative feed-lag policy can still leave a
-  post-close window before that happens. Orders created in that window could
-  be rejected, held, or queued by broker behavior rather than deliberately
-  controlled by the bot.
+  **Finding.** `app/live/session.py` modelled full-day NYSE holidays but
+  treated every non-holiday weekday regular session as ending at 16:00 ET.
+  It did not model scheduled 13:00 ET early closes. On those days the final
+  confirmed hourly bar could remain a current-session bar after the actual
+  close, letting the worker evaluate decisions and potentially submit RTH-only
+  orders whose broker behavior would be rejection, queuing, or acceptance for
+  a later session rather than deliberate bot control. No production
+  early-close order incident has been observed; this was a forward safety gap
+  identified by code/data-model review during item 41.
 
-  **Evidence.** The session helper explicitly documents that
-  `nyse_holidays_for_year` covers full-day closures only, and
-  `is_us_equity_rth` uses a fixed 16:00 close. Research data also confirms
-  that early-close sessions have a final 12:00-13:00 ET production-aligned
-  bar rather than normal 14:00/15:00 bars. No production early-close order
-  incident has been observed; this is a forward safety gap identified by
-  code/data-model review during item 41.
+  **Resolution.** Commit `87781c46365f841b332b70325db5031780eddcf1`
+  (`Enforce shortened regular session closes`) implements a reviewed
+  shortened-session contract:
 
-  **Fix direction.** Implement an authoritative shortened-session contract
-  before the next early-close session. Preferred options are an explicit
-  reviewed NYSE early-close calendar or broker/exchange trading-hours data
-  with a fail-closed conservative fallback. The regular-hours gate, warmup,
-  queue-expiry logic, freshness expectations, outage classification, and
-  order-capable manual/capital paths must all agree on the actual session
-  close. Tests must cover full sessions, early closes, holidays, weekends,
-  delayed Paper data, and unknown/corrupt calendar data. Until then, item 41
-  is only a partial backstop on early-close afternoons.
+  - `app/live/session.py` now carries explicit NYSE/ICE-announced early-close
+    dates for 2023-2029, including 2026-11-27, 2026-12-24, 2027-11-26,
+    2028-07-03, 2028-11-24, 2029-07-03, 2029-11-23, and 2029-12-24.
+  - Beyond the published calendar, recurring holiday-adjacent candidates
+    (the day after Thanksgiving plus weekday July 3 / December 24 candidates)
+    conservatively close at 13:00 rather than assuming a full session. This
+    can forgo some future post-13:00 trading if NYSE later chooses a full
+    session, but it does not fail open after a shortened session.
+  - `is_us_equity_rth` now ends at 13:00 ET on those sessions while keeping
+    normal full sessions at 16:00 ET. Because queue expiry, outage
+    classification, manual-order gates, capital-plan execution, warmup, and
+    worker decision logic already consume this shared helper, they now use
+    the same close boundary.
+  - Hourly decision freshness now expects the final production-aligned bar
+    at 13:00 ET on an early close rather than inventing 14:00/15:00 bars.
+    After the close it clamps to that real final bar instead of treating a
+    full-session clock as authoritative.
+  - Baseline session counts, stage end timestamps, benchmark snapshot
+    selection, and round-trip trading-duration measurement use exact
+    shortened-session close times.
+  - Order-capable paths received a second boundary control: when the broker
+    wrapper chain contains the real IBKR adapter, the worker executor,
+    rebalance/reduce loops, and maintenance flatten path re-check the
+    wall-clock session immediately before submission. In-memory logical-clock
+    test brokers do not become host-time dependent.
+  - The real IBKR adapter also has a final internal guard that refuses a
+    non-dry-run RTH-only order outside the scheduled session. This is a
+    defense-in-depth backstop if a future caller bypasses the higher-level
+    checks.
+  - The same review corrected the full-holiday calendar's New Year edge:
+    when January 1 falls on Saturday, NYSE does not close the preceding final
+    trading day of the prior year.
+
+  **Validation and deployment evidence.**
+
+  - Local full suite after the complete change: `810 passed` (one warning).
+  - Production deployment of `87781c46365f841b332b70325db5031780eddcf1`:
+    VPS suite `809 passed` before the final test-only Paper early-close case
+    was added, clean exact-commit checkout, dashboard, Gateway, worker timer,
+    and Gateway-health timer active.
+  - Regression coverage includes full sessions, weekends, full holidays,
+    exact announced early closes, normal sessions adjacent to early closes,
+    trading-duration measurement, baseline close/session selection, benchmark
+    snapshot selection, strict real-time freshness, delayed Paper freshness,
+    crossing the close during worker execution, real-broker wrapper-chain
+    detection, control-path rechecks, and the final IBKR no-submit guard.
+  - Deployed smoke evidence returned `early_close_2026_11_27=True`,
+    12:59 ET open, 13:00 ET closed, the following full session still open at
+    15:00 ET, and the current weekend closed.
+  - A read-only IBKR contract-hours probe before implementation showed the
+    next regular January 2027 sessions using 09:30-16:00 ET, matching the
+    unchanged full-session path.
+  - The first post-deployment worker activation at
+    `2027-01-02T16:14:39.230688+00:00` completed successfully with
+    `skipped=expected_non_rth_data_unavailable` and `error=null` on the
+    weekend. Positions remained `CRWD=7`, `FTNT=9`, other controlled symbols
+    zero, queue empty, `orders_today=2`, and no worker pause file existed.
+  - A subsequent worker service activation was normal timer behavior, not a
+    deployment failure.
+
+  **Boundary.** NYSE does not publish a permanent rule for every future
+  holiday-adjacent early close, so the explicit reviewed calendar must be
+  updated when NYSE/ICE extends the official calendar. The post-2029
+  recurring-candidate fallback is intentionally conservative. Unscheduled
+  emergency closures or ad hoc schedule changes not represented in the
+  reviewed calendar still depend on broker/feed absence, outage handling, and
+  the item-41 freshness controls; integrating broker-provided trading-hours
+  data would be a future enhancement, not a claim made here. The next
+  scheduled early close is months away, so closure is based on deterministic
+  timestamp regression plus deployed non-RTH smoke evidence rather than a
+  natural early-close production order cycle.
 
 ---
 
@@ -3797,16 +3853,14 @@ The original repair order has been completed through item 30. The fresh
 2027-01-01 independent audit added items 31-36, the deployment incident
 added item 37, the follow-on operations review added item 38, and the
 forward-baseline measurement audit added items 39-40; all of items 31-40
-are now closed and deployed. Item 41 is implemented and deployed but awaits
-regular-session acceptance evidence, while item 42 is the next open
-production-safety design/implementation item. The practical order is now:
+are now closed and deployed. Item 42 is also closed and deployed. Item 41 is
+implemented and deployed but awaits regular-session acceptance evidence. The
+practical order is now:
 
 1. At the next regular-session open, verify both the deployed conservative
    queued-order expiry behavior (item 18) and normal hourly freshness
    behavior (item 41); treat any queue-originated fill or false stale-data
    incident as an incident requiring review.
-2. Implement the early-close session contract (item 42) before the next
-   shortened NYSE session.
-3. Continue the controlled item-7 forward baseline and collect a real top-up
+2. Continue the controlled item-7 forward baseline and collect a real top-up
    deficit for item 4; these are time/evidence dependent rather than coding
    tasks.

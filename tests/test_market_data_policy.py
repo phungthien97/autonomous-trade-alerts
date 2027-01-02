@@ -129,6 +129,28 @@ def test_first_paper_bar_can_be_accepted_before_conservative_reference_is_due() 
     assert annotated["AAA"]["hourly_freshness_status"] == "fresh"
 
 
+def test_paper_delayed_policy_uses_early_close_final_bar_boundary() -> None:
+    missing_final = {"AAA": _meta("2026-11-27T17:00:00+00:00", "2026-11-27T18:20:00+00:00")}
+    annotated, stale, summary = evaluate_hourly_decision_freshness(
+        ["AAA"],
+        missing_final,
+        now_utc=datetime(2026, 11, 27, 18, 40, tzinfo=timezone.utc),
+        mode_value="broker_paper",
+    )
+    assert stale == ["AAA"]
+    assert "bar_end_behind_expected_feed_lag" in annotated["AAA"]["hourly_freshness_problems"]
+    assert summary["expected_bar_end_at"].startswith("2026-11-27T18:00:00")
+
+    final = {"AAA": _meta("2026-11-27T18:00:00+00:00", "2026-11-27T18:20:00+00:00")}
+    _annotated, fresh_stale, _summary = evaluate_hourly_decision_freshness(
+        ["AAA"],
+        final,
+        now_utc=datetime(2026, 11, 27, 18, 40, tzinfo=timezone.utc),
+        mode_value="broker_paper",
+    )
+    assert fresh_stale == []
+
+
 def test_invalid_or_incomplete_hourly_metadata_is_rejected() -> None:
     bad = _meta("not-a-time")
     bad["bar_complete"] = False
