@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -18,6 +20,9 @@ from app.live.baseline_validation import (
     regular_session_close_utc,
 )
 from app.live.roundtrip_report import parse_ts
+from app.live.session import is_nyse_holiday
+
+NY = ZoneInfo("America/New_York")
 
 ZSP_TICKER = "ZSP.TO"
 USDCAD_TICKER = "USDCAD=X"
@@ -28,18 +33,54 @@ def _day(value: object) -> date | None:
     return stamp.date() if stamp is not None else None
 
 
-def _last_snapshot_per_day(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _regular_session_day_for_snapshot(stamp: datetime) -> date | None:
+    """NYSE session date for a valuation snapshot inside regular hours.
+
+    Snapshot timestamps are stored in UTC. Using the UTC calendar date can move
+    post-close/evening rows onto the next day, sometimes a weekend or holiday.
+    The benchmark interpretation therefore uses only rows inside the regular
+    session (close inclusive) and keys them by their America/New_York date.
+    """
+    local = stamp.astimezone(NY)
+    if local.weekday() >= 5 or is_nyse_holiday(local.date()):
+        return None
+    open_at = local.replace(hour=9, minute=30, second=0, microsecond=0)
+    close_at = local.replace(hour=16, minute=0, second=0, microsecond=0)
+    if open_at <= local <= close_at:
+        return local.date()
+    return None
+
+
+def _last_regular_session_snapshot_per_day(
+    rows: Iterable[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Return end-of-regular-session snapshots plus selection diagnostics."""
     by_day: dict[date, dict[str, Any]] = {}
+    input_count = 0
+    invalid_count = 0
+    excluded_count = 0
     for raw in rows:
+        input_count += 1
         stamp = parse_ts(raw.get("at_utc"))
         if stamp is None:
+            invalid_count += 1
+            continue
+        day = _regular_session_day_for_snapshot(stamp)
+        if day is None:
+            excluded_count += 1
             continue
         row = dict(raw)
         row["_ts"] = stamp
-        day = stamp.date()
+        row["_session_date"] = day
         if day not in by_day or stamp >= by_day[day]["_ts"]:
             by_day[day] = row
-    return sorted(by_day.values(), key=lambda row: row["_ts"])
+    diagnostics = {
+        "input_row_count": input_count,
+        "invalid_timestamp_row_count": invalid_count,
+        "excluded_non_regular_session_row_count": excluded_count,
+        "regular_session_row_count": input_count - invalid_count - excluded_count,
+    }
+    return sorted(by_day.values(), key=lambda row: row["_ts"]), diagnostics
 
 
 def _frame_series(frame: pd.DataFrame, field: str, ticker: str) -> pd.Series | None:
@@ -86,7 +127,7 @@ def adjusted_close_rows(frame: pd.DataFrame, ticker: str = ZSP_TICKER) -> list[d
             price = float(value)
         except (TypeError, ValueError):
             continue
-        if price <= 0:
+        if not math.isfinite(price) or price <= 0:
             continue
         row: dict[str, Any] = {"date": pd.Timestamp(index).date(), "adj_close": price}
         try:
@@ -115,7 +156,10 @@ def bracketed_prices(
     while FX and legacy callers keep the prior adjusted-close behavior.
     """
     ordered = sorted(
-        (row for row in rows if row.get("date") is not None and row.get("adj_close") is not None),
+        (
+            row for row in rows
+            if row.get("date") is not None and _positive_number(row.get("adj_close")) is not None
+        ),
         key=lambda row: row["date"],
     )
     start_rows = [row for row in ordered if row["date"] >= start_day]
@@ -126,13 +170,13 @@ def bracketed_prices(
     end_row = end_rows[-1]
     if end_row["date"] < start_row["date"]:
         return None
-    start_price = start_row.get(start_price_field)
+    start_price = _positive_number(start_row.get(start_price_field))
     used_start_field = start_price_field
     if start_price is None:
-        start_price = start_row.get("adj_close")
+        start_price = _positive_number(start_row.get("adj_close"))
         used_start_field = "adj_close"
-    start_price = float(start_price)
-    if start_price <= 0:
+    end_price = _positive_number(end_row.get("adj_close"))
+    if start_price is None or end_price is None:
         return None
     return {
         "start_date": start_row["date"].isoformat(),
@@ -140,8 +184,8 @@ def bracketed_prices(
         "start_price_field": used_start_field,
         "start_adj_close": float(start_row["adj_close"]),
         "end_date": end_row["date"].isoformat(),
-        "end_adj_close": float(end_row["adj_close"]),
-        "total_return": float(end_row["adj_close"]) / start_price - 1.0,
+        "end_adj_close": end_price,
+        "total_return": end_price / start_price - 1.0,
     }
 
 
@@ -163,7 +207,7 @@ def _positive_number(value: object) -> float | None:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    return number if number > 0 else None
+    return number if math.isfinite(number) and number > 0 else None
 
 
 def _independent_fx_pair(
@@ -206,9 +250,9 @@ def compare_baseline_to_zsp(
     initial = float(metadata.get("initial_capital_usd") or 0.0)
     if start is None or initial <= 0:
         return {"status": "invalid", "error": "missing baseline start or initial capital"}
-    daily = _last_snapshot_per_day(value_rows)
+    daily, snapshot_selection = _last_regular_session_snapshot_per_day(value_rows)
     if not daily:
-        return {"status": "insufficient_data", "error": "no baseline valuation snapshots"}
+        return {"status": "insufficient_data", "error": "no regular-session baseline valuation snapshots"}
     first = daily[0]
     latest = daily[-1]
     end_usd = latest.get("baseline_value_usd")
@@ -218,7 +262,9 @@ def compare_baseline_to_zsp(
     latest_stamp = parse_ts(latest.get("at_utc"))
     if latest_stamp is None:
         return {"status": "insufficient_data", "error": "latest baseline timestamp invalid"}
-    latest_day = latest_stamp.date()
+    latest_day = latest.get("_session_date") or _regular_session_day_for_snapshot(latest_stamp)
+    if latest_day is None:
+        return {"status": "insufficient_data", "error": "latest baseline snapshot is outside regular sessions"}
     as_of = as_of_utc or datetime.now(timezone.utc)
     if as_of.tzinfo is None:
         as_of = as_of.replace(tzinfo=timezone.utc)
@@ -304,6 +350,11 @@ def compare_baseline_to_zsp(
         "latest_snapshot_at_utc": latest.get("at_utc"),
         "initial_capital_usd": initial,
         "latest_value_usd": float(end_usd),
+        "valuation_snapshot_selection": {
+            "method": "latest valuation snapshot inside each NYSE regular session, keyed by America/New_York session date; pre/post-close rows excluded",
+            **snapshot_selection,
+            "end_of_session_snapshot_count": len(daily),
+        },
         "start_usd_cad_rate": start_fx,
         "end_usd_cad_rate": end_fx,
         "fx": {

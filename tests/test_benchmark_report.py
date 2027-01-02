@@ -216,3 +216,77 @@ def test_same_session_comparison_is_preliminary_until_regular_close():
     assert complete["comparison_preliminary"] is False
     assert complete["beats_zsp_cad"] is True
     assert "beats_zsp_cad_preliminary" not in complete
+
+
+def test_adjusted_close_rows_ignores_nonfinite_holiday_rows():
+    frame = pd.DataFrame(
+        {"Close": [1.44, float("nan")], "Adj Close": [1.44, float("nan")]},
+        index=pd.to_datetime(["2026-12-31", "2027-01-01"]),
+    )
+
+    rows = adjusted_close_rows(frame, ticker="USDCAD=X")
+
+    assert len(rows) == 1
+    assert rows[0]["date"].isoformat() == "2026-12-31"
+
+
+def test_bracketed_prices_ignores_nonfinite_end_rows():
+    rows = [
+        {"date": pd.Timestamp("2026-12-31").date(), "adj_close": 1.44},
+        {"date": pd.Timestamp("2027-01-01").date(), "adj_close": float("nan")},
+    ]
+
+    out = bracketed_prices(
+        rows,
+        start_day=pd.Timestamp("2026-12-31").date(),
+        end_day=pd.Timestamp("2027-01-01").date(),
+    )
+
+    assert out is not None
+    assert out["end_date"] == "2026-12-31"
+    assert out["end_adj_close"] == pytest.approx(1.44)
+
+
+def test_non_rth_snapshots_do_not_move_benchmark_end_to_holiday():
+    metadata = {
+        "start_at_utc": "2026-12-31T14:30:00+00:00",
+        "initial_capital_usd": 10_000,
+    }
+    values = [
+        {
+            "at_utc": "2026-12-31T20:58:00+00:00",
+            "baseline_value_usd": 10_050,
+            "usd_cad_rate": 1.40,
+        },
+        {
+            # 23:59 in New York on Dec 31 but already Jan 1 in UTC. This is
+            # outside regular hours and must not become the benchmark end.
+            "at_utc": "2027-01-01T04:59:00+00:00",
+            "baseline_value_usd": 9_999,
+            "usd_cad_rate": 1.50,
+        },
+    ]
+    zsp = [
+        {"date": pd.Timestamp("2026-12-31").date(), "adj_open": 100.0, "adj_close": 101.0},
+    ]
+    fx = [
+        {"date": pd.Timestamp("2026-12-31").date(), "adj_close": 1.44},
+        {"date": pd.Timestamp("2027-01-01").date(), "adj_close": float("nan")},
+    ]
+
+    report = compare_baseline_to_zsp(
+        metadata=metadata,
+        value_rows=values,
+        zsp_rows=zsp,
+        fx_rows=fx,
+        as_of_utc=datetime(2027, 1, 2, tzinfo=timezone.utc),
+    )
+
+    assert report["status"] == "ok"
+    assert report["latest_snapshot_at_utc"] == "2026-12-31T20:58:00+00:00"
+    assert report["latest_value_usd"] == pytest.approx(10_050)
+    assert report["zsp"]["end_date"] == "2026-12-31"
+    assert report["fx"]["source"] == "independent_yfinance_usdcad"
+    assert report["fx"]["end_as_of_date"] == "2026-12-31"
+    assert report["valuation_snapshot_selection"]["excluded_non_regular_session_row_count"] == 1
+    assert report["comparison_preliminary"] is False
