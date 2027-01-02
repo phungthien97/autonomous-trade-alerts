@@ -2171,6 +2171,16 @@ def run_live_once(
             except (TypeError, ValueError):
                 pass
     end_invested = invested_usd(end_pos, valuation_marks)
+    # Baseline measurement is not a trading input, so it can use the freshest
+    # validated minute marks without changing the legacy account/budget view.
+    baseline_marks = dict(valuation_marks)
+    for symbol, value in allocation_oracle_prices.items():
+        try:
+            minute_mark = float(value)
+        except (TypeError, ValueError):
+            continue
+        if minute_mark > 0:
+            baseline_marks[str(symbol).upper()] = minute_mark
     allocation_end_marks = dict(allocation_prices)
     # Persist the allocation view from final broker fills and cash, so partial
     # fills and normal sells are reflected before the next worker cycle.
@@ -2397,8 +2407,8 @@ def run_live_once(
                 events_path=paths.audit_log_path,
                 metadata=baseline_meta,
                 positions=end_pos,
-                marks=valuation_marks,
-                at_utc=now_utc,
+                marks=baseline_marks,
+                at_utc=max(now_utc.astimezone(timezone.utc), datetime.now(timezone.utc)),
                 usd_cad_rate=raw.get("usd_cad_rate"),
             )
             if baseline_snapshot is not None:

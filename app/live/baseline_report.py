@@ -438,6 +438,7 @@ def build_baseline_status_report(
         "roundtrips": {
             "stage1_summary": roundtrips_stage1["summary"],
             "all_summary": roundtrips_all["summary"],
+            "open_positions": roundtrips_all.get("open_positions") or [],
         },
         "signal_quality": signals,
         "stage1_signal_quality": signals_stage1,

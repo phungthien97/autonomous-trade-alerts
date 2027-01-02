@@ -82,3 +82,29 @@ def test_missing_provenance_is_reported_not_guessed(tmp_path):
     assert cycle["decision_reference_pnl"] is None
     assert report["summary"]["provenance_missing_fill_count"] == 1
     assert report["summary"]["stage1_hard_fail"] is True
+
+
+def test_open_position_entry_costs_and_commissions_are_visible():
+    events = [
+        _event("2027-01-04T15:00:00+00:00", "BUY", 10, 102, 101, 100),
+    ]
+    report = reconstruct_cycles(events, sleeve_capital_usd=2000)
+    row = report["open_positions"][0]
+    assert row["buy_decision_reference_avg"] == 100
+    assert row["buy_order_reference_avg"] == 101
+    assert row["buy_fill_avg"] == 102
+    assert row["buy_decision_to_order_market_cost"] == 10
+    assert row["buy_order_to_fill_execution_cost"] == 10
+    assert row["buy_decision_to_fill_market_cost"] == 20
+    assert row["buy_actual_commissions"] == 0.35
+    assert row["entry_cost_provenance_complete"] is True
+
+    summary = report["summary"]
+    assert summary["cycle_count"] == 0
+    assert summary["actual_commissions"] == 0
+    assert summary["all_actual_commissions"] == 0.35
+    assert summary["all_estimated_or_modeled_fees"] == 1.0
+    assert summary["open_position_buy_actual_commissions"] == 0.35
+    assert summary["open_position_buy_decision_to_order_market_cost"] == 10
+    assert summary["open_position_buy_order_to_fill_execution_cost"] == 10
+    assert summary["open_position_entry_cost_incomplete_count"] == 0

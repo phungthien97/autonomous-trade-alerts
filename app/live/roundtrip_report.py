@@ -373,8 +373,26 @@ def reconstruct_cycles(
 
     open_positions = []
     for symbol, cycle in sorted(active.items()):
-        buy_qty, buy_notional, _, _, _ = _side_values(cycle.fills, "BUY")
+        buy_qty, buy_notional, buy_commissions, buy_estimated, buy_commission_missing = _side_values(cycle.fills, "BUY")
         sell_qty, sell_notional, _, _, _ = _side_values(cycle.fills, "SELL")
+        buy_fill, _ = _weighted(cycle.fills, "BUY", "price")
+        buy_order, buy_order_missing = _weighted(cycle.fills, "BUY", "expected_price")
+        buy_decision, buy_decision_missing = _weighted(cycle.fills, "BUY", "decision_price")
+        entry_refs_complete = bool(
+            buy_qty > EPS
+            and buy_fill is not None
+            and buy_order is not None
+            and buy_decision is not None
+            and not buy_order_missing
+            and not buy_decision_missing
+        )
+        buy_decision_to_order_cost = None
+        buy_order_to_fill_cost = None
+        buy_decision_to_fill_cost = None
+        if entry_refs_complete:
+            buy_decision_to_order_cost = buy_qty * (float(buy_order) - float(buy_decision))
+            buy_order_to_fill_cost = buy_qty * (float(buy_fill) - float(buy_order))
+            buy_decision_to_fill_cost = buy_qty * (float(buy_fill) - float(buy_decision))
         open_positions.append({
             "symbol": symbol,
             "net_quantity": cycle.net_qty,
@@ -382,6 +400,17 @@ def reconstruct_cycles(
             "sell_quantity": sell_qty,
             "buy_notional": buy_notional,
             "sell_notional": sell_notional,
+            "buy_fill_avg": buy_fill,
+            "buy_order_reference_avg": buy_order,
+            "buy_decision_reference_avg": buy_decision,
+            "buy_actual_commissions": buy_commissions,
+            "buy_estimated_or_modeled_fees": buy_estimated,
+            "buy_commission_missing_fills": buy_commission_missing,
+            "buy_decision_to_order_market_cost": buy_decision_to_order_cost,
+            "buy_order_to_fill_execution_cost": buy_order_to_fill_cost,
+            "buy_decision_to_fill_market_cost": buy_decision_to_fill_cost,
+            "entry_cost_provenance_complete": entry_refs_complete,
+            "provenance_missing_fills": sum(1 for fill in cycle.fills if not fill.provenance_complete),
             "first_fill_ts": min(fill.ts for fill in cycle.fills).isoformat() if cycle.fills else None,
         })
 
@@ -409,6 +438,15 @@ def reconstruct_cycles(
         "provenance_missing_fill_count": sum(int(row["provenance_missing_fills"]) for row in cycles),
         "all_fill_count": len(fills),
         "all_provenance_missing_fill_count": sum(1 for fill in fills if not fill.provenance_complete),
+        "all_actual_commissions": sum(float(fill.commission or 0.0) for fill in fills),
+        "all_commission_missing_fill_count": sum(1 for fill in fills if fill.commission is None),
+        "all_estimated_or_modeled_fees": sum(float(fill.estimated_fees or 0.0) for fill in fills),
+        "open_position_buy_actual_commissions": sum(float(row.get("buy_actual_commissions") or 0.0) for row in open_positions),
+        "open_position_buy_estimated_or_modeled_fees": sum(float(row.get("buy_estimated_or_modeled_fees") or 0.0) for row in open_positions),
+        "open_position_buy_decision_to_order_market_cost": sum(float(row.get("buy_decision_to_order_market_cost") or 0.0) for row in open_positions),
+        "open_position_buy_order_to_fill_execution_cost": sum(float(row.get("buy_order_to_fill_execution_cost") or 0.0) for row in open_positions),
+        "open_position_buy_decision_to_fill_market_cost": sum(float(row.get("buy_decision_to_fill_market_cost") or 0.0) for row in open_positions),
+        "open_position_entry_cost_incomplete_count": sum(1 for row in open_positions if not row.get("entry_cost_provenance_complete")),
         "aggregate_ordinary_signal_loss": aggregate_loss,
     }
     return {

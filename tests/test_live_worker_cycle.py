@@ -8,6 +8,7 @@ from app.audit.log import AuditLog
 from app.broker import InMemoryBroker
 from app.live.config import LiveConfig, SymbolParams, load_live_config, save_live_config
 from app.live.modes import TradingMode
+from app.live.baseline_validation import load_baseline_values, write_baseline_metadata
 from app.live.queue import PendingIntent, PendingIntentStore
 from app.live_worker import _early_rth_hourly_warmup, main, run_live_once
 from app.paths import LivePaths
@@ -149,6 +150,70 @@ def test_buy_then_sell_memory(tmp_path, monkeypatch) -> None:
     assert result.get("position_drift") is None
     assert risk.trading_enabled is True
     assert broker.get_positions().get("AAA", 0) == 0
+
+
+def test_baseline_value_snapshot_is_not_backdated_to_cycle_start(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("LIVE_TRADING_CONFIRM", "YES")
+    paths = _ready(tmp_path, TradingMode.live)
+    write_baseline_metadata(
+        paths.baseline_validation_path,
+        start_at_utc=datetime(2026, 9, 23, 13, 0, tzinfo=timezone.utc),
+        initial_capital_usd=1000.0,
+        symbols=["AAA"],
+    )
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+    risk = RiskController(paths.risk_path)
+    audit = AuditLog(paths.audit_log_path)
+    t1 = datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 9, 23, 15, 0, tzinfo=timezone.utc)
+    run_live_once(paths, broker, risk, audit, t1, {"AAA": 100.0}, {"AAA": "2026-09-23T13:00:00+00:00"})
+    run_live_once(paths, broker, risk, audit, t2, {"AAA": 102.0}, {"AAA": "2026-09-23T14:00:00+00:00"})
+
+    rows = load_baseline_values(paths.baseline_value_path)
+    assert rows
+    assert any(row.get("event_type") == "fill" for row in audit.read_all())
+    snapshot_at = datetime.fromisoformat(str(rows[-1]["at_utc"]))
+    assert snapshot_at > t2
+
+
+def test_baseline_valuation_prefers_confirmed_minute_marks(tmp_path, monkeypatch) -> None:
+    import app.live_worker as live_worker
+
+    monkeypatch.setenv("LIVE_TRADING_CONFIRM", "YES")
+    paths = _ready(tmp_path, TradingMode.live)
+    write_baseline_metadata(
+        paths.baseline_validation_path,
+        start_at_utc=datetime(2026, 9, 23, 13, 0, tzinfo=timezone.utc),
+        initial_capital_usd=1000.0,
+        symbols=["AAA"],
+    )
+
+    def fake_minute_snapshot(*_args, **_kwargs):
+        return (
+            {"AAA": 105.0},
+            {"AAA": "ibkr_confirmed_minute_trade_close"},
+            {"AAA": "2026-09-23T14:59:00+00:00"},
+            {
+                "source": "ibkr_confirmed_minute_trade_close",
+                "symbols": {"AAA": {"bar_end_at": "2026-09-23T15:00:00+00:00"}},
+            },
+        )
+
+    monkeypatch.setattr(live_worker, "broker_target_price_snapshot_details", fake_minute_snapshot)
+    broker = InMemoryBroker(1000.0, last_prices={"AAA": 100.0})
+    risk = RiskController(paths.risk_path)
+    audit = AuditLog(paths.audit_log_path)
+    t1 = datetime(2026, 9, 23, 14, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 9, 23, 15, 0, tzinfo=timezone.utc)
+    run_live_once(paths, broker, risk, audit, t1, {"AAA": 100.0}, {"AAA": "2026-09-23T13:00:00+00:00"})
+    run_live_once(paths, broker, risk, audit, t2, {"AAA": 102.0}, {"AAA": "2026-09-23T14:00:00+00:00"})
+
+    quantity = float(broker.get_positions().get("AAA", 0.0) or 0.0)
+    assert quantity > 0
+    rows = load_baseline_values(paths.baseline_value_path)
+    assert rows[-1]["position_value_usd"] == pytest.approx(quantity * 105.0)
+    state = json.loads(paths.state_path.read_text(encoding="utf-8"))
+    assert state["invested_usd"] == pytest.approx(quantity * 102.0)
 
 
 @pytest.mark.parametrize("use_account_cash", [True, False])
