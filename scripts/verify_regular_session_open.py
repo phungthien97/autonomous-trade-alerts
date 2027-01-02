@@ -70,10 +70,12 @@ def main(argv: list[str] | None = None) -> int:
     assessment = report.get("assessment") or {}
     print(
         "status={status} queue_rows={queue_rows} stale_expiry_evidence={expiry} "
-        "queue_fill_detected={fill} regular_data_cycle={regular} last_cycle={at}".format(
+        "stale_decision_fills={stale_fills} queue_fill_detected={fill} "
+        "regular_data_cycle={regular} last_cycle={at}".format(
             status=report.get("status"),
             queue_rows=queue.get("row_count"),
             expiry=audit.get("stale_outside_rth_expiry_count"),
+            stale_fills=audit.get("stale_decision_fill_count"),
             fill=str(bool(assessment.get("queue_fill_detected"))).lower(),
             regular=str(bool(assessment.get("regular_data_cycle_observed"))).lower(),
             at=cycle.get("at_utc"),

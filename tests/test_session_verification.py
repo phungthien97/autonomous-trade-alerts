@@ -204,3 +204,59 @@ def test_cli_writes_labelled_evidence_artifacts(tmp_path):
     assert len(timestamped) == 1
     assert json.loads(timestamped[0].read_text(encoding="utf-8"))["artifact_label"] == "postopen"
     assert (out_dir / "latest-postopen.json").exists()
+
+
+def test_current_fill_with_prior_session_decision_bar_is_an_incident(tmp_path):
+    live = _write_base(tmp_path, last_cycle=_rth_cycle())
+    _append_audit(live, [
+        {
+            "ts": "2027-01-05T15:06:00+00:00",
+            "event_type": "fill",
+            "payload": {
+                "symbol": "AAA",
+                "side": "BUY",
+                "quantity": 2.0,
+                "order_id": "stale",
+                "decision_price_bar_ts": "2027-01-02T20:00:00+00:00",
+            },
+        }
+    ])
+
+    report = build_regular_session_verification(
+        tmp_path,
+        ACCOUNT,
+        now=datetime(2027, 1, 5, 15, 12, tzinfo=timezone.utc),
+    )
+
+    assert report["status"] == "incident_stale_decision_fill_detected"
+    assert report["assessment"]["stale_decision_fill_detected"] is True
+    assert report["audit"]["stale_decision_fill_count"] == 1
+    assert report["audit"]["most_recent_regular_open_utc"] == "2027-01-05T14:30:00+00:00"
+    assert verification_exit_code(report) == 2
+
+
+def test_current_session_decision_bar_is_not_stale_queue_evidence(tmp_path):
+    live = _write_base(tmp_path, last_cycle=_rth_cycle())
+    _append_audit(live, [
+        {
+            "ts": "2027-01-05T15:06:00+00:00",
+            "event_type": "fill",
+            "payload": {
+                "symbol": "AAA",
+                "side": "BUY",
+                "quantity": 2.0,
+                "order_id": "fresh",
+                "decision_price_bar_ts": "2027-01-05T14:30:00+00:00",
+            },
+        }
+    ])
+
+    report = build_regular_session_verification(
+        tmp_path,
+        ACCOUNT,
+        now=datetime(2027, 1, 5, 15, 12, tzinfo=timezone.utc),
+    )
+
+    assert report["assessment"]["stale_decision_fill_detected"] is False
+    assert report["audit"]["stale_decision_fill_count"] == 0
+    assert verification_exit_code(report) == 0

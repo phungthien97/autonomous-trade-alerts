@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from app.live.session import is_us_equity_rth, next_rth_open
+from app.live.session import NY, is_nyse_holiday, is_us_equity_rth, next_rth_open
 
 
 def _parse_utc(value: object) -> datetime | None:
@@ -86,10 +86,24 @@ def _audit_event_summary(row: dict[str, Any]) -> dict[str, Any]:
         "quantity": payload.get("quantity"),
         "reason": payload.get("reason"),
         "bar_ts": payload.get("bar_ts"),
+        "decision_price_bar_ts": payload.get("decision_price_bar_ts"),
         "created_at": payload.get("created_at"),
         "order_id": payload.get("order_id"),
         "status": payload.get("status"),
     }
+
+
+def _most_recent_rth_open(moment: datetime) -> datetime | None:
+    """Most recent NYSE regular-session open at or before ``moment``."""
+    local = moment.astimezone(NY)
+    for offset in range(14):
+        day = local.date() - timedelta(days=offset)
+        if day.weekday() >= 5 or is_nyse_holiday(day):
+            continue
+        open_local = datetime(day.year, day.month, day.day, 9, 30, tzinfo=NY)
+        if open_local <= local:
+            return open_local.astimezone(timezone.utc)
+    return None
 
 
 def _actions(value: object) -> list[str]:
@@ -178,6 +192,19 @@ def build_regular_session_verification(
         if isinstance(row.get("payload"), dict) and row["payload"].get("reason") == "stale_outside_rth_intent"
     ]
     fills = [row for row in audit_since if row.get("event_type") == "fill"]
+    session_open = _most_recent_rth_open(moment)
+    stale_decision_fills = []
+    if session_open is not None:
+        for row in fills:
+            fill_at = _parse_utc(row.get("ts"))
+            if fill_at is None or fill_at < session_open:
+                continue
+            payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+            decision_bar = _parse_utc(
+                payload.get("decision_price_bar_ts") or payload.get("price_bar_ts")
+            )
+            if decision_bar is not None and decision_bar < session_open:
+                stale_decision_fills.append(row)
     outage_events = [row for row in audit_since if row.get("event_type") in {"worker_outage", "outage_recovered"}]
 
     cycle_at = _parse_utc(last_cycle.get("at_utc"))
@@ -196,9 +223,12 @@ def build_regular_session_verification(
 
     expiry_evidence_present = bool(stale_dropped or queue_expired_actions)
     queue_fill_detected = bool(queue_filled_actions)
+    stale_decision_fill_detected = bool(stale_decision_fills)
     queue_empty = not queue_rows
     if queue_fill_detected:
         status = "incident_queue_fill_detected"
+    elif stale_decision_fill_detected:
+        status = "incident_stale_decision_fill_detected"
     elif file_errors:
         status = "review_required_file_errors"
     elif expiry_evidence_present and queue_empty:
@@ -215,6 +245,8 @@ def build_regular_session_verification(
     reasons = []
     if queue_fill_detected:
         reasons.append("A queue-originated fill action is present; treat as an incident.")
+    if stale_decision_fill_detected:
+        reasons.append("A current-session fill used a prior-session decision bar; treat as stale-queue evidence.")
     if file_errors:
         reasons.append("One or more evidence files could not be parsed cleanly.")
     if expiry_evidence_present:
@@ -246,6 +278,7 @@ def build_regular_session_verification(
         "status": status,
         "assessment": {
             "queue_fill_detected": queue_fill_detected,
+            "stale_decision_fill_detected": stale_decision_fill_detected,
             "expiry_evidence_present": expiry_evidence_present,
             "queue_empty": queue_empty,
             "regular_data_cycle_observed": regular_data_cycle_observed,
@@ -299,6 +332,9 @@ def build_regular_session_verification(
             "stale_outside_rth_expiries": [_audit_event_summary(row) for row in stale_dropped],
             "fill_count": len(fills),
             "fills": [_audit_event_summary(row) for row in fills],
+            "stale_decision_fill_count": len(stale_decision_fills),
+            "stale_decision_fills": [_audit_event_summary(row) for row in stale_decision_fills],
+            "most_recent_regular_open_utc": session_open.isoformat() if session_open else None,
             "outage_events": [_audit_event_summary(row) for row in outage_events],
         },
     }
@@ -306,7 +342,7 @@ def build_regular_session_verification(
 
 def verification_exit_code(report: dict[str, Any]) -> int:
     status = str(report.get("status") or "")
-    if status == "incident_queue_fill_detected":
+    if status.startswith("incident_"):
         return 2
     if status.startswith("review_required"):
         return 1

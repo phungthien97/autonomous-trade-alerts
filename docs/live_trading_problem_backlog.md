@@ -2336,7 +2336,12 @@ grouping/causality/outage presentation without disrupting the baseline.
     inspect manually before drawing conclusions.
   - `incident_queue_fill_detected`: a `queue:<symbol>:filled` action is
     present. Preserve artifacts, pause the worker, and investigate before
-    further trading. A conservative first response is:
+    further trading.
+  - `incident_stale_decision_fill_detected`: a fill inside the current regular
+    session used a prior-session decision-price bar. This is durable audit
+    evidence of a stale/queued decision even if a later worker cycle has
+    already overwritten the latest-cycle action list. Treat it with the same
+    incident response. A conservative first response is:
 
     ```bash
     touch /var/lib/autonomous-trade-alerts/paper/live-worker.pause
@@ -2344,12 +2349,13 @@ grouping/causality/outage presentation without disrupting the baseline.
     ```
 
   The default audit lookback is 72 hours so weekend opens are covered. Run
-  the post-open snapshot promptly because `queue:<symbol>:filled` detection
-  uses the latest-cycle action list, which later cycles can overwrite. The
-  audit's `queue_dropped` rows are the durable positive expiry evidence. A
-  2027-01-02 deployment smoke run wrote only the evidence artifacts and left
-  the live queue/state/cycle/outage/risk/baseline/audit file hashes
-  unchanged.
+  the post-open snapshot promptly because direct `queue:<symbol>:filled`
+  detection uses the latest-cycle action list, which later cycles can
+  overwrite. The audit's `queue_dropped` rows are the durable positive expiry
+  evidence, and prior-session decision-bar fill analysis provides additional
+  durable stale-fill evidence. A 2027-01-02 deployment smoke run wrote only
+  the evidence artifacts and left the live
+  queue/state/cycle/outage/risk/baseline/audit file hashes unchanged.
 
   For the item-7 baseline half of the same review, continue using the
   existing report command documented in item 7; it is intentionally separate
