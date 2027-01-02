@@ -2508,6 +2508,20 @@ grouping/causality/outage presentation without disrupting the baseline.
   whose VPS suite passed `818 passed`; the rehearsal analysis correctly
   reported `waiting_for_regular_data_cycle` from the weekend artifacts.
 
+  Because tmux is not durable across a host reboot, date-guarded user-crontab
+  fallbacks were added after the tmux schedulers. The cron service is active.
+  At 14:10 UTC on January 4,
+  `verification/cron-collect-regular-open-20270104.sh` starts the same
+  collector if it is not already holding its lock; at 17:12 UTC,
+  `verification/cron-analyze-regular-open-20270104.sh` starts the same
+  analyzer if needed. Both wrappers exit unless the UTC date is exactly
+  `2027-01-04`, so the annually matching cron time is inert after this use.
+  The wrong-date wrapper path was smoke-tested with exit 0; shell syntax
+  passed; the installed entries are visible in `crontab -l` under the comment
+  `regular-open-verification-20270104`. This backup scheduling mechanism is
+  read-only with respect to trading state in the same sense as the underlying
+  collector/analyzer.
+
   For the item-7 baseline half of the same review, continue using the
   existing report command documented in item 7; it is intentionally separate
   because it writes the baseline report artifact and can perform benchmark
@@ -3785,7 +3799,8 @@ are numbered here so future audits do not lose them.
   preserves that freshness evidence in timestamped artifacts, and the
   `regular-open-verify-20270104` tmux collector is scheduled to capture the
   2027-01-04 open and first hourly transition without relying on manual
-  availability.
+  availability; a date-guarded user-crontab fallback can restart the same
+  collector if tmux does not survive until the window.
 
   **Boundary.** This is an hourly-decision input gate, not a claim that the
   system can detect an intra-hour feed stall before the next hourly bar is
