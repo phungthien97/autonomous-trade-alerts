@@ -200,6 +200,7 @@ def test_cli_writes_labelled_evidence_artifacts(tmp_path):
 
     assert result.returncode == 0, result.stderr
     assert "status=no_parked_queue_evidence" in result.stdout
+    assert "hourly_freshness=missing" in result.stdout
     timestamped = [path for path in out_dir.iterdir() if path.name.endswith("-postopen.json") and not path.name.startswith("latest-")]
     assert len(timestamped) == 1
     assert json.loads(timestamped[0].read_text(encoding="utf-8"))["artifact_label"] == "postopen"
@@ -260,3 +261,80 @@ def test_current_session_decision_bar_is_not_stale_queue_evidence(tmp_path):
     assert report["assessment"]["stale_decision_fill_detected"] is False
     assert report["audit"]["stale_decision_fill_count"] == 0
     assert verification_exit_code(report) == 0
+
+
+def _freshness_summary(*, stale: bool = False) -> dict:
+    status = "stale_rejected" if stale else "fresh"
+    problems = ["bar_end_behind_expected_feed_lag"] if stale else []
+    return {
+        "policy": "paper_delayed_accepted",
+        "evaluated_at_utc": "2027-01-05T15:10:00+00:00",
+        "reference_feed_time_utc": "2027-01-05T14:40:00+00:00",
+        "expected_bar_end_at": "2027-01-05T15:00:00+00:00",
+        "checked_symbol_count": 1,
+        "stale_symbol_count": 1 if stale else 0,
+        "stale_symbols": ["AAA"] if stale else [],
+        "symbols": {
+            "AAA": {
+                "bar_end_at": "2027-01-05T14:00:00+00:00" if stale else "2027-01-05T15:00:00+00:00",
+                "status": status,
+                "problems": problems,
+                "age_after_bar_end_seconds": 600.0,
+                "expected_bar_end_lag_seconds": 3600.0 if stale else 0.0,
+            }
+        },
+    }
+
+
+def test_fresh_regular_hourly_metadata_is_preserved_and_assessed(tmp_path):
+    cycle = _rth_cycle()
+    cycle["hourly_price_freshness"] = _freshness_summary()
+    _write_base(tmp_path, last_cycle=cycle)
+
+    report = build_regular_session_verification(
+        tmp_path,
+        ACCOUNT,
+        now=datetime(2027, 1, 5, 15, 12, tzinfo=timezone.utc),
+    )
+
+    assert report["hourly_freshness"]["present"] is True
+    assert report["hourly_freshness"]["policy"] == "paper_delayed_accepted"
+    assert report["hourly_freshness"]["fresh_regular_cycle_observed"] is True
+    assert report["hourly_freshness"]["stale_rejection_observed"] is False
+    assert report["hourly_freshness"]["symbols"]["AAA"]["status"] == "fresh"
+    assert report["last_cycle"]["hourly_price_freshness"]["expected_bar_end_at"] == "2027-01-05T15:00:00+00:00"
+    assert report["assessment"]["fresh_regular_hourly_cycle_observed"] is True
+
+
+def test_stale_hourly_rejection_metadata_is_preserved_and_assessed(tmp_path):
+    cycle = _rth_cycle()
+    cycle["price_source"] = "ibkr_stale_hourly"
+    cycle["hourly_price_freshness"] = _freshness_summary(stale=True)
+    _write_base(tmp_path, last_cycle=cycle)
+
+    report = build_regular_session_verification(
+        tmp_path,
+        ACCOUNT,
+        now=datetime(2027, 1, 5, 15, 12, tzinfo=timezone.utc),
+    )
+
+    assert report["hourly_freshness"]["stale_rejection_observed"] is True
+    assert report["hourly_freshness"]["fresh_regular_cycle_observed"] is False
+    assert report["hourly_freshness"]["stale_symbols"] == ["AAA"]
+    assert report["hourly_freshness"]["symbols"]["AAA"]["problems"] == ["bar_end_behind_expected_feed_lag"]
+    assert report["assessment"]["stale_hourly_rejection_observed"] is True
+
+
+def test_regular_cycle_without_hourly_metadata_is_explicitly_visible(tmp_path):
+    _write_base(tmp_path, last_cycle=_rth_cycle())
+
+    report = build_regular_session_verification(
+        tmp_path,
+        ACCOUNT,
+        now=datetime(2027, 1, 5, 15, 12, tzinfo=timezone.utc),
+    )
+
+    assert report["hourly_freshness"]["present"] is False
+    assert report["hourly_freshness"]["regular_cycle_missing_metadata"] is True
+    assert report["assessment"]["regular_cycle_missing_hourly_freshness"] is True
+    assert any("lacks hourly freshness metadata" in row for row in report["assessment"]["reasons"])

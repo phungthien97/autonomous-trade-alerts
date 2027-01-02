@@ -213,6 +213,25 @@ def build_regular_session_verification(
     regular_data_cycle_observed = bool(
         cycle_in_rth and price_source and price_source != "ibkr_unavailable"
     )
+    raw_freshness = last_cycle.get("hourly_price_freshness")
+    freshness = raw_freshness if isinstance(raw_freshness, dict) else {}
+    freshness_symbols = freshness.get("symbols") if isinstance(freshness.get("symbols"), dict) else {}
+    stale_hourly_symbols = [
+        str(symbol)
+        for symbol, row in sorted(freshness_symbols.items())
+        if isinstance(row, dict) and row.get("status") != "fresh"
+    ]
+    freshness_present = bool(freshness)
+    fresh_regular_hourly_cycle_observed = bool(
+        regular_data_cycle_observed
+        and freshness_present
+        and not stale_hourly_symbols
+        and price_source != "ibkr_stale_hourly"
+    )
+    stale_hourly_rejection_observed = bool(
+        freshness_present and (stale_hourly_symbols or price_source == "ibkr_stale_hourly")
+    )
+    regular_cycle_missing_hourly_freshness = bool(regular_data_cycle_observed and not freshness_present)
 
     assets = state.get("assets") if isinstance(state.get("assets"), dict) else {}
     shares = {
@@ -255,6 +274,12 @@ def build_regular_session_verification(
         reasons.append("Parked queue rows are still present in queue.json.")
     if not regular_data_cycle_observed:
         reasons.append("No regular-session cycle with broker market data is visible yet.")
+    if fresh_regular_hourly_cycle_observed:
+        reasons.append("Hourly freshness metadata shows a fresh regular-session decision snapshot.")
+    if stale_hourly_rejection_observed:
+        reasons.append("Hourly freshness metadata shows a stale-input rejection; inspect whether that rejection was expected.")
+    if regular_cycle_missing_hourly_freshness:
+        reasons.append("A regular data cycle lacks hourly freshness metadata; review the item-41 deployment evidence.")
     if not expiry_evidence_present and queue_empty and regular_data_cycle_observed:
         reasons.append("Queue is empty but no parked-row expiry evidence exists; this may mean no row was parked.")
     if not reasons:
@@ -282,9 +307,26 @@ def build_regular_session_verification(
             "expiry_evidence_present": expiry_evidence_present,
             "queue_empty": queue_empty,
             "regular_data_cycle_observed": regular_data_cycle_observed,
+            "fresh_regular_hourly_cycle_observed": fresh_regular_hourly_cycle_observed,
+            "stale_hourly_rejection_observed": stale_hourly_rejection_observed,
+            "regular_cycle_missing_hourly_freshness": regular_cycle_missing_hourly_freshness,
             "reasons": reasons,
         },
         "file_errors": file_errors,
+        "hourly_freshness": {
+            "present": freshness_present,
+            "policy": freshness.get("policy"),
+            "evaluated_at_utc": freshness.get("evaluated_at_utc"),
+            "reference_feed_time_utc": freshness.get("reference_feed_time_utc"),
+            "expected_bar_end_at": freshness.get("expected_bar_end_at"),
+            "checked_symbol_count": freshness.get("checked_symbol_count"),
+            "stale_symbol_count": freshness.get("stale_symbol_count"),
+            "stale_symbols": freshness.get("stale_symbols") if isinstance(freshness.get("stale_symbols"), list) else stale_hourly_symbols,
+            "symbols": freshness_symbols,
+            "fresh_regular_cycle_observed": fresh_regular_hourly_cycle_observed,
+            "stale_rejection_observed": stale_hourly_rejection_observed,
+            "regular_cycle_missing_metadata": regular_cycle_missing_hourly_freshness,
+        },
         "operations": {
             "worker_pause_file_present": (Path(state_root) / "live-worker.pause").exists(),
             "integrity_incident_present": (live_dir / "integrity_incident.json").exists(),
@@ -302,6 +344,7 @@ def build_regular_session_verification(
             "skipped": last_cycle.get("skipped"),
             "rth_ok": last_cycle.get("rth_ok"),
             "price_source": last_cycle.get("price_source"),
+            "hourly_price_freshness": raw_freshness if isinstance(raw_freshness, dict) else None,
             "timestamp_in_regular_session": cycle_in_rth,
             "actions": actions,
             "queue_expired_actions": queue_expired_actions,

@@ -68,16 +68,25 @@ def main(argv: list[str] | None = None) -> int:
     audit = report.get("audit") or {}
     cycle = report.get("last_cycle") or {}
     assessment = report.get("assessment") or {}
+    freshness = report.get("hourly_freshness") or {}
+    stale_symbols = freshness.get("stale_symbols")
+    if not freshness.get("present"):
+        freshness_state = "missing"
+    elif freshness.get("stale_rejection_observed") or (isinstance(stale_symbols, list) and stale_symbols):
+        freshness_state = "stale_rejected"
+    else:
+        freshness_state = "fresh"
     print(
         "status={status} queue_rows={queue_rows} stale_expiry_evidence={expiry} "
         "stale_decision_fills={stale_fills} queue_fill_detected={fill} "
-        "regular_data_cycle={regular} last_cycle={at}".format(
+        "regular_data_cycle={regular} hourly_freshness={freshness} last_cycle={at}".format(
             status=report.get("status"),
             queue_rows=queue.get("row_count"),
             expiry=audit.get("stale_outside_rth_expiry_count"),
             stale_fills=audit.get("stale_decision_fill_count"),
             fill=str(bool(assessment.get("queue_fill_detected"))).lower(),
             regular=str(bool(assessment.get("regular_data_cycle_observed"))).lower(),
+            freshness=freshness_state,
             at=cycle.get("at_utc"),
         )
     )
