@@ -694,6 +694,37 @@ def test_matrix_reports_recursive_next_open_metrics():
     assert "recursive next-open simulation" in report["execution_model"]
 
 
+def test_matrix_reports_nonstandard_session_coverage():
+    close_times = []
+    open_times = []
+    for day, count in ((4, 7), (5, 3)):
+        for slot in range(count):
+            hour = 10 + slot
+            close_times.append(datetime(2027, 1, day, hour, 30, tzinfo=ET))
+            open_times.append(datetime(2027, 1, day, hour - 1 if hour > 10 else 9, 30, tzinfo=ET))
+    bars = {
+        "AAA": SymbolBars(
+            close_times,
+            [100.0] * len(close_times),
+            [100.0] * 20,
+            opens=[100.0] * len(close_times),
+            open_timestamps=open_times,
+        )
+    }
+    report = run_strategy_matrix(
+        bars_by_symbol=bars,
+        variants=[StrategyVariant("hold", 0.03, 0.05)],
+        symbol_settings={},
+        budget_usd=2_000,
+    )
+    quality = report["input_data_quality"]["AAA"]
+    assert quality["evaluation_bar_count"] == 10
+    assert quality["session_bar_counts"]["2027-01-04"] == 7
+    assert quality["session_bar_counts"]["2027-01-05"] == 3
+    assert quality["nonstandard_session_dates"] == ["2027-01-05"]
+    assert quality["open_timestamps_available"] is True
+
+
 def test_recursive_next_open_metrics_are_absent_without_open_prices():
     times = [ts(4, 10), ts(4, 11), ts(4, 12)]
     bars = {"AAA": SymbolBars(times, [101.5, 101.5, 101.5], [100.0] * 20)}

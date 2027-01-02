@@ -979,9 +979,14 @@ grouping/causality/outage presentation without disrupting the baseline.
     split-adjusted share units; it does not wait for payment dates, model
     cash-in-lieu split residuals, or exactly reproduce pre-split whole-share
     rounding. Yahoo bar-start labels are converted to inferred regular-session
-    bar-end decision times in the harness; shortened-session inference is
-    approximate. The primary same-close execution model remains a research
-    approximation. The report now also includes two next-open sensitivities:
+    bar-end decision times in the harness. Shortened sessions are a data
+    coverage limitation, not merely a timestamp approximation: in the tested
+    2026 early-close sessions Yahoo hourly data ended with the 11:30-start /
+    inferred 12:30-end bar and omitted the final 12:30-13:00 ET half hour.
+    Matrix reports expose per-symbol `session_bar_counts` and
+    `nonstandard_session_dates` under `input_data_quality` so those incomplete
+    sessions are visible. The primary same-close execution model remains a
+    research approximation. The report now also includes two next-open sensitivities:
     a first-order repricing of each logged close-mode order at the next hourly
     open, and a recursive simulation in which close-generated orders fill at
     the next hourly open and the resulting cash, share, cost-basis, exit, and

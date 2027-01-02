@@ -1018,6 +1018,29 @@ def _metrics_row(symbol: str, result: ControlledSimulationResult) -> dict[str, A
     }
 
 
+def _input_data_quality(bars_by_symbol: Mapping[str, SymbolBars]) -> dict[str, Any]:
+    """Summarize session coverage limitations in the effective input bars."""
+    quality: dict[str, Any] = {}
+    for symbol, bars in bars_by_symbol.items():
+        bar_times = bars.open_timestamps if bars.open_timestamps is not None else bars.timestamps
+        counts: dict[date, int] = {}
+        for ts in bar_times:
+            day = _bar_local_date(ts)
+            counts[day] = counts.get(day, 0) + 1
+        ordered_counts = {day.isoformat(): counts[day] for day in sorted(counts)}
+        quality[str(symbol).upper()] = {
+            "evaluation_bar_count": len(bars.closes),
+            "session_bar_counts": ordered_counts,
+            "nonstandard_session_dates": [
+                day.isoformat() for day in sorted(counts) if counts[day] != 7
+            ],
+            "open_timestamps_available": bars.open_timestamps is not None,
+            "first_decision_timestamp": bars.timestamps[0].isoformat() if bars.timestamps else None,
+            "last_decision_timestamp": bars.timestamps[-1].isoformat() if bars.timestamps else None,
+        }
+    return quality
+
+
 def run_strategy_matrix(
     *,
     bars_by_symbol: Mapping[str, SymbolBars],
@@ -1297,6 +1320,7 @@ def run_strategy_matrix(
         "sleeve_count": sleeves,
         "sleeve_budget_usd": sleeve_budget,
         "symbols": symbols,
+        "input_data_quality": _input_data_quality(bars_by_symbol),
         "corporate_action_model": (
             "Yahoo split-adjusted closes plus ex-date cash dividends in matching split-adjusted share units"
             if corporate_actions_included else "not included"
