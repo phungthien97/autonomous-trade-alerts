@@ -197,6 +197,10 @@ def test_write_strategy_study_outputs_writes_window_and_summary_files(tmp_path):
     assert snapshot["opens"] is None
     assert snapshot["highs"] == [101.0] * 5
     assert snapshot["lows"] == [99.0] * 5
+    assert snapshot["bar_alignment"] == "yahoo_hourly"
+    assert snapshot["live_alignment_incomplete_bar_count"] == 0
+    assert snapshot["live_alignment_missing_component_count"] == 0
+    assert snapshot["live_alignment_unexpected_component_count"] == 0
     assert snapshot["estimated_shortened_session_dates"] == []
     assert snapshot["skipped_shortened_session_dates"] == []
     assert manifest["input_snapshots"] == [{
@@ -232,6 +236,7 @@ def test_input_snapshots_roundtrip_and_replay_without_loader(tmp_path):
     assert len(bars.timestamps) == 5
     assert bars.highs == [101.0] * 5
     assert bars.lows == [99.0] * 5
+    assert bars.bar_alignment == "yahoo_hourly"
 
     def forbidden_loader(symbol, *, start, end):
         raise AssertionError("snapshot replay must not download")
@@ -248,6 +253,37 @@ def test_input_snapshots_roundtrip_and_replay_without_loader(tmp_path):
     assert replay["reports"][0]["variants"][0]["portfolio_return"] == pytest.approx(
         original["reports"][0]["variants"][0]["portfolio_return"]
     )
+
+
+def test_input_snapshots_preserve_ibkr_alignment_metadata(tmp_path):
+    window = StudyWindow("aligned", date(2027, 1, 4), date(2027, 1, 8))
+    times = [datetime(2027, 1, 4, hour, 0, tzinfo=ET) for hour in range(10, 15)]
+    aligned_bars = SymbolBars(
+        times,
+        [100.0] * len(times),
+        [100.0] * 20,
+        bar_alignment="ibkr_aligned",
+        live_alignment_incomplete_bar_count=1,
+        live_alignment_missing_component_count=2,
+        live_alignment_unexpected_component_count=3,
+    )
+    study = run_strategy_matrix_study(
+        windows=[window],
+        symbols=["AAA"],
+        variants=[StrategyVariant("hold", 0.03, 0.05)],
+        symbol_settings={},
+        budget_usd=1_000,
+        bars_loader=lambda symbol, *, start, end: aligned_bars,
+    )
+    write_strategy_study_outputs(study, outdir=tmp_path)
+
+    snapshots = load_symbol_bars_snapshot_dir(tmp_path / "inputs")
+
+    loaded = snapshots[("aligned", "AAA")]
+    assert loaded.bar_alignment == "ibkr_aligned"
+    assert loaded.live_alignment_incomplete_bar_count == 1
+    assert loaded.live_alignment_missing_component_count == 2
+    assert loaded.live_alignment_unexpected_component_count == 3
 
 
 def test_committed_item7_research_spec_and_settings_are_loadable():

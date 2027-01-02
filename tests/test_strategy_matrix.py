@@ -10,6 +10,7 @@ from app.research.strategy_matrix import (
     StrategyVariant,
     SymbolBars,
     _infer_hourly_bar_end_timestamps,
+    aggregate_live_aligned_hourly_rows,
     estimate_next_open_execution_cost,
     run_strategy_matrix,
     simulate_controlled_strategy,
@@ -68,6 +69,109 @@ def test_yahoo_hourly_bar_end_inference_full_and_shortened_sessions():
     short_end = _infer_hourly_bar_end_timestamps(shortened)[-1]
     assert short_end.hour == 13
     assert short_end.minute == 0
+
+
+def test_live_aligned_aggregation_uses_opening_half_hour_then_on_the_hour_bars():
+    raw_rows = []
+
+    def add(day, hour, minute, close):
+        open_price = close - 0.25
+        raw_rows.append((
+            datetime(2027, 1, day, hour, minute, tzinfo=ET),
+            float(close),
+            float(open_price),
+            float(close + 0.5),
+            float(open_price - 0.5),
+        ))
+
+    add(4, 9, 30, 100.0)
+    for hour in range(10, 16):
+        add(4, hour, 0, 100.0 + hour)
+        add(4, hour, 30, 100.5 + hour)
+
+    aggregated, diagnostics = aggregate_live_aligned_hourly_rows(raw_rows)
+
+    assert len(aggregated) == 7
+    assert diagnostics == {
+        "incomplete_bar_count": 0,
+        "missing_component_count": 0,
+        "unexpected_component_count": 0,
+    }
+    assert aggregated[0][0].time().replace(tzinfo=None) == datetime(2027, 1, 4, 9, 30).time()
+    assert aggregated[0][1] == 100.0
+    assert aggregated[1][0].time().replace(tzinfo=None) == datetime(2027, 1, 4, 10, 0).time()
+    assert aggregated[1][1] == 110.5
+    assert aggregated[1][2] == 109.75
+    assert aggregated[1][3] == 111.0
+    assert aggregated[1][4] == 109.25
+    ends = _infer_hourly_bar_end_timestamps([row[0] for row in aggregated])
+    assert [row.time().replace(tzinfo=None) for row in ends[:2]] == [
+        datetime(2027, 1, 4, 10, 0).time(),
+        datetime(2027, 1, 4, 11, 0).time(),
+    ]
+    assert ends[-1].time().replace(tzinfo=None) == datetime(2027, 1, 4, 16, 0).time()
+
+
+def test_live_aligned_aggregation_builds_full_final_hour_on_early_close():
+    raw_rows = []
+    for hour, minute in [(9, 30), (10, 0), (10, 30), (11, 0), (11, 30), (12, 0), (12, 30)]:
+        close = 100.0 + hour + minute / 100.0
+        raw_rows.append((
+            datetime(2027, 11, 26, hour, minute, tzinfo=ET),
+            close,
+            close - 0.1,
+            close + 0.2,
+            close - 0.2,
+        ))
+
+    aggregated, diagnostics = aggregate_live_aligned_hourly_rows(raw_rows)
+
+    assert len(aggregated) == 4
+    assert diagnostics["incomplete_bar_count"] == 0
+    assert aggregated[-1][0].time().replace(tzinfo=None) == datetime(2027, 11, 26, 12, 0).time()
+    assert aggregated[-1][1] == pytest.approx(112.3)
+    ends = _infer_hourly_bar_end_timestamps([row[0] for row in aggregated])
+    assert ends[-1].time().replace(tzinfo=None) == datetime(2027, 11, 26, 13, 0).time()
+
+
+def test_load_yahoo_symbol_bars_can_aggregate_live_aligned_recent_half_hour_bars(monkeypatch):
+    rows = []
+    for day in (4, 5, 6, 7):
+        sequence = 0
+        for hour, minute in [(9, 30)] + [(hour, minute) for hour in range(10, 16) for minute in (0, 30)]:
+            close = 100.0 + day + sequence / 100.0
+            rows.append({
+                "Datetime": datetime(2027, 1, day, hour, minute, tzinfo=ET),
+                "Open": close - 0.2,
+                "High": close + 0.4,
+                "Low": close - 0.4,
+                "Close": close,
+            })
+            sequence += 1
+
+    def fake_half_hourly(symbol, *, start, end):
+        return pd.DataFrame(rows)
+
+    monkeypatch.setattr("app.research.strategy_matrix.download_half_hourly", fake_half_hourly)
+    eval_day = datetime(2027, 1, 7).date()
+    bars = load_yahoo_symbol_bars(
+        "AAA",
+        start=eval_day,
+        end=eval_day,
+        complete_shortened_sessions=True,
+        bar_alignment="ibkr_aligned",
+    )
+
+    assert bars.bar_alignment == "ibkr_aligned"
+    assert len(bars.closes) == 7
+    assert bars.live_alignment_incomplete_bar_count == 0
+    assert bars.open_timestamps[0].time().replace(tzinfo=None) == datetime(2027, 1, 7, 9, 30).time()
+    assert bars.timestamps[0].time().replace(tzinfo=None) == datetime(2027, 1, 7, 10, 0).time()
+    assert bars.timestamps[1].time().replace(tzinfo=None) == datetime(2027, 1, 7, 11, 0).time()
+    assert bars.timestamps[-1].time().replace(tzinfo=None) == datetime(2027, 1, 7, 16, 0).time()
+    assert bars.closes[0] == pytest.approx(107.0)
+    assert bars.closes[1] == pytest.approx(107.02)
+    assert len(bars.seed_closes) == 20
 
 
 def test_load_yahoo_symbol_bars_converts_bar_starts_to_decision_bar_ends(monkeypatch):

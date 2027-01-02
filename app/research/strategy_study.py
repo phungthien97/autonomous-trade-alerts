@@ -93,6 +93,10 @@ def symbol_bars_snapshot(symbol: str, bars: SymbolBars, *, window: StudyWindow) 
             for day, ratio in sorted(bars.splits_by_date.items())
         },
         "corporate_actions_enabled": bool(bars.corporate_actions_enabled),
+        "bar_alignment": bars.bar_alignment,
+        "live_alignment_incomplete_bar_count": bars.live_alignment_incomplete_bar_count,
+        "live_alignment_missing_component_count": bars.live_alignment_missing_component_count,
+        "live_alignment_unexpected_component_count": bars.live_alignment_unexpected_component_count,
         "estimated_shortened_session_dates": [
             day.isoformat() for day in bars.estimated_shortened_session_dates
         ],
@@ -141,6 +145,9 @@ def load_symbol_bars_snapshot(path: Path) -> tuple[tuple[str, str], SymbolBars]:
         raise ValueError(f"input snapshot evaluation count mismatch: {path}")
     if data.get("seed_close_count") is not None and int(data["seed_close_count"]) != len(seed_closes):
         raise ValueError(f"input snapshot seed count mismatch: {path}")
+    bar_alignment = str(data.get("bar_alignment") or "yahoo_hourly")
+    if bar_alignment not in {"yahoo_hourly", "ibkr_aligned"}:
+        raise ValueError(f"unsupported bar alignment in input snapshot: {path}")
     bars = SymbolBars(
         decision_timestamps,
         closes,
@@ -169,6 +176,10 @@ def load_symbol_bars_snapshot(path: Path) -> tuple[tuple[str, str], SymbolBars]:
             [datetime.fromisoformat(str(ts)) for ts in open_timestamps]
             if open_timestamps is not None else None
         ),
+        bar_alignment=bar_alignment,
+        live_alignment_incomplete_bar_count=int(data.get("live_alignment_incomplete_bar_count") or 0),
+        live_alignment_missing_component_count=int(data.get("live_alignment_missing_component_count") or 0),
+        live_alignment_unexpected_component_count=int(data.get("live_alignment_unexpected_component_count") or 0),
     )
     return (label, symbol), bars
 
@@ -480,6 +491,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--include-orders", action="store_true")
     parser.add_argument("--corporate-actions", action="store_true", help="Model ex-date cash dividends in request-matched split units")
     parser.add_argument("--complete-shortened-sessions", action="store_true", help="Estimate omitted final 12:30-13:00 early-close bars from daily closes")
+    parser.add_argument("--bar-alignment", choices=("yahoo_hourly", "ibkr_aligned"), default="yahoo_hourly", help="Use direct Yahoo hourly bars or aggregate recent Yahoo 30-minute bars to production IBKR boundaries")
     parser.add_argument("--intrabar-hard-stops", action="store_true", help="Use hourly lows for recursive hard-stop sensitivity")
     parser.add_argument("--use-input-snapshots", type=Path, help="Replay inputs from a prior study inputs/ directory instead of downloading Yahoo data")
     parser.add_argument("--outdir", type=Path, required=True)
@@ -502,6 +514,7 @@ def main(argv: list[str] | None = None) -> int:
         load_yahoo_symbol_bars,
         include_corporate_actions=args.corporate_actions,
         complete_shortened_sessions=args.complete_shortened_sessions,
+        bar_alignment=args.bar_alignment,
     )
     input_snapshots = None
     if args.use_input_snapshots is not None:

@@ -19,7 +19,7 @@ from app.atomic import write_text_atomic
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
-from app.data import download_daily_actions, download_hourly
+from app.data import download_daily_actions, download_half_hourly, download_hourly
 from app.fees import FeeSchedule, default_ibkr_us_stock_schedule, ibkr_us_stock_schedule
 from app.live.config import load_live_config
 from app.live.session import trading_seconds_between
@@ -71,6 +71,10 @@ class SymbolBars:
     skipped_shortened_session_dates: list[date] = field(default_factory=list)
     highs: list[float] | None = None
     lows: list[float] | None = None
+    bar_alignment: str = "yahoo_hourly"
+    live_alignment_incomplete_bar_count: int = 0
+    live_alignment_missing_component_count: int = 0
+    live_alignment_unexpected_component_count: int = 0
 
 
 @dataclass
@@ -1011,6 +1015,64 @@ def _dividends_in_split_adjusted_units(
     return adjusted
 
 
+def aggregate_live_aligned_hourly_rows(
+    raw_rows: Sequence[tuple[datetime, float, float, float, float]],
+) -> tuple[list[tuple[datetime, float, float, float, float]], dict[str, int]]:
+    """Aggregate Yahoo 30-minute rows to the production IBKR hourly boundaries.
+
+    IBKR ``1 hour`` regular-session bars start with the 09:30-10:00 opening
+    half hour and then use 10:00-11:00 through 15:00-16:00. On an early close
+    the final complete production-aligned bar is 12:00-13:00. Yahoo's direct
+    hourly series instead uses 09:30-10:30 and then half-hour-shifted hourly
+    boundaries, so the direct series cannot answer the production-alignment
+    sensitivity question.
+    """
+    by_day: dict[date, list[tuple[datetime, float, float, float, float]]] = {}
+    for row in raw_rows:
+        by_day.setdefault(_bar_local_date(row[0]), []).append(row)
+    aggregated: list[tuple[datetime, float, float, float, float]] = []
+    incomplete_bars = 0
+    missing_components = 0
+    unexpected_components = 0
+    for _day, rows in sorted(by_day.items()):
+        rows = sorted(rows, key=lambda row: row[0])
+
+        def local_time(ts: datetime) -> time:
+            local = ts.astimezone(ET) if isinstance(ts, datetime) and ts.tzinfo else ts.replace(tzinfo=ET)
+            return local.time().replace(tzinfo=None)
+
+        rows_by_time: dict[time, tuple[datetime, float, float, float, float]] = {}
+        for row in rows:
+            rows_by_time[local_time(row[0])] = row
+        latest = max(rows_by_time) if rows_by_time else time(0, 0)
+        final_hour = 12 if latest <= time(12, 30) else 15
+        groups: list[tuple[time, ...]] = [(time(9, 30),)]
+        for hour in range(10, final_hour + 1):
+            groups.append((time(hour, 0), time(hour, 30)))
+        expected = {component for group in groups for component in group}
+        unexpected_components += sum(1 for component in rows_by_time if component not in expected)
+        for group in groups:
+            missing = [component for component in group if component not in rows_by_time]
+            if missing:
+                incomplete_bars += 1
+                missing_components += len(missing)
+                continue
+            constituents = [rows_by_time[component] for component in group]
+            aggregated.append((
+                constituents[0][0],
+                float(constituents[-1][1]),
+                float(constituents[0][2]),
+                max(float(row[3]) for row in constituents),
+                min(float(row[4]) for row in constituents),
+            ))
+    aggregated.sort(key=lambda row: row[0])
+    return aggregated, {
+        "incomplete_bar_count": incomplete_bars,
+        "missing_component_count": missing_components,
+        "unexpected_component_count": unexpected_components,
+    }
+
+
 def _infer_hourly_bar_end_timestamps(timestamps: Sequence[datetime]) -> list[datetime]:
     """Infer decision-time bar ends from Yahoo's bar-start hourly timestamps.
 
@@ -1141,6 +1203,7 @@ def load_yahoo_symbol_bars(
     end: date,
     include_corporate_actions: bool = False,
     complete_shortened_sessions: bool = False,
+    bar_alignment: str = "yahoo_hourly",
 ) -> SymbolBars:
     """Download RTH hourly bars plus the preceding 20-bar seed window.
 
@@ -1151,12 +1214,25 @@ def load_yahoo_symbol_bars(
     share units; prices are not adjusted a second time. Dividend cash is still
     credited on the ex-date rather than the payment date, and whole-share
     sizing remains approximate across split boundaries. When
-    ``complete_shortened_sessions`` is enabled, the final omitted 12:30-13:00
-    early-close bar is estimated from the daily close plus the prior hourly
-    close as its open, after reconciling request-dependent split units.
+    ``complete_shortened_sessions`` is enabled for direct Yahoo hourly bars,
+    the final omitted 12:30-13:00 early-close bar is estimated from the daily
+    close plus the prior hourly close as its open, after reconciling
+    request-dependent split units.
+
+    ``bar_alignment='ibkr_aligned'`` instead downloads Yahoo 30-minute bars
+    and aggregates them to production IBKR boundaries (09:30-10:00, then
+    on-the-hour bars). Yahoo 30-minute history is limited to a recent short
+    window, so this mode is a sensitivity input rather than a replacement for
+    the multi-year hourly matrix. Early-close completion is unnecessary in
+    that mode because the observed 12:30 half-hour component is present.
     """
+    if bar_alignment not in {"yahoo_hourly", "ibkr_aligned"}:
+        raise ValueError("bar_alignment must be 'yahoo_hourly' or 'ibkr_aligned'")
+    use_ibkr_alignment = bar_alignment == "ibkr_aligned"
+    complete_shortened = bool(complete_shortened_sessions and not use_ibkr_alignment)
     fetch_start = start - timedelta(days=21)
-    frame = download_hourly(symbol, start=fetch_start.isoformat(), end=(end + timedelta(days=1)).isoformat())
+    downloader = download_half_hourly if use_ibkr_alignment else download_hourly
+    frame = downloader(symbol, start=fetch_start.isoformat(), end=(end + timedelta(days=1)).isoformat())
     high_low_available = "High" in frame.columns and "Low" in frame.columns
     high_source = frame["High"] if "High" in frame.columns else frame["Close"]
     low_source = frame["Low"] if "Low" in frame.columns else frame["Close"]
@@ -1167,6 +1243,13 @@ def load_yahoo_symbol_bars(
         )
         if is_regular_hours_hourly_timestamp(ts)
     ]
+    alignment_diagnostics = {
+        "incomplete_bar_count": 0,
+        "missing_component_count": 0,
+        "unexpected_component_count": 0,
+    }
+    if use_ibkr_alignment:
+        raw_rows, alignment_diagnostics = aggregate_live_aligned_hourly_rows(raw_rows)
     timestamps = [row[0] for row in raw_rows]
     closes = [row[1] for row in raw_rows]
     opens = [row[2] for row in raw_rows]
@@ -1176,7 +1259,7 @@ def load_yahoo_symbol_bars(
     splits: dict[date, float] = {}
     daily_closes: dict[date, float] = {}
     action_frame = None
-    if include_corporate_actions or complete_shortened_sessions:
+    if include_corporate_actions or complete_shortened:
         # Fetch actions through the current date as well so the loader can
         # distinguish splits inside the hourly request from later splits that
         # affect daily-bar units but not the downloaded hourly-bar units.
@@ -1204,7 +1287,7 @@ def load_yahoo_symbol_bars(
         dividends = _dividends_in_split_adjusted_units(raw_dividends, request_adjusted_splits)
     estimated_dates: list[date] = []
     skipped_dates: list[date] = []
-    if complete_shortened_sessions:
+    if complete_shortened:
         hourly_unit_daily_closes = _daily_closes_in_hourly_units(
             daily_closes,
             raw_splits,
@@ -1255,6 +1338,10 @@ def load_yahoo_symbol_bars(
         skipped_shortened_session_dates=eval_skipped_dates,
         highs=eval_highs if high_low_available else None,
         lows=eval_lows if high_low_available else None,
+        bar_alignment=bar_alignment,
+        live_alignment_incomplete_bar_count=int(alignment_diagnostics.get("incomplete_bar_count") or 0),
+        live_alignment_missing_component_count=int(alignment_diagnostics.get("missing_component_count") or 0),
+        live_alignment_unexpected_component_count=int(alignment_diagnostics.get("unexpected_component_count") or 0),
     )
 
 
@@ -1335,6 +1422,10 @@ def _input_data_quality(bars_by_symbol: Mapping[str, SymbolBars]) -> dict[str, A
             ],
             "open_timestamps_available": bars.open_timestamps is not None,
             "high_low_available": bars.highs is not None and bars.lows is not None,
+            "bar_alignment": bars.bar_alignment,
+            "live_alignment_incomplete_bar_count": bars.live_alignment_incomplete_bar_count,
+            "live_alignment_missing_component_count": bars.live_alignment_missing_component_count,
+            "live_alignment_unexpected_component_count": bars.live_alignment_unexpected_component_count,
             "estimated_shortened_session_dates": [
                 day.isoformat() for day in bars.estimated_shortened_session_dates
             ],
@@ -1783,6 +1874,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--include-orders", action="store_true")
     parser.add_argument("--corporate-actions", action="store_true", help="Model ex-date cash dividends in request-matched split units")
     parser.add_argument("--complete-shortened-sessions", action="store_true", help="Estimate omitted final 12:30-13:00 early-close bars from daily closes")
+    parser.add_argument("--bar-alignment", choices=("yahoo_hourly", "ibkr_aligned"), default="yahoo_hourly", help="Use direct Yahoo hourly bars or aggregate recent Yahoo 30-minute bars to production IBKR boundaries")
     parser.add_argument("--intrabar-hard-stops", action="store_true", help="Use hourly lows for recursive hard-stop sensitivity")
     args = parser.parse_args(argv)
 
@@ -1804,6 +1896,7 @@ def main(argv: list[str] | None = None) -> int:
             end=args.end,
             include_corporate_actions=args.corporate_actions,
             complete_shortened_sessions=args.complete_shortened_sessions,
+            bar_alignment=args.bar_alignment,
         )
         for symbol in symbols
     }

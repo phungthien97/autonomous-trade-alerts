@@ -11,12 +11,12 @@ def hourly_limit_start_date() -> str:
     return str((datetime.now(timezone.utc) - timedelta(days=729)).date())
 
 
-def download_hourly(symbol: str, start: str, end: str) -> pd.DataFrame:
+def _download_intraday(symbol: str, start: str, end: str, *, interval: str) -> pd.DataFrame:
     df = yf.download(
         symbol,
         start=start,
         end=end,
-        interval="60m",
+        interval=interval,
         auto_adjust=False,
         progress=False,
         prepost=False,
@@ -29,6 +29,15 @@ def download_hourly(symbol: str, start: str, end: str) -> pd.DataFrame:
     df["Datetime"] = pd.to_datetime(df["Datetime"], utc=True)
     df["TradeDate"] = df["Datetime"].dt.date
     return df.sort_values("Datetime").reset_index(drop=True)
+
+
+def download_hourly(symbol: str, start: str, end: str) -> pd.DataFrame:
+    return _download_intraday(symbol, start, end, interval="60m")
+
+
+def download_half_hourly(symbol: str, start: str, end: str) -> pd.DataFrame:
+    """Yahoo 30-minute bars; availability is much shorter than hourly history."""
+    return _download_intraday(symbol, start, end, interval="30m")
 
 
 def download_daily_actions(symbol: str, start: str, end: str) -> pd.DataFrame:
