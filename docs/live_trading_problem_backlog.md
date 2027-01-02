@@ -2847,7 +2847,10 @@ are numbered here so future audits do not lose them.
   **Production evidence.** Gateway health automatically restarted Gateway at
   `2027-01-02T00:00:08Z`; the health log immediately returned to
   `status=OK port4002=1 api_ok=1`, the launcher recorded
-  `authenticated=true`, and the worker timer was re-enabled. The follow-on
+  `Passed pwd authentication` and `authenticated=true`, and the worker timer
+  was re-enabled. That later password-path success means the earlier
+  token-path `Unrecognized Username or Password` dialog was not proof that
+  the stored paper password was wrong. The follow-on
   deployment to `07aa8af` completed successfully with `704 passed in
   19.77s`, a clean exact-commit checkout, active timers/Gateway/dashboard,
   and no worker pause file. The wait loop was not naturally re-exercised in

@@ -152,6 +152,8 @@ Dashboard rebalance and reduce-to-budget actions acquire the shared maintenance 
 
 Gateway health uses the same maintenance lock before restarting an unhealthy Gateway. A port-up API failure is confirmed with a second probe first. If order-capable maintenance holds the lock, automatic recovery is deferred and the health log/email explicitly report `restart_skipped_maintenance=1`; this avoids restarting Gateway underneath a live broker-order sequence because of a false or transient probe. If maintenance remains continuously locked beyond the bounded 30-minute grace, health treats it as potentially wedged and proceeds with an explicit breakglass restart, reported as `restart_forced_after_maintenance_grace=1`. When the lock is free, health holds it through the restart/reverification critical section so a manual order action cannot begin halfway through Gateway recovery.
 
+An `Unrecognized Username or Password` dialog during Gateway's scheduled token AutoRestart is not by itself proof that the stored paper password is wrong. The decisive credential evidence is a later password-path launcher login: if it records `Passed pwd authentication` / `authenticated=true` and the API becomes healthy, do not rotate credentials merely because the token-path dialog appeared.
+
 ## Item-#7 measured baseline reset
 
 The item-#7 baseline uses a clean virtual $10,000 whole-share Paper wallet. The reset is an explicit operational action, not part of normal deployment, because it flattens current bot positions and rewrites mutable experiment state after archiving it.
