@@ -257,3 +257,26 @@ def test_sudo_reduction_transition_is_confirmed_exact_and_fail_closed() -> None:
     assert r"ubuntu[[:space:]]+ALL=\(ALL\)[[:space:]]+NOPASSWD" in script
     assert "systemctl enable" not in script
     assert "manage-unit-files" not in script
+
+
+def test_gateway_bootstrap_uses_reviewed_pinned_artifacts() -> None:
+    bootstrap = (DEPLOY / "install_gateway_ibc.sh").read_text(encoding="utf-8")
+    assert 'IB_GATEWAY_VERSION="10.50.1e"' in bootstrap
+    assert 'IBC_VERSION="3.24.2"' in bootstrap
+    assert "6c55775003698accc78b52df49092128143f1360fdef4f52cce977a1d377d28f" in bootstrap
+    assert "cc097ca1dfa75413a5fbe02e4743050af15f3308eb6a97c769b3cff9850c80c5" in bootstrap
+    assert "ba4a359e7c55ad000074fb71a10323eb0886764fef45b1fe4d164a47b2a78365" in bootstrap
+    assert "releases/latest" not in bootstrap
+    assert "download2.interactivebrokers.com/installers/ibgateway/stable-standalone" not in bootstrap
+    assert "verify_sha256" in bootstrap
+    assert 'grep -Fq "$IB_GATEWAY_BUILD"' in bootstrap
+    assert 'run as the ubuntu service user, not root' in bootstrap
+    assert 'install -d -o ubuntu -g ubuntu /opt/ibc' in bootstrap
+    assert 'cp /opt/ibc/gatewaystart.sh "$launcher_tmp"' in bootstrap
+    assert 'mv "$launcher_tmp" "$HOME/ibc/gatewaystart.sh"' in bootstrap
+    assert '"TRADING_MODE": "paper"' in bootstrap
+    assert 'grep -qx "TWS_MAJOR_VRSN=$IB_GATEWAY_MAJOR"' in bootstrap
+
+    readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
+    assert "IB Gateway `10.50.1e`, and IBC `3.24.2`" in readme
+    assert "The hash, not the mirror hostname, is the installation authority" in readme

@@ -72,6 +72,7 @@ Priority meanings:
 | 40 | P1 | Done | Benchmark endpoint valuation relied on delayed worker marks | Complete independent raw-close endpoint revaluation is now preferred, with transparent worker fallback and explicit non-fill cash limitations. |
 | 41 | P1 | In progress | Hourly decision bars lacked freshness enforcement | Feed-lag-aware Paper/Live fail-closed validation is implemented and deployed; regular-session production evidence is pending. |
 | 42 | P1 | Done | Early-close sessions are treated as full regular sessions | Reviewed NYSE early-close calendar now drives session gates, measurement close times, freshness expectations, and last-moment real-order checks. |
+| 43 | P2 | Done | Gateway/IBC bootstrap used floating unpinned artifacts | Host bootstrap now pins and verifies the exact production Gateway/IBC artifact versions and hashes. |
 
 Keep this table synchronized whenever a numbered item changes state.
 
@@ -3884,6 +3885,81 @@ are numbered here so future audits do not lose them.
 
 ---
 
+- [x] **43. P2 — Gateway/IBC bootstrap used floating unpinned artifacts — CLOSED**
+
+  **Finding.** `deploy/ibgateway/install_gateway_ibc.sh` previously downloaded
+  IBKR's unversioned current stable Linux installer and then queried GitHub's
+  floating `latest` IBC release. Neither artifact was hash-verified before
+  execution or extraction. IBKR replaces the unversioned stable installer when
+  a new build is published, so a future bare-metal rebuild could silently use
+  a different Gateway/IBC pair from the production-reviewed baseline and would
+  have no immutable artifact contract. This did not affect the already-running
+  production Gateway; it was a host-bootstrap reproducibility and supply-chain
+  gap.
+
+  **Production baseline evidence.** The production host currently runs IB
+  Gateway build `10.50.1e` (`Build 10.50.1e, Aug 25, 2026` in the launcher and
+  install4j metadata) and IBC `3.24.2`. The original production-cached IB
+  Gateway installer, downloaded from IBKR on 2026-09-23, has SHA-256
+  `6c55775003698accc78b52df49092128143f1360fdef4f52cce977a1d377d28f`. The
+  production-cached IBC zip has SHA-256
+  `cc097ca1dfa75413a5fbe02e4743050af15f3308eb6a97c769b3cff9850c80c5`, exactly
+  matching the upstream `IBCLinux-3.24.2.zip` release asset digest. The
+  extracted production `IBC.jar` hash is
+  `ba4a359e7c55ad000074fb71a10323eb0886764fef45b1fe4d164a47b2a78365`.
+
+  IBKR does not publish a stable versioned archival URL for older Linux
+  Gateway installers. Independent public mirrors of the `10.50.1e` x64
+  installer publish the same SHA-256 as the production-cached official
+  installer, so the bootstrap can use a mirror as transport while treating the
+  reviewed hash—not the mirror hostname—as the artifact authority.
+
+  **Resolution.** `install_gateway_ibc.sh` now:
+
+  - pins IB Gateway `10.50.1e` and IBC `3.24.2` in reviewed constants;
+  - reuses an existing cached artifact only when its hash exactly matches;
+  - downloads to a temporary file, verifies SHA-256 before rename, and never
+    executes or extracts an unverified artifact;
+  - verifies the installed Gateway build string and IBC version/jar hash;
+  - uses IBC's exact `3.24.2` release asset rather than the floating
+    latest-release API;
+  - seeds a missing home `gatewaystart.sh` from the verified template with the
+    exact production Paper variables, without overwriting an existing
+    launcher; existing launchers must match the pinned Gateway major version
+    and Paper mode;
+  - requires the ubuntu service user plus an ubuntu-writable `/opt/ibc` and
+    prints the host-administrator preparation command when that boundary is
+    not already present;
+  - keeps the existing safe `AcceptIncomingConnectionAction=reject` config
+    seeding behavior;
+  - fails closed on hash, version, or suspicious `/opt/ibc` symlink mismatches.
+
+  `deploy/ibgateway/README.md` now documents the exact artifact contract and
+  the required reviewed-upgrade process: change version constants and hashes
+  together in a commit, then validate Gateway login, API hardening, worker
+  connection policy, and regular-session order behavior.
+
+  **Validation.** Static shell syntax validation passed. Deployment-template
+  regression coverage asserts the exact versions/hashes, ubuntu/service-user
+  boundary, home-launcher seeding checks, LF-only shell content, and absence of
+  the floating IBKR/latest-IBC download paths. The focused deployment-template
+  suite passed `20 passed`, and the full local suite passed `819 passed` after
+  the complete change. The exact pinned IBC zip was independently downloaded
+  and checked: zip hash `cc097ca1...`, version `3.24.2`, extracted `IBC.jar`
+  hash `ba4a359e...`, and the template transformation produces the same
+  launcher variable values present in production. The installer was
+  intentionally not rerun on the healthy production host because reinstalling
+  Gateway/IBC is a host-level operation and no runtime reinstall was needed.
+
+  **Boundary.** This is not a full bare-metal machine image or proof that a
+  new host can be rebuilt without operator involvement. OS installation, host
+  root access, IBKR credentials/2FA, SSH/Tailscale provisioning, email
+  secrets, systemd installation, and first Gateway login remain documented
+  external recovery steps. It closes the floating-artifact portion of host
+  bootstrap only.
+
+---
+
 ## Verified non-problems / do not chase these first
 
 - `live-worker.service` showing `inactive` between timer runs is normal; it is
@@ -3905,7 +3981,7 @@ The original repair order has been completed through item 30. The fresh
 2027-01-01 independent audit added items 31-36, the deployment incident
 added item 37, the follow-on operations review added item 38, and the
 forward-baseline measurement audit added items 39-40; all of items 31-40
-are now closed and deployed. Item 42 is also closed and deployed. Item 41 is
+are now closed and deployed. Items 42-43 are also closed. Item 41 is
 implemented and deployed but awaits regular-session acceptance evidence. The
 practical order is now:
 

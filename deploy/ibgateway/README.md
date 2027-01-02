@@ -224,6 +224,22 @@ If there is intentionally no local non-loopback probe path, `SKIP_UNTRUSTED_PROB
 
 ## Gateway and IBC host boundary
 
-The currently documented host baseline is Ubuntu 24.04, Python 3.12, OpenJDK 17, and IBC 3.24.2. IB Gateway/IBC installation and credential recovery remain host-level procedures. `install_gateway_ibc.sh` is bootstrap material, not part of the normal application deployment path, and it downloads upstream artifacts rather than providing a fully pinned host image.
+The currently documented host baseline is Ubuntu 24.04, Python 3.12, OpenJDK 17, IB Gateway `10.50.1e`, and IBC `3.24.2`. IB Gateway/IBC installation and credential recovery remain host-level procedures. `install_gateway_ibc.sh` is bootstrap material, not part of the normal application deployment path.
+
+The bootstrap is pinned rather than a floating latest-download install:
+
+- IB Gateway x64 installer SHA-256: `6c55775003698accc78b52df49092128143f1360fdef4f52cce977a1d377d28f`
+- IBC Linux zip SHA-256: `cc097ca1dfa75413a5fbe02e4743050af15f3308eb6a97c769b3cff9850c80c5`
+- IBC `IBC.jar` SHA-256 after extraction: `ba4a359e7c55ad000074fb71a10323eb0886764fef45b1fe4d164a47b2a78365`
+
+IBKR does not publish a stable versioned archival URL for older Linux Gateway installers; the script therefore uses a mirrored `10.50.1e` installer whose SHA-256 exactly matches the production installer originally downloaded from IBKR on 2026-09-23. The hash, not the mirror hostname, is the installation authority. IBC is fetched from its exact upstream `3.24.2` release asset rather than the floating latest-release API. Any intentional Gateway/IBC upgrade must be a reviewed commit that changes the version constants and hashes together, then validates Gateway login, API hardening, worker connection policy, and regular-session order behavior.
+
+Run the bootstrap as the `ubuntu` service user, not as root; otherwise the Gateway would be installed under the wrong home directory. Before starting it on a bare host, the host administrator must prepare the IBC install directory once:
+
+```bash
+install -d -o ubuntu -g ubuntu /opt/ibc
+```
+
+The script verifies that `/opt/ibc` is ubuntu-writable and fails closed with the recovery command if it is not. When the home launcher is absent, it seeds `/home/ubuntu/ibc/gatewaystart.sh` from the verified IBC template with the exact Paper paths and `TWS_MAJOR_VRSN=1050`, matching the production launcher variables; an existing home launcher is not overwritten, but its major version and Paper mode are verified.
 
 Before any Live setup, complete [`docs/release_checklist.md`](../../docs/release_checklist.md). A future Live service must use a separate Gateway login at `127.0.0.1:4001`, `BOT_DEPLOYMENT=live`, a dedicated account ID, and a new empty state folder such as `/var/lib/autonomous-trade-alerts/live`. Example service: [`live-worker-live.service.example`](live-worker-live.service.example). It is a template and must be reviewed and configured before use.
