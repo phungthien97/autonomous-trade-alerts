@@ -40,6 +40,7 @@ def test_controlled_simulation_matches_picker_simulator_without_optional_control
     )
     assert controlled.strategy_final_value == pytest.approx(baseline.strategy_final_value)
     assert controlled.bh_final_value == pytest.approx(baseline.bh_final_value)
+    assert controlled.equity_curve[-1] == pytest.approx(controlled.strategy_final_value)
     assert controlled.round_trips == baseline.round_trips
     assert controlled.fees_paid == pytest.approx(baseline.fees_paid)
 
@@ -76,6 +77,21 @@ def test_two_entry_confirmations_delay_buy_until_second_qualifying_close():
     )
     assert len(result.orders) == 1
     assert result.orders[0]["timestamp"] == times[1].isoformat()
+
+
+def test_drawdown_metrics_distinguish_cash_from_buyhold_decline():
+    seed = [100.0] * 20
+    result = simulate_controlled_strategy(
+        [ts(4, 9), ts(4, 10), ts(4, 11)],
+        [90.0, 80.0, 70.0],
+        seed_closes=seed,
+        buy_rise=0.01,
+        sell_drop=0.02,
+        budget_usd=2_000,
+    )
+    assert result.round_trips == 0
+    assert result.max_drawdown == pytest.approx(0.0)
+    assert result.bh_max_drawdown > 0.15
 
 
 def test_minimum_holding_bars_delay_exit():
@@ -191,9 +207,41 @@ def test_explicit_fee_schedule_propagates_and_is_recorded():
     )
     row = report["variants"][0]["per_symbol"][0]
     assert row["strategy_final_value"] == pytest.approx(expected.strategy_final_value)
+    assert expected.equity_curve[-1] == pytest.approx(expected.strategy_final_value)
     assert report["cost_model"]["commission_plan"] == "fixed"
     assert report["cost_model"]["buy_slippage_bps"] == pytest.approx(6.7)
     assert report["cost_model"]["sell_slippage_bps"] == pytest.approx(50.0)
+
+
+def test_matrix_reports_aligned_portfolio_drawdown():
+    times = [ts(4, 9), ts(4, 10), ts(4, 11)]
+    seed = [100.0] * 20
+    bars = {
+        "AAA": SymbolBars(times, [100.0, 100.0, 100.0], seed),
+        "BBB": SymbolBars(times, [100.0, 100.0, 100.0], seed),
+    }
+    report = run_strategy_matrix(
+        bars_by_symbol=bars,
+        variants=[StrategyVariant("flat", buy_rise=0.01, sell_drop=0.02)],
+        symbol_settings={},
+        budget_usd=2_000,
+        sleeve_count=2,
+    )
+    row = report["variants"][0]
+    assert row["portfolio_max_drawdown"] == pytest.approx(0.0)
+    assert row["portfolio_bh_max_drawdown"] is not None
+    assert row["portfolio_bh_max_drawdown"] >= 0.0
+
+    misaligned = dict(bars)
+    misaligned["BBB"] = SymbolBars([ts(4, 10), ts(4, 11), ts(4, 12)], [100.0, 100.0, 100.0], seed)
+    report = run_strategy_matrix(
+        bars_by_symbol=misaligned,
+        variants=[StrategyVariant("flat", buy_rise=0.01, sell_drop=0.02)],
+        symbol_settings={},
+        budget_usd=2_000,
+        sleeve_count=2,
+    )
+    assert report["variants"][0]["portfolio_max_drawdown"] is not None
 
 
 def test_matrix_aggregates_variant_metrics():

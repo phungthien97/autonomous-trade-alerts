@@ -84,10 +84,79 @@ class ControlledSimulationResult:
     closed_roundtrip_hours: list[float] = field(default_factory=list)
     bars_held: int = 0
     bars_total: int = 0
+    max_drawdown: float = 0.0
+    bh_max_drawdown: float = 0.0
+    equity_curve: list[float] = field(default_factory=list)
+    bh_equity_curve: list[float] = field(default_factory=list)
 
     @property
     def time_in_market_pct(self) -> float:
         return self.bars_held / self.bars_total if self.bars_total else 0.0
+
+
+def _max_drawdown(equity_curve: Sequence[float]) -> float:
+    peak = 0.0
+    worst = 0.0
+    for equity in equity_curve:
+        value = float(equity)
+        peak = max(peak, value)
+        if peak > 0:
+            worst = max(worst, 1.0 - value / peak)
+    return worst
+
+
+def _strategy_equity_curve(
+    prices: Sequence[float],
+    *,
+    budget_usd: float,
+    orders: Sequence[Mapping[str, Any]],
+) -> list[float]:
+    """Post-transaction close equity curve reconstructed from the order log."""
+    orders_by_index: dict[int, list[Mapping[str, Any]]] = {}
+    for order in orders:
+        try:
+            index = int(order.get("bar_index"))
+        except (TypeError, ValueError):
+            continue
+        orders_by_index.setdefault(index, []).append(order)
+    cash = float(budget_usd)
+    shares = 0.0
+    parked = 0.0
+    curve: list[float] = []
+    for index, raw_price in enumerate(prices):
+        for order in orders_by_index.get(index, []):
+            quantity = float(order.get("quantity") or 0.0)
+            fill_price = float(order.get("fill_price") or 0.0)
+            fee = float(order.get("fees") or 0.0)
+            if order.get("side") == "BUY":
+                cash -= quantity * fill_price + fee
+                shares += quantity
+            elif order.get("side") == "SELL":
+                cash += quantity * fill_price - fee
+                excess_cash = max(0.0, cash - float(budget_usd))
+                cash -= excess_cash
+                parked += excess_cash
+                shares = max(0.0, shares - quantity)
+        curve.append(cash + shares * float(raw_price) + parked)
+    return curve
+
+
+def _forward_aligned_curve(
+    timestamps: Sequence[datetime],
+    equity_curve: Sequence[float],
+    all_timestamps: Sequence[datetime],
+    *,
+    initial_value: float,
+) -> list[float]:
+    """Align one sleeve curve on a union calendar by forward-filling equity."""
+    by_timestamp = dict(zip(timestamps, equity_curve, strict=True))
+    last = float(initial_value)
+    aligned: list[float] = []
+    for ts in all_timestamps:
+        if ts in by_timestamp:
+            last = float(by_timestamp[ts])
+        aligned.append(last)
+    return aligned
 
 
 def _minutes_after_open(ts: datetime) -> float | None:
@@ -157,6 +226,7 @@ def simulate_controlled_strategy(
     entry_bar_index: int | None = None
     entry_timestamp: datetime | None = None
     entry_cost_basis = 0.0
+    entry_fill_price: float | None = None
     last_sell_bar_index: int | None = None
 
     for index, (ts, reference_price) in enumerate(zip(timestamps, values, strict=True)):
@@ -267,10 +337,14 @@ def simulate_controlled_strategy(
             "reason": f"price bounced to/above {trigger:.8f} from seeded low",
         })
 
-    mark = values[-1] if values else (seed[-1] if seed else 0.0)
-    strategy_final = cash + shares * mark + parked_profit
+    equity_curve = _strategy_equity_curve(values, budget_usd=budget, orders=orders)
     bh_shares, bh_fee, bh_fill = _buy_quantity(budget, values[0], fees) if values else (0, 0.0, 0.0)
     bh_cash = max(0.0, budget - bh_shares * bh_fill - bh_fee) if values else budget
+    bh_equity_curve = [bh_cash + bh_shares * price for price in values]
+    max_drawdown = _max_drawdown(equity_curve)
+    bh_max_drawdown = _max_drawdown(bh_equity_curve)
+    mark = values[-1] if values else (seed[-1] if seed else 0.0)
+    strategy_final = cash + shares * mark + parked_profit
     bh_final = bh_cash + bh_shares * mark
     denom = budget if budget > 0 else 1.0
     strategy_return = strategy_final / denom - 1.0 if budget > 0 else 0.0
@@ -295,6 +369,10 @@ def simulate_controlled_strategy(
         closed_roundtrip_hours=closed_hours,
         bars_held=bars_held,
         bars_total=len(values),
+        max_drawdown=max_drawdown,
+        bh_max_drawdown=bh_max_drawdown,
+        equity_curve=equity_curve,
+        bh_equity_curve=bh_equity_curve,
     )
 
 
@@ -367,6 +445,8 @@ def _metrics_row(symbol: str, result: ControlledSimulationResult) -> dict[str, A
         "rapid_whipsaw_loss_count": result.rapid_whipsaw_loss_count,
         "large_cycle_loss_count": result.large_cycle_loss_count,
         "time_in_market_pct": result.time_in_market_pct,
+        "max_drawdown": result.max_drawdown,
+        "bh_max_drawdown": result.bh_max_drawdown,
         "mean_closed_roundtrip_pnl": sum(closed) / len(closed) if closed else None,
         "cash": result.cash,
         "shares": result.shares,
@@ -390,6 +470,7 @@ def run_strategy_matrix(
     rows: list[dict[str, Any]] = []
     for variant in variants:
         per_symbol: list[dict[str, Any]] = []
+        simulations: list[tuple[SymbolBars, ControlledSimulationResult]] = []
         for symbol in symbols:
             bars = bars_by_symbol[symbol]
             buy_rise, sell_drop = _variant_parameters(variant, symbol, symbol_settings)
@@ -408,6 +489,7 @@ def run_strategy_matrix(
                 hard_stop_from_entry=variant.hard_stop_from_entry,
                 breakeven_stop_after_gain=variant.breakeven_stop_after_gain,
             )
+            simulations.append((bars, result))
             row = _metrics_row(symbol, result)
             if include_orders:
                 row["order_log"] = result.orders
@@ -422,6 +504,34 @@ def run_strategy_matrix(
         final_total += unassigned_cash
         bh_total += unassigned_cash
         capital_total = float(budget_usd)
+        portfolio_max_drawdown = None
+        portfolio_bh_max_drawdown = None
+        if simulations:
+            all_timestamps = sorted({
+                ts
+                for bars, _result in simulations
+                for ts in bars.timestamps
+            })
+            if all_timestamps:
+                portfolio_curve = [float(unassigned_cash)] * len(all_timestamps)
+                portfolio_bh_curve = [float(unassigned_cash)] * len(all_timestamps)
+                for bars, result in simulations:
+                    aligned = _forward_aligned_curve(
+                        bars.timestamps,
+                        result.equity_curve,
+                        all_timestamps,
+                        initial_value=sleeve_budget,
+                    )
+                    aligned_bh = _forward_aligned_curve(
+                        bars.timestamps,
+                        result.bh_equity_curve,
+                        all_timestamps,
+                        initial_value=sleeve_budget,
+                    )
+                    portfolio_curve = [total + value for total, value in zip(portfolio_curve, aligned, strict=True)]
+                    portfolio_bh_curve = [total + value for total, value in zip(portfolio_bh_curve, aligned_bh, strict=True)]
+                portfolio_max_drawdown = _max_drawdown(portfolio_curve)
+                portfolio_bh_max_drawdown = _max_drawdown(portfolio_bh_curve)
         rows.append({
             "variant": variant.name,
             "parameters": {key: value for key, value in asdict(variant).items() if key != "name"},
@@ -443,6 +553,16 @@ def run_strategy_matrix(
             "mean_time_in_market_pct": (
                 sum(float(row["time_in_market_pct"]) for row in per_symbol) / invested_symbols if invested_symbols else 0.0
             ),
+            "mean_max_drawdown": (
+                sum(float(row["max_drawdown"]) for row in per_symbol) / invested_symbols if invested_symbols else 0.0
+            ),
+            "mean_bh_max_drawdown": (
+                sum(float(row["bh_max_drawdown"]) for row in per_symbol) / invested_symbols if invested_symbols else 0.0
+            ),
+            "worst_symbol_max_drawdown": max((float(row["max_drawdown"]) for row in per_symbol), default=0.0),
+            "worst_symbol_bh_max_drawdown": max((float(row["bh_max_drawdown"]) for row in per_symbol), default=0.0),
+            "portfolio_max_drawdown": portfolio_max_drawdown,
+            "portfolio_bh_max_drawdown": portfolio_bh_max_drawdown,
             "per_symbol": per_symbol,
         })
     return {
@@ -476,7 +596,8 @@ def flatten_matrix_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "strategy_return", "bh_return", "edge_vs_own_buyhold", "round_trips",
                 "orders", "fees_paid", "slippage_paid", "zero_quantity_signals",
                 "rapid_whipsaw_loss_count", "large_cycle_loss_count", "time_in_market_pct",
-                "mean_closed_roundtrip_pnl", "strategy_final_value", "bh_final_value",
+                "max_drawdown", "bh_max_drawdown", "mean_closed_roundtrip_pnl",
+                "strategy_final_value", "bh_final_value",
             ):
                 row[key] = symbol_row.get(key)
             rows.append(row)
