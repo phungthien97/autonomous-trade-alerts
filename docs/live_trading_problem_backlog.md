@@ -2498,7 +2498,14 @@ grouping/causality/outage presentation without disrupting the baseline.
   `collect-20270104.log` in the same directory. It does not connect to the
   broker, inspect broker orders, pause the worker, or mutate trading state;
   the manual commands above remain the fallback if the VPS or tmux session is
-  restarted.
+  restarted. A second read-only tmux session, `regular-open-analysis-20270104`,
+  is scheduled for 17:15 UTC to run the evidence analyzer and write
+  `verification/session-open-analysis-<timestamp>.json` plus
+  `verification/session-open-analysis-latest.json`; its log is
+  `verification/analyze-regular-open-20270104.log`. The analyzer scheduler was
+  added after deployment commit `4c0d2455a84872a85d6034be8647e9793d903cc2`,
+  whose VPS suite passed `818 passed`; the rehearsal analysis correctly
+  reported `waiting_for_regular_data_cycle` from the weekend artifacts.
 
   For the item-7 baseline half of the same review, continue using the
   existing report command documented in item 7; it is intentionally separate
