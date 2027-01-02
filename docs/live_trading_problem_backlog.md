@@ -2357,6 +2357,18 @@ grouping/causality/outage presentation without disrupting the baseline.
   the evidence artifacts and left the live
   queue/state/cycle/outage/risk/baseline/audit file hashes unchanged.
 
+  The strengthened detector is deployed at
+  `a905cacb4b8f5487e98c9035a06a6b04157528d1`. The SSH client connection was
+  reset while the deployment output was streaming, so the remote completion
+  line was not observed live; however the deployment-completion record was
+  written at `2027-01-02T05:45:22Z`, the checkout was clean at the exact
+  commit, services/timers recovered, no pause file existed, dashboard HTTP
+  was 200, and a deliberately rerun VPS suite passed `776 passed in 18.17s`.
+  A post-deployment rehearsal artifact at `20270102T144237Z-rehearsal-v2.json`
+  correctly printed `stale_decision_fills=0`, remained
+  `waiting_for_regular_data_cycle` outside RTH, and exited 0 without mutating
+  trading state.
+
   For the item-7 baseline half of the same review, continue using the
   existing report command documented in item 7; it is intentionally separate
   because it writes the baseline report artifact and can perform benchmark
