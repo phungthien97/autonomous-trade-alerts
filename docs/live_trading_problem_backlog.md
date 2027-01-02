@@ -1126,6 +1126,22 @@ grouping/causality/outage presentation without disrupting the baseline.
   recursive orders. Terminal unfilled intents are reported separately rather
   than silently treated as filled.
 
+  Recursive intrabar cost sensitivity using the same snapshots. The no-stop
+  3%/5% confirm-2 variant returned +12.29%, +10.71%, and +9.00% at 5, 25,
+  and 50 bps SELL slippage, respectively. The hard-stop rows below compare
+  close-only-stop versus intrabar-stop recursive simulations at the same cost:
+
+  | SELL slippage | 2% hard stop close-only return / large losses | 2% hard stop intrabar return / large losses | 2.5% hard stop close-only return / large losses | 2.5% hard stop intrabar return / large losses |
+  |---:|---:|---:|---:|---:|
+  | 5 bps | +12.92% / 47 | **+6.94% / 15** | +13.43% / 55 | **+9.23% / 17** |
+  | 25 bps | +11.15% / 52 | **+4.90% / 15** | +11.90% / 67 | **+7.18% / 18** |
+  | 50 bps | +9.05% / 59 | **+2.32% / 20** | +9.66% / 75 | **+4.66% / 34** |
+
+  Thus the intrabar churn cost is not merely an artifact of the conservative
+  50 bps assumption: even at 5 bps, the 2%/2.5% stops give up about 6.0/4.2
+  points of mean recursive return while substantially reducing large-loss
+  frequency.
+
   Cost sensitivity for the two main wide-band variants. These rows use the
   same-close research approximation and do **not** include intrabar stop
   triggers; interpret the hard-stop column together with the intrabar
@@ -1189,7 +1205,9 @@ grouping/causality/outage presentation without disrupting the baseline.
     recursive portfolio drawdown improved modestly (for example, 23.1% to
     21.3% for the 2% stop), while mean drawdown was roughly unchanged. In this
     sample the stops therefore behaved like costly partial insurance rather
-    than a source of positive active-trading edge.
+    than a source of positive active-trading edge. The same directional cost
+    persisted at 5 and 25 bps SELL slippage, so it is not an artifact of the
+    conservative 50 bps assumption.
   - Completing the omitted early-close half hours changed the production-cost
     results only modestly after correct split-unit reconciliation: current
     settings moved from -7.67% to -7.73%, the 3%/5% confirm-2 variant was
