@@ -73,6 +73,7 @@ Priority meanings:
 | 41 | P1 | In progress | Hourly decision bars lacked freshness enforcement | Feed-lag-aware Paper/Live fail-closed validation is implemented and deployed; regular-session production evidence is pending. |
 | 42 | P1 | Done | Early-close sessions are treated as full regular sessions | Reviewed NYSE early-close calendar now drives session gates, measurement close times, freshness expectations, and last-moment real-order checks. |
 | 43 | P2 | Done | Gateway/IBC bootstrap used floating unpinned artifacts | Host bootstrap now pins and verifies the exact production Gateway/IBC artifact versions and hashes. |
+| 44 | P2 | Done | No recurring operational-state recovery backup | Verified compressed same-host recovery snapshots are implemented, cron-scheduled, permission-restricted, and production-smoke-tested; off-host backup remains an explicit boundary. |
 
 Keep this table synchronized whenever a numbered item changes state.
 
@@ -4009,6 +4010,87 @@ are numbered here so future audits do not lose them.
 
 ---
 
+- [x] **44. P2 — No recurring operational-state recovery backup — CLOSED**
+
+  **Finding.** Item 22 made individual safety-critical files atomic and kept
+  one-generation `.bak` recovery evidence, while incident-specific manual
+  backups existed under `/home/ubuntu/autonomous-trade-backups`. There was
+  still no recurring, verified, retention-managed snapshot of the whole
+  mutable Paper operational-state tree. A bad state mutation, accidental
+  deletion, or multi-file consistency problem would therefore require ad hoc
+  reconstruction from scattered files even though the tree is small enough to
+  archive cheaply.
+
+  **Resolution implementation.** Commit
+  `0ebd2d6e3005398301cfeb3742308e6bed264c13` adds
+  `app/live/state_backup.py` plus `scripts/backup_paper_state.py`. The tool:
+
+  - scans `/var/lib/autonomous-trade-alerts/paper` deterministically without
+    connecting to the broker, submitting orders, pausing the worker, or
+    altering active live state;
+  - excludes `backups/`, `.maintenance.lock`, `live-worker.pause`, and
+    temporary `*.tmp` files;
+  - refuses input above a one-GiB safety limit;
+  - writes a gzip tar stream to a unique temporary file, fsyncs it, atomically
+    renames it, verifies the archive by rereading entries and regular-file
+    payloads, and records SHA-256/size/entry-count evidence in a manifest;
+  - honestly labels the result as point-in-time-per-file rather than a
+    transactional cross-file database snapshot;
+  - uses a lock to prevent overlapping manual/cron backup writers;
+  - restricts the dedicated output directory to `0700` and archive/manifests
+    to `0600` on POSIX;
+  - prunes only oldest archives matching this tool's own
+    `paper-state-*.tar.gz` contract in the dedicated output directory, with a
+    default retention count of 30;
+  - keeps production snapshots outside the active state tree at
+    `/home/ubuntu/autonomous-trade-backups/state-snapshots/`.
+
+  `deploy/ibgateway/install_state_backup_cron.sh` installs or refreshes a
+  marker-deduplicated ubuntu-crontab entry for 06:24 UTC daily. It does not
+  use sudo or read `paper.env`. `deploy/ibgateway/README.md` now documents the
+  archive scope, consistency boundary, restore caveat, retention behavior, and
+  same-host/off-host limitation.
+
+  **Validation and production smoke evidence.**
+
+  - Focused suite: `26 passed` for backup and deployment-template tests.
+  - Local full suite after the complete change: `826 passed`.
+  - VPS deployment suite at commit
+    `0ebd2d6e3005398301cfeb3742308e6bed264c13`: `826 passed`.
+  - Production dry run scanned 19 directories, 267 regular files, zero
+    symlinks, and `27,031,152` input bytes with the expected exclusions.
+  - The first production archive was
+    `paper-state-20270102T174139Z.tar.gz`: `15,777,186` bytes, 286 verified
+    entries, SHA-256
+    `268878360320c5380a7737527d69c4ffd2847e48f36cacf99dfe53ff224d75ce`, zero
+    vanished files, and no retention removals.
+  - Independent archive inspection confirmed the account registry, live
+    `config.json`, `state.json`, `risk.json`, and `audit/events.jsonl` were
+    present; root `backups/`, `.maintenance.lock`, and `live-worker.pause`
+    were absent; sample archived config bytes were readable.
+  - Production permissions were verified: backup directory `0700`, archive
+    `0600`, and latest manifest `0600`, all ubuntu-owned.
+  - The ubuntu crontab contains the marker-deduplicated daily 06:24 UTC entry
+    using `/home/ubuntu/autonomous-trade-backups/state-snapshots` and
+    retention count 30.
+  - Post-install production evidence showed a clean exact-commit checkout,
+    dashboard HTTP 200, Gateway/dashboard/worker/Gateway-health units active,
+    both Monday tmux evidence sessions present, worker service result
+    `success`, positions unchanged (`CRWD=7`, `FTNT=9`, other controlled
+    symbols zero), queue empty, `orders_today=2`, no worker pause file, and
+    the expected weekend cycle `ok=true` /
+    `skipped=expected_non_rth_data_unavailable`.
+
+  **Boundary.** These are same-host recovery snapshots. They help with
+  accidental deletion, corruption, or a bad state mutation, but do not by
+  themselves protect against loss of the VPS or its disk. Off-host/provider
+  backup coverage remains a separate operator decision. Restoring state is an
+  incident operation: stop/pause the worker first, extract to a review
+  location, compare related files, and only then replace active state under
+  the deployment maintenance controls.
+
+---
+
 ## Verified non-problems / do not chase these first
 
 - `live-worker.service` showing `inactive` between timer runs is normal; it is
@@ -4030,7 +4112,7 @@ The original repair order has been completed through item 30. The fresh
 2027-01-01 independent audit added items 31-36, the deployment incident
 added item 37, the follow-on operations review added item 38, and the
 forward-baseline measurement audit added items 39-40; all of items 31-40
-are now closed and deployed. Items 42-43 are also closed. Item 41 is
+are now closed and deployed. Items 42-44 are also closed. Item 41 is
 implemented and deployed but awaits regular-session acceptance evidence. The
 practical order is now:
 
