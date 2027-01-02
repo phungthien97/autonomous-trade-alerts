@@ -67,6 +67,7 @@ Priority meanings:
 | 35 | P2 | Done | Manual-order state persistence uses merge-based writes | Manual/capital state publication now uses lock-serialized three-way merges, conflict audit evidence, and immediately durable order counters. |
 | 36 | P3 | Done | Gateway-health restart serialized with manual maintenance | Recovery confirms zombie probes, defers behind live order maintenance, and uses an explicit bounded breakglass rather than blindly blocking or racing. |
 | 37 | P2 | Done | Deployment validation probed Gateway startup too early | Deployment validation now waits for port 4002 during an already-started Gateway recovery instead of immediately failing and pausing the worker. |
+| 38 | P3 | Done | Expected non-RTH data gaps left worker service failed | Expected night/weekend/holiday data gaps are successful explicit skips; regular-hours data loss remains fail-closed. |
 
 Keep this table synchronized whenever a numbered item changes state.
 
@@ -3003,6 +3004,53 @@ are numbered here so future audits do not lose them.
   tests rather than overstated as a production restart drill.
 
 
+- [x] **38. P3 — Expected non-RTH data gaps left the worker service in a persistent failed state — CLOSED**
+
+  **Finding.** Outside regular trading hours, IBKR often returns no hourly
+  market data. The worker correctly failed closed, recorded/extended the
+  expected non-RTH outage marker, and submitted no orders, but it also exited
+  nonzero every five minutes. As a result `live-worker.service` remained in
+  systemd `failed` state throughout nights, weekends, and holidays. That made
+  a benign expected condition look like an operational failure and reduced the
+  usefulness of service state as a signal for real failures.
+
+  **Resolution.** Commit `c63ce89` (`Treat expected non-trading-hour data
+  gaps as successful skips`) distinguishes the application outcome from the
+  service execution result:
+
+  - Outside NYSE regular hours, a no-price cycle still writes the outage
+    marker and performs no trading, but `last_cycle.json` now records
+    `ok=true`, `error=null`, and
+    `skipped=expected_non_rth_data_unavailable`; the worker exits 0.
+  - During regular trading hours after the early-session warmup, missing
+    prices still write `ok=false`, `error=no_prices` and exit nonzero.
+  - Outage preservation and recovery semantics are unchanged: the original
+    outage start is not moved forward, recovery still verifies broker state
+    before normal trading resumes, and no order behavior changed.
+
+  **Validation and production evidence.**
+
+  - Local full suite before deployment: `732 passed in 27.09s`.
+  - Regression coverage proves the two exit/outcome branches: expected
+    non-RTH data loss is a successful explicit skip, while regular-hours data
+    loss remains a failing worker cycle. An older deployment test was made
+    deterministic so it explicitly exercises the regular-hours branch.
+  - Deployment commit `c63ce89803fda7f56e74e646d706d34a4337b57d`; VPS suite:
+    `732 passed in 22.00s`; checkout clean at the exact commit.
+  - The first post-deployment worker activation at `2027-01-02T02:07:12Z`
+    wrote `ok=true`, `error=null`,
+    `skipped=expected_non_rth_data_unavailable`, and
+    `price_source=ibkr_unavailable`; systemd reported
+    `result=success` and `live-worker.service` returned to normal `inactive`
+    oneshot state while `live-worker.timer` remained active.
+  - The outage marker remained present with its original start
+    `2027-01-01T05:04:12.894755+00:00`, proving the fix did not erase or
+    restart outage evidence; only `last_seen_at_utc` advanced.
+  - Post-deployment state remained unchanged: `CRWD=7`, `FTNT=9`, zero
+    shares in the other controlled symbols, queue empty, `orders_today=2`,
+    no pause file, and dashboard HTTP 200.
+
+
 ---
 
 ## Verified non-problems / do not chase these first
@@ -3023,9 +3071,10 @@ are numbered here so future audits do not lose them.
 ## Suggested first implementation order
 
 The original repair order has been completed through item 30. The fresh
-2027-01-01 independent audit added items 31-36, and the deployment incident
-added item 37; all of items 31-37 are now closed and deployed. There are no
-remaining open coding items from that audit. The practical order is now:
+2027-01-01 independent audit added items 31-36, the deployment incident
+added item 37, and the follow-on operations review added item 38; all of
+items 31-38 are now closed and deployed. There are no remaining open coding
+items from that audit. The practical order is now:
 
 1. Verify the deployed conservative queued-order expiry behavior (item 18) at
    the next regular-session open; treat any queue-originated fill as an
