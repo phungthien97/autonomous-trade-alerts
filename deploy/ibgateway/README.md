@@ -88,6 +88,22 @@ cd /opt/autonomous-trade-alerts
 
 Do not run manual `--execute` while the weekly retention service is running.
 
+## Operational-state recovery backups
+
+`scripts/backup_paper_state.py` creates compressed recovery archives of the mutable Paper state tree. It is non-trading maintenance: it does not connect to the broker, submit orders, pause the worker, or alter active live state. The archive contains the account registry, account live state/audit/state backups, baseline reports, picker state and ranking evidence, deployment records, verification artifacts, and other current files under `/var/lib/autonomous-trade-alerts/paper`, except `backups/`, `.maintenance.lock`, `live-worker.pause`, and temporary `*.tmp` files.
+
+Production archives are outside the active state tree at `/home/ubuntu/autonomous-trade-backups/state-snapshots/`. Each `paper-state-<UTC>.tar.gz` archive has a `.manifest.json` sidecar recording input counts/bytes, exclusions, archive size, SHA-256, entry count, and the important consistency boundary: this is a point-in-time-per-file archive, not a transactional cross-file database snapshot. Critical JSON files are individually atomic, so restore review must still compare related files rather than assuming one exact global instant.
+
+Install or refresh the ubuntu user's daily 06:24 UTC cron entry with:
+
+```bash
+bash /opt/autonomous-trade-alerts/deploy/ibgateway/install_state_backup_cron.sh
+```
+
+The cron entry retains the newest 30 tool-created archives and writes cron output to `cron.log` in the backup directory. Retention deletes only files matching this tool's `paper-state-*.tar.gz` naming contract in that dedicated directory; unrelated migration/incident backups under `/home/ubuntu/autonomous-trade-backups/` are not managed.
+
+These are same-host recovery snapshots. They help with accidental deletion, corruption, or a bad state mutation, but they do not by themselves protect against loss of the VPS or its disk. Off-host/provider backup coverage remains a separate operator decision.
+
 ## Rollback
 
 For normal application rollback, deploy a previous commit explicitly:

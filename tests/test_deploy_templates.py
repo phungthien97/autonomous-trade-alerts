@@ -15,6 +15,7 @@ def test_gateway_templates_exist() -> None:
         "picker-artifact-retention.timer",
         "apply_ibc_incoming_api_hardening.sh",
         "deploy_paper.sh",
+        "install_state_backup_cron.sh",
         "migrate_paper_layout.sh",
     ):
         assert (DEPLOY / name).is_file()
@@ -41,6 +42,19 @@ def test_requirements_lock_is_fully_pinned() -> None:
     requirements = [line for line in lines if line.strip() and not line.startswith("#")]
     assert requirements
     assert all("==" in line for line in requirements)
+
+
+def test_state_backup_cron_installer_is_private_deduplicated_and_outside_state() -> None:
+    installer = (DEPLOY / "install_state_backup_cron.sh").read_text(encoding="utf-8")
+    assert "/home/ubuntu/autonomous-trade-backups/state-snapshots" in installer
+    assert 'chmod 700 "$OUT_DIR"' in installer
+    assert "# BEGIN autonomous-trade-alerts-state-backup" in installer
+    assert "# END autonomous-trade-alerts-state-backup" in installer
+    assert "sed '/# BEGIN autonomous-trade-alerts-state-backup/,/# END autonomous-trade-alerts-state-backup/d'" in installer
+    assert "--output-dir $OUT_DIR" in installer
+    assert "--retention-count $RETENTION_COUNT" in installer
+    assert "--state-root $STATE_ROOT" in installer
+    assert "paper.env" not in installer
 
 
 def test_monday_summary_has_only_the_nine_am_attempt() -> None:
