@@ -1987,6 +1987,35 @@ grouping/causality/outage presentation without disrupting the baseline.
   `zsp_excess_preliminary`, and contained no unqualified `beats_zsp_cad`
   while the FX end row was still forming. Stage 2 remained `not_due`.
 
+  **Follow-up hardening — 2027-01-02.** A later production report exposed a
+  remaining date-anchoring defect: historical post-close worker artifacts were
+  stored at UTC timestamps on 2027-01-01 even though they belonged to the
+  2026-12-31 New York session. The benchmark layer keyed snapshots by UTC
+  date, so the latest end date became the New Year holiday; Yahoo's holiday FX
+  row was non-finite, independent FX was considered incomplete, and the report
+  fell back to the stale-suspect broker ledger despite valid 2026-12-31 market
+  data. Commit `38e47959a11b74f497d9446ec3b79cfa5c73db91` now keys benchmark
+  valuation snapshots by their America/New_York regular-session date, excludes
+  pre/post-close rows, ignores non-finite market-data rows, and exposes
+  snapshot-selection diagnostics. Raw `baseline_value.csv` rows remain
+  append-only and unchanged.
+
+  Regression coverage includes non-finite holiday rows, bracketed-price end
+  selection, and the exact post-midnight-UTC/holiday shape. Local and VPS full
+  suites passed 742 tests. Production is deployed at the same commit with a
+  clean checkout; dashboard HTTP 200, Gateway/dashboard/worker/Gateway-health
+  units active, worker oneshot `Result=success`, no pause file, queue empty,
+  positions unchanged (`CRWD=7`, `FTNT=9`, other controlled symbols zero),
+  and order counters unchanged.
+
+  A regenerated production report at `2027-01-02T03:14:07Z` used independent
+  Yahoo FX rather than broker fallback, selected the 2026-12-31 regular-session
+  endpoint `2026-12-31T20:58:09Z`, excluded 96 non-regular-session rows while
+  retaining 68 regular-session rows, and marked benchmark/FX end data complete.
+  The raw first-session excess versus ZSP was positive, but Stage 1 remains
+  `in_progress (1/10)`, Stage 2 remains `not_started`/`not_due`, and this raw
+  single-session comparison is not a forward-test pass.
+
 ---
 
 - [ ] **18. P0 — Queued outside-RTH orders bypass execution controls and bookkeeping**
