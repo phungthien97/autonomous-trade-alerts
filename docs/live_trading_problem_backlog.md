@@ -70,6 +70,8 @@ Priority meanings:
 | 38 | P3 | Done | Expected non-RTH data gaps left worker service failed | Expected night/weekend/holiday data gaps are successful explicit skips; regular-hours data loss remains fail-closed. |
 | 39 | P1 | Done | Forward baseline measurement evidence was non-causal/incomplete | Valuation snapshots now use end-of-cycle timestamps and fresher minute marks without changing trading inputs; open-entry costs and correct account-source provenance are exposed. |
 | 40 | P1 | Done | Benchmark endpoint valuation relied on delayed worker marks | Complete independent raw-close endpoint revaluation is now preferred, with transparent worker fallback and explicit non-fill cash limitations. |
+| 41 | P1 | In progress | Hourly decision bars lacked freshness enforcement | Feed-lag-aware Paper/Live fail-closed validation is implemented and deployed; regular-session production evidence is pending. |
+| 42 | P1 | Open | Early-close sessions are treated as full regular sessions | Identified during item-41 review; a safe shortened-session calendar/feed contract is still needed. |
 
 Keep this table synchronized whenever a numbered item changes state.
 
@@ -3654,6 +3656,126 @@ are numbered here so future audits do not lose them.
 
 ---
 
+- [ ] **41. P1 — Hourly decision bars lacked deployment-aware freshness enforcement**
+
+  **Finding.** Item 9 separated hourly strategy-decision prices from
+  confirmed-minute allocation prices and added strong provenance to hourly
+  bars. It did not, however, add an equivalent explicit freshness policy to
+  the ordinary trailing-strategy hourly oracle. Before this item, a
+  confirmed current-session hourly bar could continue to drive ordinary
+  decisions even after the feed had fallen well behind the deployment's
+  expected Paper or real-money data contract. Minute-bar allocation freshness
+  blocked many buy-side paths, but it was not a complete stale-decision-data
+  control and did not protect trailing sell decisions.
+
+  **Evidence and design constraint.** Production Paper evidence from the
+  item-9 validation showed normal delayed behavior: at 17:12 UTC the worker
+  still used the prior confirmed hourly bar, and at 17:17 UTC it adopted the
+  next bar after the delayed feed advanced. A minute-style five- or
+  thirty-minute wall-clock age threshold would therefore be wrong for hourly
+  data because a confirmed hourly bar naturally ages through the following
+  hour. The correct question is which hourly close should be visible after
+  the deployment's expected feed lag and confirmation grace.
+
+  **Resolution implementation.** Commit
+  `430ec7176c704817255c6cac72e00eb8f1ce49c5` (`Fail closed on stale hourly
+  decision data`) adds an explicit hourly decision freshness policy:
+
+  - Paper uses `paper_delayed_accepted`: a 30-minute expected-feed-lag
+    reference (approximately 15 minutes of delayed data plus 15 minutes of
+    confirmation/processing grace) and a 90-minute age backstop.
+  - Live and live-dry-run modes use `strict_realtime`: a five-minute
+    expected-feed-lag reference and a 75-minute age backstop.
+  - The validator compares the selected bar end with the production hourly
+    boundary that should be visible at that shifted reference time. Newer
+    bars are accepted; older bars are stale. It also requires valid capture
+    and bar-end metadata, explicit completion, and later-bar confirmation.
+  - If any symbol in the hourly decision snapshot is stale or unproven, the
+    whole hourly decision snapshot is rejected atomically. Completed history
+    remains available as diagnostic input, but ordinary trailing decisions do
+    not use a mixed fresh/stale snapshot.
+  - Enforcement is enabled only for the real IBKR worker path. Memory/test
+    brokers and explicit local fallback behavior remain controlled test
+    inputs rather than hidden production fallbacks.
+  - `last_cycle.json`, signal provenance, and per-symbol metadata now expose
+    the policy, shifted reference time, expected bar end, freshness status,
+    rejection reasons, observed age, and stale symbols.
+  - Strategy thresholds, trailing-state updates, order sizing, and normal
+    fresh-data behavior are unchanged. The change only refuses ordinary
+    decisions when their hourly input is outside the deployment data contract.
+
+  **Validation and deployment evidence.**
+
+  - Local full suite: `793 passed in 24.32s`.
+  - Production deployment of `430ec7176c704817255c6cac72e00eb8f1ce49c5`:
+    VPS suite `793 passed in 21.93s`, clean exact-commit checkout, Gateway,
+    dashboard, worker timer, and Gateway-health timer active.
+  - Regression coverage includes Paper's normal delayed hourly sawtooth,
+    strict real-time end-of-hour behavior, stale bars one boundary behind the
+    expected feed, first-bar early-Paper behavior, invalid/incomplete
+    metadata, atomic multi-symbol rejection, direct IBKR opening-half-hour
+    metadata integration, and worker wiring for both Paper and Live modes.
+  - Deployment-state smoke evidence immediately after deployment showed
+    positions unchanged (`CRWD=7`, `FTNT=9`, other controlled symbols zero),
+    queue empty, `orders_today=2`, and no worker pause file.
+  - The first post-deployment worker activation at
+    `2027-01-02T15:53:39.385610+00:00` completed successfully with
+    `skipped=expected_non_rth_data_unavailable`, `error=null`, systemd result
+    `success`, and no false stale-feed incident on the weekend. Freshness
+    metadata was absent because no current-session hourly decision prices
+    exist outside the session, as expected.
+
+  **Production acceptance evidence still required.** The first post-deploy
+  regular-session cycles must be inspected before this item is marked Done.
+  In particular, verify that normal delayed Paper bars are accepted at the
+  expected hourly transitions without false stale incidents, that
+  `hourly_price_freshness` appears in `last_cycle.json`, and that any actual
+  stale input produces the fail-closed `ibkr_stale_hourly` path rather than
+  an order.
+
+  **Boundary.** This is an hourly-decision input gate, not a claim that the
+  system can detect an intra-hour feed stall before the next hourly bar is
+  decision-relevant. Confirmed-minute allocation freshness remains a separate
+  allocation/execution-domain guard. This item also does not implement a
+  proper exchange early-close calendar; that related session-contract gap is
+  item 42.
+
+---
+
+- [ ] **42. P1 — Early-close sessions are treated as full regular sessions**
+
+  **Finding.** `app/live/session.py` models full-day NYSE holidays but treats
+  every non-holiday weekday regular session as ending at 16:00 ET. It does
+  not model NYSE early closes such as the day after Thanksgiving or the
+  relevant pre-holiday 13:00 ET sessions. On those days the final confirmed
+  hourly bar can remain a current-session bar after the actual close, and the
+  worker may continue evaluating ordinary trailing decisions while the market
+  is already closed. The item-41 freshness gate eventually rejects the stale
+  final bar, but Paper's conservative feed-lag policy can still leave a
+  post-close window before that happens. Orders created in that window could
+  be rejected, held, or queued by broker behavior rather than deliberately
+  controlled by the bot.
+
+  **Evidence.** The session helper explicitly documents that
+  `nyse_holidays_for_year` covers full-day closures only, and
+  `is_us_equity_rth` uses a fixed 16:00 close. Research data also confirms
+  that early-close sessions have a final 12:00-13:00 ET production-aligned
+  bar rather than normal 14:00/15:00 bars. No production early-close order
+  incident has been observed; this is a forward safety gap identified by
+  code/data-model review during item 41.
+
+  **Fix direction.** Implement an authoritative shortened-session contract
+  before the next early-close session. Preferred options are an explicit
+  reviewed NYSE early-close calendar or broker/exchange trading-hours data
+  with a fail-closed conservative fallback. The regular-hours gate, warmup,
+  queue-expiry logic, freshness expectations, outage classification, and
+  order-capable manual/capital paths must all agree on the actual session
+  close. Tests must cover full sessions, early closes, holidays, weekends,
+  delayed Paper data, and unknown/corrupt calendar data. Until then, item 41
+  is only a partial backstop on early-close afternoons.
+
+---
+
 ## Verified non-problems / do not chase these first
 
 - `live-worker.service` showing `inactive` between timer runs is normal; it is
@@ -3675,12 +3797,16 @@ The original repair order has been completed through item 30. The fresh
 2027-01-01 independent audit added items 31-36, the deployment incident
 added item 37, the follow-on operations review added item 38, and the
 forward-baseline measurement audit added items 39-40; all of items 31-40
-are now closed and deployed. There are no remaining open coding items from
-those audits. The practical order is now:
+are now closed and deployed. Item 41 is implemented and deployed but awaits
+regular-session acceptance evidence, while item 42 is the next open
+production-safety design/implementation item. The practical order is now:
 
-1. Verify the deployed conservative queued-order expiry behavior (item 18) at
-   the next regular-session open; treat any queue-originated fill as an
-   incident and close the item only after production expiry evidence exists.
-2. Continue the controlled item-7 forward baseline and collect a real top-up
+1. At the next regular-session open, verify both the deployed conservative
+   queued-order expiry behavior (item 18) and normal hourly freshness
+   behavior (item 41); treat any queue-originated fill or false stale-data
+   incident as an incident requiring review.
+2. Implement the early-close session contract (item 42) before the next
+   shortened NYSE session.
+3. Continue the controlled item-7 forward baseline and collect a real top-up
    deficit for item 4; these are time/evidence dependent rather than coding
    tasks.
