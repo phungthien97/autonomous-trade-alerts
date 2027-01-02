@@ -110,13 +110,14 @@ def _install_fake_ib(monkeypatch, accounts: list[str]) -> type[_FakeIBApi]:
     return FakeIB
 
 
-def _mock_successful_cycle(monkeypatch) -> dict[str, bool]:
+def _mock_successful_cycle(monkeypatch) -> dict:
     from app import live_worker
 
-    called = {"price_fetch": False, "run": False}
+    called = {"price_fetch": False, "run": False, "price_kwargs": None}
 
     def fake_prices(*_args, **_kwargs):
         called["price_fetch"] = True
+        called["price_kwargs"] = dict(_kwargs)
         return {"AAA": 100.0}, {"AAA": "bar"}, {"AAA": [100.0]}, "test", {}
 
     def fake_run(*_args, **_kwargs):
@@ -142,7 +143,11 @@ def test_paper_worker_validates_connection_then_writes_attestation(tmp_path, mon
         "--mode", "broker_paper", "--broker", "ibkr", "--account-id", account_id
     ]) == 0
     assert fake_ib.instances[0].connected == ("127.0.0.1", 4002, 1)
-    assert called == {"price_fetch": True, "run": True}
+    assert called["price_fetch"] is True
+    assert called["run"] is True
+    assert called["price_kwargs"]["enforce_hourly_freshness"] is True
+    assert called["price_kwargs"]["mode_value"] == "broker_paper"
+    assert called["price_kwargs"]["now_utc"] is not None
 
     attestation_path = (
         tmp_path / "accounts" / account_id / "live" / "ibkr_connection_attestation.json"
@@ -173,7 +178,8 @@ def test_paper_worker_wrong_port_fails_before_connecting(tmp_path, monkeypatch) 
         "--mode", "broker_paper", "--broker", "ibkr", "--account-id", account_id
     ]) == 1
     assert fake_ib.instances == []
-    assert called == {"price_fetch": False, "run": False}
+    assert called["price_fetch"] is False
+    assert called["run"] is False
 
     last_cycle = json.loads(
         (tmp_path / "accounts" / account_id / "live" / "last_cycle.json").read_text(encoding="utf-8")
@@ -203,7 +209,8 @@ def test_paper_worker_live_account_id_fails_before_market_data(tmp_path, monkeyp
     ]) == 1
     assert fake_ib.instances[0].connected == ("127.0.0.1", 4002, 1)
     assert fake_ib.instances[0].disconnected is True
-    assert called == {"price_fetch": False, "run": False}
+    assert called["price_fetch"] is False
+    assert called["run"] is False
 
     last_cycle = json.loads(
         (tmp_path / "accounts" / account_id / "live" / "last_cycle.json").read_text(encoding="utf-8")
@@ -228,7 +235,10 @@ def test_live_worker_defaults_to_live_port_and_validates_live_account(tmp_path, 
         "--mode", "live", "--broker", "ibkr", "--account-id", account_id
     ]) == 0
     assert fake_ib.instances[0].connected == ("127.0.0.1", 4001, 1)
-    assert called == {"price_fetch": True, "run": True}
+    assert called["price_fetch"] is True
+    assert called["run"] is True
+    assert called["price_kwargs"]["enforce_hourly_freshness"] is True
+    assert called["price_kwargs"]["mode_value"] == "live"
 
 
 def test_validated_broker_rejects_later_account_switch(monkeypatch) -> None:

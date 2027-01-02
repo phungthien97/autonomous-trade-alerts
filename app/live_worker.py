@@ -52,6 +52,10 @@ from app.live.executor import execute_intent, expire_pending_queue
 from app.notifier import clear_alert_cooldown, notify_live_event
 from app.live.idempotency import IdempotencyStore
 from app.live.integrity import StateIntegrityError, validate_critical_json_files
+from app.live.market_data_policy import (
+    HOURLY_FRESHNESS_SUMMARY_KEY,
+    evaluate_hourly_decision_freshness,
+)
 from app.live.modes import TradingMode, parse_mode
 from app.live.planner import plan_from_signal
 from app.live.queue import PendingIntentStore
@@ -2563,6 +2567,9 @@ def _latest_price_details(
     broker_inner=None,
     *,
     allow_yahoo_fallback: bool = False,
+    enforce_hourly_freshness: bool = False,
+    mode_value: str | None = None,
+    now_utc: datetime | None = None,
 ) -> tuple[dict[str, float], dict[str, str], dict[str, list[float]], str, dict[str, dict]]:
     """Hourly strategy oracle plus per-symbol completion provenance."""
     if not symbols:
@@ -2582,6 +2589,22 @@ def _latest_price_details(
                     broker_inner.latest_hourly_closes(list(symbols), use_rth=True)
                 )
                 meta = {}
+            if prices and enforce_hourly_freshness:
+                evaluated_meta, stale_symbols, freshness_summary = evaluate_hourly_decision_freshness(
+                    list(prices),
+                    meta,
+                    now_utc=now_utc or datetime.now(timezone.utc),
+                    mode_value=mode_value,
+                )
+                meta = evaluated_meta
+                meta[HOURLY_FRESHNESS_SUMMARY_KEY] = freshness_summary
+                if stale_symbols:
+                    print(
+                        "price_source=ibkr_stale_hourly; refusing stale decision bars "
+                        + ",".join(stale_symbols),
+                        file=sys.stderr,
+                    )
+                    return {}, {}, closes, "ibkr_stale_hourly", meta
             if prices:
                 print(f"price_source=ibkr_rth_hourly n={len(prices)} closes={len(closes)}")
                 return prices, bars, closes, "ibkr_rth_hourly", meta
@@ -2940,7 +2963,11 @@ def main(argv: list[str] | None = None) -> int:
         list(config.symbols),
         broker_inner=inner,
         allow_yahoo_fallback=allow_yahoo,
+        enforce_hourly_freshness=str(args.broker).lower() == "ibkr",
+        mode_value=config.mode.value,
+        now_utc=now,
     )
+    hourly_price_freshness = price_meta_by_symbol.get(HOURLY_FRESHNESS_SUMMARY_KEY)
     if not prices:
         allocation_only = False
         if is_us_equity_rth(now):
@@ -2960,6 +2987,7 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                     "mode": config.mode.value,
                     "price_source": price_source,
+                    "hourly_price_freshness": hourly_price_freshness,
                 },
             )
             return 0
@@ -2977,6 +3005,7 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 "mode": config.mode.value,
                 "price_source": price_source,
+                "hourly_price_freshness": hourly_price_freshness,
             }
             if expected_non_rth:
                 cycle_payload["skipped"] = "expected_non_rth_data_unavailable"
@@ -3026,6 +3055,7 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 "mode": summary.get("mode", config.mode.value),
                 "price_source": price_source,
+                "hourly_price_freshness": hourly_price_freshness,
                 "rth_ok": summary.get("rth_ok"),
                 "cash_usd": summary.get("cash_usd"),
                 "cash_native": summary.get("cash_native"),
