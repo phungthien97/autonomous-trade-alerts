@@ -965,9 +965,9 @@ grouping/causality/outage presentation without disrupting the baseline.
   - Data/model caveats: Yahoo regular-hours hourly raw closes only; no
     dividends/corporate-action cash flows, queueing, opening-gap model, or
     decision-to-fill market movement beyond the configured slippage. Yahoo
-    timestamps are bar-start labels, so opening-exclusion and exact duration
-    measurements are approximate; the core close-to-close comparisons above do
-    not depend on those optional opening exclusions.
+    bar-start labels are converted to inferred regular-session bar-end decision
+    times in the harness; shortened-session inference is approximate, and the
+    same-bar close execution assumption remains a research approximation.
 
   Production-cost results:
 

@@ -1,6 +1,7 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import pandas as pd
 import pytest
 
 from app.fees import ibkr_pro_fixed_us_stock_schedule
@@ -8,8 +9,10 @@ from app.picker.simulator import simulate_strategy
 from app.research.strategy_matrix import (
     StrategyVariant,
     SymbolBars,
+    _infer_hourly_bar_end_timestamps,
     run_strategy_matrix,
     simulate_controlled_strategy,
+    load_yahoo_symbol_bars,
 )
 
 ET = ZoneInfo("America/New_York")
@@ -43,6 +46,48 @@ def test_controlled_simulation_matches_picker_simulator_without_optional_control
     assert controlled.equity_curve[-1] == pytest.approx(controlled.strategy_final_value)
     assert controlled.round_trips == baseline.round_trips
     assert controlled.fees_paid == pytest.approx(baseline.fees_paid)
+
+
+def test_yahoo_hourly_bar_end_inference_full_and_shortened_sessions():
+    full_day = [
+        datetime(2027, 1, 4, hour, 30, tzinfo=ET)
+        for hour in (9, 10, 11, 12, 13, 14, 15)
+    ]
+    ends = _infer_hourly_bar_end_timestamps(full_day)
+    assert [row.time().replace(tzinfo=None) for row in ends] == [
+        datetime(2027, 1, 4, hour, 30).time()
+        for hour in (10, 11, 12, 13, 14, 15)
+    ] + [datetime(2027, 1, 4, 16, 0).time()]
+
+    shortened = [
+        datetime(2027, 11, 26, hour, 30, tzinfo=ET)
+        for hour in (9, 10, 11, 12)
+    ]
+    short_end = _infer_hourly_bar_end_timestamps(shortened)[-1]
+    assert short_end.hour == 13
+    assert short_end.minute == 0
+
+
+def test_load_yahoo_symbol_bars_converts_bar_starts_to_decision_bar_ends(monkeypatch):
+    rows = []
+    for day in (4, 5, 6, 7):
+        for hour in (9, 10, 11, 12, 13, 14, 15):
+            rows.append({
+                "Datetime": datetime(2027, 1, day, hour, 30, tzinfo=ET),
+                "Close": 100.0,
+            })
+
+    def fake_download(symbol, *, start, end):
+        return pd.DataFrame(rows)
+
+    monkeypatch.setattr("app.research.strategy_matrix.download_hourly", fake_download)
+    bars = load_yahoo_symbol_bars("AAA", start=datetime(2027, 1, 7).date(), end=datetime(2027, 1, 7).date())
+    assert len(bars.closes) == 7
+    assert bars.timestamps[0].hour == 10
+    assert bars.timestamps[0].minute == 30
+    assert bars.timestamps[-1].hour == 16
+    assert bars.timestamps[-1].minute == 0
+    assert len(bars.seed_closes) == 20
 
 
 def test_opening_exclusion_skips_first_regular_hour_entry():

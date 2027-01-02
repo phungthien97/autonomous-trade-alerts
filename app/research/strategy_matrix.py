@@ -12,7 +12,7 @@ import argparse
 import csv
 import json
 from dataclasses import asdict, dataclass, field, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 from app.atomic import write_text_atomic
@@ -376,6 +376,48 @@ def simulate_controlled_strategy(
     )
 
 
+def _infer_hourly_bar_end_timestamps(timestamps: Sequence[datetime]) -> list[datetime]:
+    """Infer decision-time bar ends from Yahoo's bar-start hourly timestamps.
+
+    Regular-session Yahoo hourly bars are labeled by their start. A bar normally
+    ends at the next bar's start; the final full-session 15:30 bar ends at
+    16:00. On shortened sessions the final 12:30 bar ends at 13:00. The
+    shortened-session inference is only used when that day has at most four
+    regular bars, avoiding a dependency on a market-calendar package.
+    """
+    rows = list(timestamps)
+    by_date: dict[date, int] = {}
+    local_rows: list[tuple[datetime, date]] = []
+    for ts in rows:
+        local = ts.astimezone(ET) if ts.tzinfo else ts.replace(tzinfo=ET)
+        day = local.date()
+        local_rows.append((local, day))
+        by_date[day] = by_date.get(day, 0) + 1
+    ends: list[datetime] = []
+    for index, ts in enumerate(rows):
+        local, day = local_rows[index]
+        next_end = None
+        if index + 1 < len(rows):
+            next_local, next_day = local_rows[index + 1]
+            if next_day == day:
+                next_end = rows[index + 1]
+        if next_end is not None:
+            ends.append(next_end)
+            continue
+        local_time = local.time().replace(tzinfo=None)
+        if local_time >= time(15, 30):
+            close_local = local.replace(hour=16, minute=0, second=0, microsecond=0)
+        elif local_time >= time(12, 30) and by_date.get(day, 0) <= 4:
+            close_local = local.replace(hour=13, minute=0, second=0, microsecond=0)
+        else:
+            close_local = local + timedelta(hours=1)
+        if ts.tzinfo:
+            ends.append(close_local.astimezone(ts.tzinfo))
+        else:
+            ends.append(close_local.replace(tzinfo=None))
+    return ends
+
+
 def load_yahoo_symbol_bars(symbol: str, *, start: date, end: date) -> SymbolBars:
     """Download RTH hourly bars plus the preceding 20-bar seed window."""
     fetch_start = start - timedelta(days=21)
@@ -397,7 +439,11 @@ def load_yahoo_symbol_bars(symbol: str, *, start: date, end: date) -> SymbolBars
         raise ValueError(f"{symbol}: insufficient seed bars ({len(seed)} < {SEED_BAR_COUNT})")
     if len(eval_closes) < 2:
         raise ValueError(f"{symbol}: insufficient evaluation bars")
-    return SymbolBars(timestamps=eval_ts, closes=eval_closes, seed_closes=seed[-SEED_BAR_COUNT:])
+    return SymbolBars(
+        timestamps=_infer_hourly_bar_end_timestamps(eval_ts),
+        closes=eval_closes,
+        seed_closes=seed[-SEED_BAR_COUNT:],
+    )
 
 
 def load_symbol_settings(path: Path | None, symbols: Sequence[str]) -> dict[str, dict[str, float]]:
@@ -573,7 +619,7 @@ def run_strategy_matrix(
         "symbols": symbols,
         "sizing_model": "independent equal-dollar whole-share sleeves; approximation of live fixed-target machinery",
         "cost_model": {
-            "description": "shared IBKR fee schedule plus configured slippage; hourly raw reference prices; no dividends/corporate-action cash flows, live queueing, or opening-gap model",
+            "description": "shared IBKR fee schedule plus configured slippage; hourly raw reference prices at inferred bar-end decision times; no dividends/corporate-action cash flows, live queueing, or opening-gap model",
             "commission_plan": fees.plan,
             "commission_min_usd": fees.commission_min_usd,
             "commission_per_share": fees.commission_per_share,
