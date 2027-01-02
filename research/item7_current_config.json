@@ -1,0 +1,9 @@
+{
+  "assets": [
+    {"symbol": "SN", "buy_rise_pct": 1.0, "sell_drop_pct": 1.5, "enabled": true},
+    {"symbol": "CRWD", "buy_rise_pct": 1.0, "sell_drop_pct": 1.0, "enabled": true},
+    {"symbol": "FTNT", "buy_rise_pct": 1.0, "sell_drop_pct": 4.0, "enabled": true},
+    {"symbol": "ACN", "buy_rise_pct": 1.0, "sell_drop_pct": 1.0, "enabled": true},
+    {"symbol": "PANW", "buy_rise_pct": 1.0, "sell_drop_pct": 5.0, "enabled": true}
+  ]
+}

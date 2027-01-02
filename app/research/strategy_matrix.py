@@ -664,13 +664,48 @@ def write_matrix_report(report: Mapping[str, Any], *, json_path: Path, csv_path:
         writer.writerows(rows)
 
 
-def _load_custom_variants(path: Path | None) -> list[StrategyVariant]:
+def load_custom_variants(path: Path | None) -> list[StrategyVariant]:
     if path is None:
         return []
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(raw, list):
         raise ValueError("variant spec must be a JSON list")
     return [StrategyVariant(**row) for row in raw]
+
+
+def resolve_strategy_variants(
+    *,
+    variant_spec: Path | None = None,
+    variant_names: str | None = None,
+) -> list[StrategyVariant]:
+    """Resolve default-name selection plus an optional custom JSON variant list."""
+    custom = load_custom_variants(variant_spec)
+    if variant_names:
+        wanted = {part.strip() for part in variant_names.split(",") if part.strip()}
+        variants = [variant for variant in DEFAULT_VARIANTS if variant.name in wanted]
+    else:
+        variants = list(DEFAULT_VARIANTS)
+    variants.extend(custom)
+    if not variants:
+        raise ValueError("no variants selected")
+    return variants
+
+
+def fee_schedule_from_overrides(
+    *,
+    commission_plan: str | None = None,
+    buy_slippage_bps: float | None = None,
+    sell_slippage_bps: float | None = None,
+) -> FeeSchedule | None:
+    """Build an explicit research fee schedule, or ``None`` for the default."""
+    if not (commission_plan or buy_slippage_bps is not None or sell_slippage_bps is not None):
+        return None
+    base = ibkr_us_stock_schedule(commission_plan) if commission_plan else default_ibkr_us_stock_schedule()
+    return replace(
+        base,
+        buy_slippage_bps=buy_slippage_bps if buy_slippage_bps is not None else base.buy_slippage_bps,
+        sell_slippage_bps=sell_slippage_bps if sell_slippage_bps is not None else base.sell_slippage_bps,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -694,27 +729,22 @@ def main(argv: list[str] | None = None) -> int:
     symbols = [part.strip().upper() for part in args.symbols.split(",") if part.strip()]
     if not symbols:
         raise SystemExit("--symbols must contain at least one symbol")
-    custom = _load_custom_variants(args.variant_spec)
-    if args.variants:
-        wanted = {part.strip() for part in args.variants.split(",") if part.strip()}
-        variants = [variant for variant in DEFAULT_VARIANTS if variant.name in wanted]
-    else:
-        variants = list(DEFAULT_VARIANTS)
-    variants.extend(custom)
-    if not variants:
-        raise SystemExit("no variants selected")
+    try:
+        variants = resolve_strategy_variants(
+            variant_spec=args.variant_spec,
+            variant_names=args.variants,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     bars = {symbol: load_yahoo_symbol_bars(symbol, start=args.start, end=args.end) for symbol in symbols}
     needs_settings = any(variant.use_symbol_settings for variant in variants)
     settings = load_symbol_settings(args.config, symbols) if needs_settings else {}
-    fee_schedule = None
-    if args.commission_plan or args.buy_slippage_bps is not None or args.sell_slippage_bps is not None:
-        base = ibkr_us_stock_schedule(args.commission_plan) if args.commission_plan else default_ibkr_us_stock_schedule()
-        fee_schedule = replace(
-            base,
-            buy_slippage_bps=args.buy_slippage_bps if args.buy_slippage_bps is not None else base.buy_slippage_bps,
-            sell_slippage_bps=args.sell_slippage_bps if args.sell_slippage_bps is not None else base.sell_slippage_bps,
-        )
+    fee_schedule = fee_schedule_from_overrides(
+        commission_plan=args.commission_plan,
+        buy_slippage_bps=args.buy_slippage_bps,
+        sell_slippage_bps=args.sell_slippage_bps,
+    )
     report = run_strategy_matrix(
         bars_by_symbol=bars,
         variants=variants,

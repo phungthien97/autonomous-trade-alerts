@@ -969,6 +969,36 @@ grouping/causality/outage presentation without disrupting the baseline.
     times in the harness; shortened-session inference is approximate, and the
     same-bar close execution assumption remains a research approximation.
 
+  Reproducibility artifacts:
+
+  - `research/item7_current_config.json` captures the current per-symbol
+    baseline thresholds used by `current_symbol_settings`.
+  - `research/item7_variants.json` captures the custom grid/refinement variant
+    superset, including the hard-stop and breakeven-stop research controls.
+  - The multi-window aggregate runner is `app/research/strategy_study.py`.
+    Example production-cost reproduction command:
+
+    ```bash
+    python -m app.research.strategy_study \
+      --symbols SN,CRWD,FTNT,ACN,PANW \
+      --window 2025feb_h1:2025-02-03:2025-06-30 \
+      --window 2025h2:2025-07-01:2025-12-31 \
+      --window 2026h1:2026-01-02:2026-06-30 \
+      --window 2026q3:2026-07-01:2026-09-30 \
+      --window 2026q4:2026-10-01:2026-12-31 \
+      --config research/item7_current_config.json \
+      --variants current_symbol_settings,uniform_1_2 \
+      --variant-spec research/item7_variants.json \
+      --budget-usd 10000 --sleeve-count 5 \
+      --buy-slippage-bps 6.7276 --sell-slippage-bps 50 \
+      --outdir /tmp/item7-production-cost-study
+    ```
+
+    The runner writes per-window matrix JSON/CSV files, `summary.json`,
+    `summary.csv`, and `manifest.json`. Yahoo downloads are still external
+    data inputs, so exact numerical reproduction depends on Yahoo returning
+    the same historical data.
+
   Production-cost results:
 
   | Variant | Mean window return | Mean own-B/H edge | Round trips | Rapid whipsaws | Large losses | Portfolio drawdown mean/worst |
