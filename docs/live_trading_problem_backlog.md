@@ -2458,6 +2458,28 @@ grouping/causality/outage presentation without disrupting the baseline.
   `waiting_for_regular_data_cycle` outside RTH, and exited 0 without mutating
   trading state.
 
+  The collector was extended at
+  `5c2757416330eeafe780711369d9df83b5e4e6da` so the same artifacts also carry
+  the item-41 hourly freshness summary, including policy, expected bar end,
+  per-symbol freshness status/problems, fresh regular-cycle evidence,
+  stale-rejection evidence, and explicitly visible missing metadata. The
+  extended collector deployed cleanly with `813 passed` on the VPS. A
+  rehearsal artifact at `20270102T163017Z-rehearsal-freshness.json` correctly
+  remained `waiting_for_regular_data_cycle` outside RTH and printed
+  `hourly_freshness=missing` because the weekend cycle had no broker data.
+
+  To avoid depending on manual availability at the open, a read-only tmux
+  collector was started on the VPS at `2027-01-02T16:33:28Z` as session
+  `regular-open-verify-20270104`. It sleeps until the relevant times and then
+  runs only the verification collector, writing artifacts under the Paper
+  state root at `verification/regular-session-open/` for labels `preopen`
+  (14:20 UTC), `postopen-1515`, `postopen-1525`, `postopen-1545`,
+  `postopen-1610`, `postopen-1625`, and `postopen-1710`. Its log is
+  `collect-20270104.log` in the same directory. It does not connect to the
+  broker, inspect broker orders, pause the worker, or mutate trading state;
+  the manual commands above remain the fallback if the VPS or tmux session is
+  restarted.
+
   For the item-7 baseline half of the same review, continue using the
   existing report command documented in item 7; it is intentionally separate
   because it writes the baseline report artifact and can perform benchmark
@@ -3731,14 +3753,17 @@ are numbered here so future audits do not lose them.
   expected hourly transitions without false stale incidents, that
   `hourly_price_freshness` appears in `last_cycle.json`, and that any actual
   stale input produces the fail-closed `ibkr_stale_hourly` path rather than
-  an order.
+  an order. The extended read-only collector described in item 18 now
+  preserves that freshness evidence in timestamped artifacts, and the
+  `regular-open-verify-20270104` tmux collector is scheduled to capture the
+  2027-01-04 open and first hourly transition without relying on manual
+  availability.
 
   **Boundary.** This is an hourly-decision input gate, not a claim that the
   system can detect an intra-hour feed stall before the next hourly bar is
   decision-relevant. Confirmed-minute allocation freshness remains a separate
-  allocation/execution-domain guard. This item also does not implement a
-  proper exchange early-close calendar; that related session-contract gap is
-  item 42.
+  allocation/execution-domain guard. The related exchange early-close session
+  contract was subsequently closed as item 42.
 
 ---
 
